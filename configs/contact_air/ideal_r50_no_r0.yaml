@@ -1,0 +1,21 @@
+# Ideal single-radius model: the MLPs do not receive R0 as an input.
+#
+# R0 is still the physical lower bound of the bounded_rs contact geometry:
+#   R_c = R0 + (R_s(t) - R0) * sigmoid(raw(t))
+# Only the network feature is removed.  The air field is conditioned on the
+# dimensionless (zeta, similarity-time) pair, so the model is scale invariant
+# by construction instead of learning an R0 dependence from one radius.
+#
+# This matches the checkpoint in outputs/single_r50_nor0 (full physics,
+# similarity time input, seed 20261110).  It does NOT modify the old
+# R0-included checkpoints; resuming those still requires their own config.
+inherits: _tmp_single_r50_bounded_cheb_logp.yaml
+
+contact_air:
+  output_dir: outputs/ideal_r50_no_r0
+
+  networks:
+    contact:
+      include_r0_feature: false
+    air:
+      include_r0: false
