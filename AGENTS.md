@@ -247,10 +247,14 @@ CLI，不新增第二套物理模型、训练器或参数解析。命令：
   列出，禁止与完整覆盖结果直接排名；共同可评价子集只能标为补充。
 - 汇总必须核对每份报告的 experiment_id、manifest digest、split、checkpoint
   （测试/gap 必须是 `best.pt` 且 `selected_by_validation=true`）、固定评价点
-  数量和 gap 移除数量；任一不匹配都拒绝汇总并非零退出。
-- `run-matrix` 不能只看 `state=completed`：还要求身份文件、`last.pt`、按规则
-  应有的 `best.pt`、完整 loop 数和身份一致；否则记录失败或按同一身份续训，
-  不得静默跳过。
+  数量和 gap 移除数量；还必须重新计算 `checkpoint_sha256`，核对检查点内部
+  loop/身份/目标轮数与报告一致；任一不匹配都拒绝汇总并非零退出，检查点内容
+  变化后旧报告必须重新评价。
+- `run-matrix` 不能只看 `state=completed`：以计划 `target_loops` 为正式轮数
+  基准，要求身份文件、可加载的 `last.pt`、按规则应有的 `best.pt`、metadata
+  与检查点内部目标/完成轮数一致，且 `loops_completed == target_loop`；空目录、
+  1 字节/损坏检查点、`--max-loops` 短试跑都不得当作完成。否则记录失败或按同一
+  身份续训，不得静默跳过。
 - 实验检查点包含模式、预算、划分 digest、全部种子、网络/权重策略、初始化
   指纹、两个优化器、全部 RNG 和标签访问状态；身份或数据不匹配必须拒绝续训。
   不加载旧 joint/全标签检查点。

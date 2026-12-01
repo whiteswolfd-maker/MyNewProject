@@ -21,6 +21,7 @@ from pathlib import Path
 from typing import Any, Mapping, Sequence
 
 import numpy as np
+import torch
 
 from ..config import Config, load_config
 from .data import CaseData
@@ -414,6 +415,11 @@ def command_plan_experiments(args) -> int:
     pilot_block = dict(payload.get("pilot", {}) or {})
     gap = bool(args.gap) or bool(payload.get("gap", {}).get("enabled", False))
     output_root = _output_root(config, section)
+    target_loops = int((section.get("training", {}) or {}).get("loops", 0))
+    if target_loops <= 0:
+        raise ExperimentCommandError(
+            "contact_air.training.loops must be positive for a formal plan"
+        )
     matrix = build_matrix(
         case_id=case.case_id,
         manifest_digest=manifest.metadata.get("manifest_digest"),
@@ -421,6 +427,7 @@ def command_plan_experiments(args) -> int:
         modes=modes,
         train_seeds=seeds,
         output_root=output_root,
+        target_loops=target_loops,
         init_seed_offset=int(payload.get("init_seed_offset", 0)),
         sampling_seed_offset=int(payload.get("sampling_seed_offset", 100000)),
         pilot_modes=pilot_block.get("modes", ["supervised", "full"]),
@@ -435,6 +442,7 @@ def command_plan_experiments(args) -> int:
         "config_path": str(args.config),
         "config_sha256": config.sha256(),
         "manifest_path": str(manifest_path),
+        "target_loops": target_loops,
         "case_id": case.case_id,
         "gap_tau_range": (
             None if settings.gap_tau_range is None
@@ -989,19 +997,111 @@ def _spec_command(
     return command
 
 
+CHECKPOINT_FORMAT = "spherical_blast_pinn.contact_air_checkpoint"
+CHECKPOINT_VERSION = 5
+
+
+def _inspect_checkpoint(
+    path: Path,
+) -> tuple[dict[str, Any] | None, list[str]]:
+    """Load a checkpoint and extract the fields needed for identity checks.
+
+    Existence alone is not completion.  A one-byte or truncated file, a
+    checkpoint from another experiment, or a checkpoint whose internal target
+    differs from the formal plan must all be rejected.
+    """
+    problems: list[str] = []
+    if not path.is_file():
+        return None, [f"checkpoint {path} is missing"]
+    try:
+        payload = torch.load(path, map_location="cpu", weights_only=False)
+    except Exception as error:
+        return None, [
+            f"checkpoint {path} cannot be loaded: "
+            f"{type(error).__name__}: {error}"
+        ]
+    if not isinstance(payload, Mapping):
+        return None, [f"checkpoint {path} payload is not a mapping"]
+    if payload.get("format") != CHECKPOINT_FORMAT:
+        problems.append(
+            f"checkpoint format {payload.get('format')!r} is not "
+            f"{CHECKPOINT_FORMAT!r}"
+        )
+    if payload.get("version") != CHECKPOINT_VERSION:
+        problems.append(
+            f"checkpoint version {payload.get('version')!r} is not "
+            f"{CHECKPOINT_VERSION}"
+        )
+    experiment = payload.get("experiment")
+    if not isinstance(experiment, Mapping):
+        problems.append("checkpoint has no experiment identity block")
+        experiment = {}
+    core = experiment.get("core") if isinstance(experiment, Mapping) else {}
+    if not isinstance(core, Mapping):
+        problems.append("checkpoint experiment identity has no core mapping")
+        core = {}
+    config = payload.get("config")
+    if not isinstance(config, Mapping):
+        problems.append("checkpoint has no config block")
+        config = {}
+    loop = payload.get("loop")
+    if not isinstance(loop, (int, np.integer)) or int(loop) < 0:
+        problems.append(f"checkpoint loop {loop!r} is invalid")
+    target = config.get("loops")
+    if not isinstance(target, (int, np.integer)) or int(target) <= 0:
+        problems.append(f"checkpoint target loops {target!r} is invalid")
+    case_ids = payload.get("case_ids", [])
+    if not isinstance(case_ids, (list, tuple)):
+        problems.append("checkpoint case_ids is not a list")
+        case_ids = []
+    return {
+        "payload": payload,
+        "loop": None if loop is None else int(loop),
+        "target_loops": None if target is None else int(target),
+        "experiment": dict(experiment),
+        "experiment_core": dict(core),
+        "experiment_core_sha256": experiment.get("core_sha256"),
+        "case_ids": [str(value) for value in case_ids],
+        "seed": config.get("seed"),
+    }, problems
+
+
 def _run_health(
     run_dir: Path, spec: Mapping[str, Any],
 ) -> dict[str, Any]:
-    """Check that a 'completed' run really has its identity and checkpoints."""
+    """Check completion against the formal plan, not just the run's metadata.
+
+    The plan's ``target_loops`` is authoritative.  A short ``--max-loops`` test
+    left in a formal output directory must not pass merely because its own
+    metadata says ``loops_completed == target_loop``.  Checkpoints must load,
+    match the run identity, and carry the planned target as their internal
+    ``config.loops``; the checkpoint's own ``loop`` must equal the completed
+    loop reported by metadata.
+    """
     problems: list[str] = []
     status_path = run_dir / "run_status.json"
     identity_path = run_dir / "experiment_identity.json"
     metadata_path = run_dir / "run_metadata.json"
     last_path = run_dir / "last.pt"
     best_path = run_dir / "best.pt"
+    try:
+        planned = int(spec.get("target_loops"))
+    except (TypeError, ValueError):
+        planned = 0
+    if planned <= 0:
+        problems.append(
+            "plan spec has no positive target_loops; regenerate the matrix plan"
+        )
     status = _read_json(status_path) if status_path.is_file() else None
     metadata = _read_json(metadata_path) if metadata_path.is_file() else None
-    identity_ok = identity_path.is_file()
+    identity = _read_json(identity_path) if identity_path.is_file() else None
+    identity_core = (
+        identity.get("core", {}) if isinstance(identity, Mapping) else {}
+    )
+    identity_core_sha = (
+        identity.get("core_sha256") if isinstance(identity, Mapping) else None
+    )
+    identity_ok = identity is not None
     last_ok = last_path.is_file()
     can_resume = bool(identity_ok and last_ok)
     hard_failure = False
@@ -1022,13 +1122,23 @@ def _run_health(
         )
     if state == "completed":
         if not identity_ok:
-            problems.append("experiment_identity.json is missing")
-        if not last_ok:
-            problems.append("last.pt is missing")
-        if status.get("best_available") and not best_path.is_file():
-            problems.append("best_available=true but best.pt is missing")
+            problems.append("experiment_identity.json is missing or invalid")
+        else:
+            if identity_core.get("experiment_id") != spec.get("experiment_id"):
+                problems.append(
+                    "experiment identity experiment_id does not match the plan"
+                )
+            if str(identity_core.get("case_id")) != str(spec.get("case_id")):
+                problems.append(
+                    "experiment identity case_id does not match the plan"
+                )
+            if planned > 0 and int(identity_core.get("loops", -1)) != planned:
+                problems.append(
+                    "experiment identity target loops "
+                    f"{identity_core.get('loops')!r} != plan {planned}"
+                )
         if metadata is None:
-            problems.append("run_metadata.json is missing")
+            problems.append("run_metadata.json is missing or invalid")
         else:
             core = (metadata.get("identity") or {}).get("core", {})
             if core.get("experiment_id") != spec.get("experiment_id"):
@@ -1039,17 +1149,66 @@ def _run_health(
             target = metadata.get("target_loop")
             if loops is None or target is None:
                 problems.append("run_metadata has no loops_completed/target_loop")
-            elif int(loops) != int(target):
+            else:
+                loops = int(loops)
+                target = int(target)
+                if target <= 0:
+                    problems.append("metadata target_loop is not positive")
+                if planned > 0 and target != planned:
+                    problems.append(
+                        f"metadata target_loop {target} != plan target {planned}"
+                    )
+                if loops != target:
+                    problems.append(
+                        f"training stopped at loop {loops}, target {target}"
+                    )
+        last_info, last_problems = _inspect_checkpoint(last_path)
+        problems.extend(last_problems)
+        if last_info is not None and not last_problems:
+            if planned > 0 and last_info["target_loops"] != planned:
                 problems.append(
-                    f"training stopped at loop {loops}, target {target}"
+                    "last.pt internal target loops "
+                    f"{last_info['target_loops']!r} != plan {planned}"
                 )
-            elif int(target) <= 0:
-                problems.append("target_loop is not positive")
+            if loops is not None and last_info["loop"] != loops:
+                problems.append(
+                    f"last.pt internal loop {last_info['loop']!r} != metadata "
+                    f"loops_completed {loops}"
+                )
+            if last_info["experiment_core_sha256"] != identity_core_sha:
+                problems.append(
+                    "last.pt experiment identity hash does not match "
+                    "experiment_identity.json"
+                )
+            if last_info["experiment_core"].get("experiment_id") != spec.get(
+                "experiment_id"
+            ):
+                problems.append(
+                    "last.pt experiment identity does not match the plan"
+                )
+            if str(spec.get("case_id")) not in last_info["case_ids"]:
+                problems.append("last.pt does not contain the planned case")
+        if status.get("best_available"):
+            best_info, best_problems = _inspect_checkpoint(best_path)
+            problems.extend(f"best.pt: {problem}" for problem in best_problems)
+            if best_info is not None and not best_problems:
+                if planned > 0 and best_info["target_loops"] != planned:
+                    problems.append(
+                        "best.pt internal target loops "
+                        f"{best_info['target_loops']!r} != plan {planned}"
+                    )
+                if best_info["experiment_core_sha256"] != identity_core_sha:
+                    problems.append(
+                        "best.pt experiment identity hash does not match "
+                        "experiment_identity.json"
+                    )
         complete = not problems
         can_resume = bool(
-            identity_ok and last_ok and metadata is not None
-            and loops is not None and target is not None
-            and int(loops) < int(target)
+            not complete
+            and last_info is not None and not last_problems
+            and metadata is not None
+            and loops is not None and target is not None and planned > 0
+            and target == planned and loops < target
         )
         hard_failure = bool(problems and not can_resume)
         return {
@@ -1076,6 +1235,17 @@ def _run_specs(
     stop_on_error: bool,
 ) -> int:
     plan = _read_json(plan_path)
+    missing_targets = [
+        str(spec.get("experiment_id")) for spec in specs
+        if int(spec.get("target_loops", 0) or 0) <= 0
+    ]
+    if missing_targets:
+        print(
+            "plan is missing target_loops for "
+            f"{len(missing_targets)} experiment(s); regenerate the matrix plan: "
+            + ", ".join(missing_targets[:5])
+        )
+        return 1
     repo_root = _repo_root()
     output_root = Path(str(plan.get("output_root", "")))
     if not output_root.is_absolute():
@@ -1091,6 +1261,25 @@ def _run_specs(
         run_dir = Path(str(spec["output_dir"]))
         if not run_dir.is_absolute():
             run_dir = repo_root / run_dir
+        if max_loops is not None and int(max_loops) != int(
+            spec["target_loops"]
+        ):
+            failed.append({
+                "experiment_id": identifier,
+                "returncode": None,
+                "problems": [
+                    f"--max-loops {max_loops} != plan target_loops "
+                    f"{spec['target_loops']}"
+                ],
+                "stderr_tail": "",
+            })
+            print(
+                f"[fail] {identifier}: --max-loops {max_loops} does not match "
+                f"the formal plan target {spec['target_loops']}"
+            )
+            if stop_on_error:
+                break
+            continue
         health = _run_health(run_dir, spec)
         if health["complete"] and not force:
             skipped.append(identifier)
@@ -1318,6 +1507,33 @@ def command_evaluate_split(args) -> int:
             f"{checkpoint}: experiment identity mismatch: "
             + "; ".join(problems[:5])
         )
+    checkpoint_info, checkpoint_problems = _inspect_checkpoint(Path(checkpoint))
+    if checkpoint_problems or checkpoint_info is None:
+        raise ExperimentCommandError(
+            f"{checkpoint}: checkpoint inspection failed: "
+            + "; ".join(checkpoint_problems[:5])
+        )
+    if checkpoint_info["loop"] != payload.get("loop"):
+        raise ExperimentCommandError(
+            f"{checkpoint}: internal loop {checkpoint_info['loop']!r} != "
+            f"loaded loop {payload.get('loop')!r}"
+        )
+    if checkpoint_info["experiment_core_sha256"] != identity.get("core_sha256"):
+        raise ExperimentCommandError(
+            f"{checkpoint}: internal experiment identity does not match "
+            "experiment_identity.json"
+        )
+    planned_loops = int((identity.get("core") or {}).get("loops", -1))
+    if checkpoint_info["target_loops"] != planned_loops:
+        raise ExperimentCommandError(
+            f"{checkpoint}: internal target loops "
+            f"{checkpoint_info['target_loops']!r} != identity {planned_loops}"
+        )
+    if case.case_id not in checkpoint_info["case_ids"]:
+        raise ExperimentCommandError(
+            f"{checkpoint}: checkpoint does not contain case {case.case_id!r}"
+        )
+    checkpoint_sha256 = file_sha256(checkpoint)
     started = time.perf_counter()
     report = evaluate_batch(
         case, batch, contact_net, air_net,
@@ -1335,7 +1551,13 @@ def command_evaluate_split(args) -> int:
         "experiment_identity_core_sha256": identity.get("core_sha256"),
         "manifest_digest": manifest.metadata.get("manifest_digest"),
         "checkpoint": str(checkpoint),
-        "checkpoint_loop": payload.get("loop"),
+        "checkpoint_loop": checkpoint_info["loop"],
+        "checkpoint_sha256": checkpoint_sha256,
+        "checkpoint_internal_loop": checkpoint_info["loop"],
+        "checkpoint_target_loops": checkpoint_info["target_loops"],
+        "checkpoint_experiment_core_sha256": (
+            checkpoint_info["experiment_core_sha256"]
+        ),
         "selected_by_validation": bool(selected),
         "mode": core.get("mode"),
         "budget_fraction": core.get("budget_fraction"),
@@ -1499,6 +1721,67 @@ def _verify_report_identity(
             problems.append(f"expected checkpoint {expected_checkpoint} is missing")
         if report.get("checkpoint_loop") is None:
             problems.append("report has no checkpoint_loop")
+        recorded_sha = report.get("checkpoint_sha256")
+        if not recorded_sha:
+            problems.append(
+                "report has no checkpoint_sha256; re-evaluate the split with "
+                "the current checkpoint"
+            )
+        current_sha = file_sha256(expected_checkpoint)
+        if recorded_sha and recorded_sha != current_sha:
+            problems.append(
+                "checkpoint content changed since this report was produced "
+                f"(recorded {recorded_sha}, current {current_sha})"
+            )
+        try:
+            planned_loops = int(spec.get("target_loops"))
+        except (TypeError, ValueError):
+            planned_loops = 0
+        if planned_loops <= 0:
+            problems.append("plan spec has no positive target_loops")
+        if expected_checkpoint.is_file():
+            info, checkpoint_problems = _inspect_checkpoint(expected_checkpoint)
+            problems.extend(
+                f"checkpoint: {problem}" for problem in checkpoint_problems
+            )
+            if info is not None and not checkpoint_problems:
+                if info["loop"] != report.get("checkpoint_loop"):
+                    problems.append(
+                        f"report checkpoint_loop {report.get('checkpoint_loop')!r} "
+                        f"!= checkpoint internal loop {info['loop']!r}"
+                    )
+                if planned_loops > 0 and info["target_loops"] != planned_loops:
+                    problems.append(
+                        "checkpoint internal target loops "
+                        f"{info['target_loops']!r} != plan {planned_loops}"
+                    )
+                if info["experiment_core_sha256"] != identity.get("core_sha256"):
+                    problems.append(
+                        "checkpoint internal experiment identity does not match "
+                        "the run identity"
+                    )
+                if info["experiment_core"].get("experiment_id") != spec.get(
+                    "experiment_id"
+                ):
+                    problems.append(
+                        "checkpoint internal experiment_id does not match the plan"
+                    )
+                if str(spec.get("case_id")) not in info["case_ids"]:
+                    problems.append(
+                        "checkpoint does not contain the planned case"
+                    )
+                if report.get("checkpoint_internal_loop") not in (
+                    None, info["loop"]
+                ):
+                    problems.append(
+                        "report checkpoint_internal_loop does not match the file"
+                    )
+                if report.get("checkpoint_target_loops") not in (
+                    None, info["target_loops"]
+                ):
+                    problems.append(
+                        "report checkpoint_target_loops does not match the file"
+                    )
     if expected_gap_removed is not None:
         gap = report.get("gap") or {}
         if int(gap.get("removed_rows", -1)) != int(expected_gap_removed):
@@ -1742,6 +2025,15 @@ def command_summarize_experiments(args) -> int:
                 )
         except ExperimentError as error:
             manifest_problems.append(str(error))
+    missing_plan_targets = [
+        str(spec.get("experiment_id")) for spec in expected
+        if int(spec.get("target_loops", 0) or 0) <= 0
+    ]
+    if missing_plan_targets:
+        manifest_problems.append(
+            "plan has no positive target_loops for "
+            f"{len(missing_plan_targets)} experiment(s); regenerate the plan"
+        )
     runs: list[dict[str, Any]] = []
     missing: list[str] = []
     failed: list[str] = []

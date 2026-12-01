@@ -2008,6 +2008,7 @@ def build_matrix(
     modes: Sequence[str],
     train_seeds: Sequence[int],
     output_root: Path | str,
+    target_loops: int,
     init_seed_offset: int = 0,
     sampling_seed_offset: int = 100000,
     pilot_modes: Sequence[str] = ("supervised", "full"),
@@ -2017,6 +2018,8 @@ def build_matrix(
 ) -> dict[str, Any]:
     from .trainer import EXPERIMENT_MODES
 
+    if int(target_loops) <= 0:
+        raise ExperimentError("target_loops must be positive")
     modes = [str(value) for value in modes]
     if not modes or any(value not in EXPERIMENT_MODES for value in modes):
         raise ExperimentError(f"modes must be from {EXPERIMENT_MODES}, got {modes!r}")
@@ -2044,6 +2047,7 @@ def build_matrix(
             "train_seed": int(seed),
             "init_seed": init_seed,
             "train_sampling_seed": sampling_seed,
+            "target_loops": int(target_loops),
             "gap": bool(gap),
             "output_dir": str(Path(output_root) / "runs" / identifier),
             "manifest_digest": manifest_digest,

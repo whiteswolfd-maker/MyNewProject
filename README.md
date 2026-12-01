@@ -654,8 +654,10 @@ summarize-experiments  汇总完成/失败/缺失、逐种子与配对差值
 评价；训练循环不读取测试性能。验证和接触可评价必须**完全覆盖**（evaluable ==
 reference-valid）才生成 `best.pt`；部分覆盖结果只作诊断，不进入主比较，也不会
 把 `last.pt` 冒充验证最优。汇总核对每份报告的 experiment_id、manifest、split、
-checkpoint、选模状态和固定评价点数量；任一不匹配即拒绝。`run-matrix` 还核对
-身份文件、检查点、完整 loop 数，不会把空目录或未完成 run 当作成功跳过。
+checkpoint、选模状态、固定评价点数量，并重新计算 `checkpoint_sha256`、核对
+检查点内部 loop/身份/目标轮数；任一不匹配即拒绝。`run-matrix` 以计划中的
+`target_loops` 为正式轮数基准，核对身份文件、可加载检查点、metadata 与检查点
+内部目标/完成轮数，不会把空目录、`--max-loops` 短试跑或损坏检查点当作成功跳过。
 
 `configs/contact_air/experiments/r50_smoke.yaml` 是小网络 2-loop 工程检查，不是
 精度结果。`scripts/run_contact_air_experiment_pipeline.py` 只是按顺序调用上述

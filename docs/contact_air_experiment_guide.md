@@ -294,7 +294,9 @@ JSON 中 `frame_split.block_counts = {train:69, validation:15, test:15}`，
   --config configs/contact_air/experiments/r50_controlled.yaml
 ```
 
-输出：`outputs/contact_air_experiments/matrix_plan.json`。
+输出：`outputs/contact_air_experiments/matrix_plan.json`。计划中每个 spec 都记录
+`target_loops`（本配置 4000）；`run-matrix` 和 `summarize-experiments` 以此作为
+正式轮数基准，不会接受同目录下 `--max-loops` 短试跑留下的 2/2 元数据。
 
 ### 6.5 执行 pilot（正式二组，4000 loops）
 
@@ -377,7 +379,10 @@ JSON 中 `frame_split.block_counts = {train:69, validation:15, test:15}`，
 输出：`test_report.json`、`test_report_per_row.npz`。成功标志：退出码 0；报告
 包含 `air.fields.{rho,u,p}` 的 `reference_valid / evaluable / out_of_domain /
 non_finite_prediction / coverage / rmse / mae`，`contact` 的违反量统计和覆盖率，
-以及 `selection` 门槛结果。PDE 诊断是补充项，可能因几何无效标为
+以及 `selection` 门槛结果。报告还会记录 `checkpoint_sha256`、
+`checkpoint_internal_loop`、`checkpoint_target_loops` 和检查点内部身份；
+如果同一路径的 `best.pt` 在评价后被替换，汇总会因 SHA-256 或内部 loop 不一致
+拒绝旧报告并要求重新评价。PDE 诊断是补充项，可能因几何无效标为
 `available: false`，不影响主指标。
 
 若没有通过完全覆盖门槛的 `best.pt`，默认拒绝用 `last.pt` 代替。仅做诊断时：
@@ -412,7 +417,8 @@ non_finite_prediction / coverage / rmse / mae`，`contact` 的违反量统计和
 `completion_failures` 为空；每个 (mode,budget) 组有 `n`、`n_validation_complete`、
 `n_test_complete`、逐种子结果与 mean/std。默认按预期清单核对 27 个身份，并核验
 每份报告的 experiment_id、manifest、split、checkpoint、选模状态和固定评价点；
-任一不匹配都以非零退出。部分覆盖结果只出现在 `partial_coverage_runs`，不进入
+还会重新计算 `checkpoint_sha256` 并核对检查点内部 loop/身份/目标轮数，任一
+不匹配都以非零退出。部分覆盖结果只出现在 `partial_coverage_runs`，不进入
 主比较。测试报告缺失时 `--require-test` 退出非零；gap 计划缺 gap 报告默认失败。
 
 ---
@@ -512,10 +518,15 @@ manifest 或计划。正式训练命令与 R50 相同，只是 `--config` 换成
 8. PDE 残差只在独立固定配点上作为补充诊断，不替代真实留出误差。
 9. 汇总会核对每份报告的 experiment_id、manifest digest、split、checkpoint
    （测试/gap 必须是 `best.pt` 且 `selected_by_validation=true`）、固定评价点
-   数量和 gap 移除数量；任一不匹配即拒绝汇总并以非零退出。
-10. `run-matrix` 不把只有 `state=completed` 的目录当作完成：还要求身份文件、
-   `last.pt`、按规则应有的 `best.pt`、完整 loop 数和身份一致；检查失败则
-   记录失败或以 `--resume` 续训，不会静默跳过。
+   数量和 gap 移除数量；还会重新计算 `checkpoint_sha256`，并核对文件内部
+   loop 与报告 `checkpoint_loop`、内部身份与报告身份、内部目标轮数与计划。
+   任一不匹配（包括同一路径的 `best.pt` 被更新）即拒绝汇总并以非零退出。
+10. `run-matrix` 不把只有 `state=completed` 的目录当作完成：要求计划的
+   `target_loops`、身份文件、`last.pt`、按规则应有的 `best.pt`、metadata/
+   identity/checkpoint 的目标轮数一致，`loops_completed == target_loop`，且
+   `last.pt` 能正常加载、内部 loop 等于 metadata 完成轮数、内部身份匹配；
+   1 字节或损坏的检查点不通过。检查失败则记录失败或以 `--resume` 续训，不会
+   静默跳过。正式计划的 4000 轮不会被同目录下 `--max-loops 2` 的短试跑冒充。
 11. 三个训练种子的波动称为“固定划分下的训练波动”，不是独立工况不确定性。
 12. 本流程不预设 PINN 优势；结果可以是无优势、局部优势或训练失败。
 
@@ -531,8 +542,9 @@ manifest 或计划。正式训练命令与 R50 相同，只是 `--config` 换成
   run、固定测试评价、汇总；
 - 真实数据上的 gap smoke：2-loop supervised run 与 gap-test 评价；
 - 全量测试套件（311 passed）与新进程 CLI 链路；新增测试覆盖缺口验证排除、
-  完全覆盖选模、报告身份/checkpoint/split/固定评价点核验、完成状态健康检查
-  和 gap 报告缺失/错配拒绝。
+  完全覆盖选模、报告身份/checkpoint/split/固定评价点核验、完成状态健康检查、
+  计划 target_loops 与身份/metadata/检查点内部轮数核对、损坏检查点拒绝、
+  检查点内容 SHA-256 变化后旧报告拒绝，以及 gap 报告缺失/错配拒绝。
 
 尚未运行（已配置、等待正式执行）：
 

@@ -270,13 +270,13 @@ def test_training_seed_does_not_change_fixed_test_rows(tmp_path):
         case_id=case.case_id,
         manifest_digest=manifest.metadata["manifest_digest"],
         settings=settings, modes=["supervised", "full"],
-        train_seeds=[1], output_root=tmp_path / "a",
+        train_seeds=[1], output_root=tmp_path / "a", target_loops=2,
     )
     matrix_b = ex.build_matrix(
         case_id=case.case_id,
         manifest_digest=manifest.metadata["manifest_digest"],
         settings=settings, modes=["supervised", "full"],
-        train_seeds=[2], output_root=tmp_path / "b",
+        train_seeds=[2], output_root=tmp_path / "b", target_loops=2,
     )
     assert matrix_a["manifest_digest"] == matrix_b["manifest_digest"]
     batch_a = ex.fixed_batch_for_split(case, manifest, "test")
@@ -761,9 +761,31 @@ def test_gap_manifest_removes_only_internal_air_labels(tmp_path):
     assert int(gap_batch.t_contact.numel()) == 0
 
 
+def _write_checkpoint(
+    path: Path, *, loop: int, target_loops: int, core_sha256: str,
+    experiment_id: str, case_id: str,
+) -> None:
+    torch.save({
+        "format": "spherical_blast_pinn.contact_air_checkpoint",
+        "version": 5,
+        "loop": int(loop),
+        "config": {"loops": int(target_loops), "seed": 7},
+        "experiment": {
+            "core": {
+                "experiment_id": experiment_id,
+                "case_id": case_id,
+                "loops": int(target_loops),
+            },
+            "core_sha256": core_sha256,
+        },
+        "case_ids": [case_id],
+    }, path)
+
+
 def _fake_report(
     *, case_id, experiment_id, manifest_digest, identity_core, mode,
     budget, seed, split, rows, contact_rows, checkpoint=None,
+    checkpoint_sha256=None, checkpoint_loop=1, checkpoint_target_loops=2,
     selected=True, coverage=1.0, gap_removed=None,
 ):
     fields = {
@@ -791,7 +813,19 @@ def _fake_report(
         "evaluation_rows": rows,
         "contact_rows": contact_rows,
         "checkpoint": checkpoint,
-        "checkpoint_loop": 1 if split != "validation" else None,
+        "checkpoint_loop": checkpoint_loop if split != "validation" else None,
+        "checkpoint_sha256": (
+            checkpoint_sha256 if split != "validation" else None
+        ),
+        "checkpoint_internal_loop": (
+            checkpoint_loop if split != "validation" else None
+        ),
+        "checkpoint_target_loops": (
+            checkpoint_target_loops if split != "validation" else None
+        ),
+        "checkpoint_experiment_core_sha256": (
+            identity_core if split != "validation" else None
+        ),
         "selected_by_validation": selected if split != "validation" else None,
         "air": {
             "requested": rows,
@@ -867,10 +901,15 @@ def test_partial_coverage_is_not_a_valid_selection():
 def test_report_identity_verification_rejects_wrong_report(tmp_path):
     run_dir = tmp_path / "run"
     run_dir.mkdir()
-    (run_dir / "best.pt").write_bytes(b"x")
+    _write_checkpoint(
+        run_dir / "best.pt", loop=1, target_loops=2,
+        core_sha256="core-1", experiment_id="exp-1", case_id="c",
+    )
+    checkpoint_sha = ex.file_sha256(run_dir / "best.pt")
     spec = {
         "experiment_id": "exp-1", "case_id": "c", "mode": "full",
         "budget_fraction": 0.1, "budget_key": "0.10", "train_seed": 7,
+        "target_loops": 2,
     }
     plan = {"manifest_digest": "manifest-1"}
     identity = {"core_sha256": "core-1"}
@@ -878,7 +917,9 @@ def test_report_identity_verification_rejects_wrong_report(tmp_path):
         case_id="c", experiment_id="exp-1", manifest_digest="manifest-1",
         identity_core="core-1", mode="full", budget=0.1, seed=7,
         split="test", rows=10, contact_rows=2,
-        checkpoint=str(run_dir / "best.pt"), selected=True,
+        checkpoint=str(run_dir / "best.pt"),
+        checkpoint_sha256=checkpoint_sha, checkpoint_loop=1,
+        checkpoint_target_loops=2, selected=True,
     )
     assert experiment_cli._verify_report_identity(
         good, spec=spec, plan=plan, identity=identity, run_dir=run_dir,
@@ -898,6 +939,9 @@ def test_report_identity_verification_rejects_wrong_report(tmp_path):
         ("selected_by_validation", False),
         ("checkpoint", str(tmp_path / "other.pt")),
         ("checkpoint_loop", None),
+        ("checkpoint_loop", 2),
+        ("checkpoint_sha256", "not-the-file-hash"),
+        ("checkpoint_target_loops", 3),
     ]
     for key, value in mutations:
         report = dict(good)
@@ -908,7 +952,23 @@ def test_report_identity_verification_rejects_wrong_report(tmp_path):
             require_selected=True,
         )
         assert problems, key
+    # Updating best.pt after the report must invalidate the report.
+    _write_checkpoint(
+        run_dir / "best.pt", loop=2, target_loops=2,
+        core_sha256="core-1", experiment_id="exp-1", case_id="c",
+    )
+    problems = experiment_cli._verify_report_identity(
+        good, spec=spec, plan=plan, identity=identity, run_dir=run_dir,
+        split="test", expected_rows=10, expected_contact_rows=2,
+        require_selected=True,
+    )
+    assert any("content changed" in problem for problem in problems)
+    _write_checkpoint(
+        run_dir / "best.pt", loop=1, target_loops=2,
+        core_sha256="core-1", experiment_id="exp-1", case_id="c",
+    )
     no_flag = dict(good)
+    no_flag["checkpoint_sha256"] = ex.file_sha256(run_dir / "best.pt")
     no_flag["selection"] = {"qualified": True}
     assert experiment_cli._verify_report_identity(
         no_flag, spec=spec, plan=plan, identity=identity, run_dir=run_dir,
@@ -918,7 +978,9 @@ def test_report_identity_verification_rejects_wrong_report(tmp_path):
 
 
 def test_run_health_rejects_fake_completed_runs(tmp_path):
-    spec = {"experiment_id": "exp-1"}
+    spec = {
+        "experiment_id": "exp-1", "case_id": "c", "target_loops": 2,
+    }
     run_dir = tmp_path / "run"
     run_dir.mkdir()
     _write_json(run_dir / "run_status.json", {
@@ -930,24 +992,56 @@ def test_run_health_rejects_fake_completed_runs(tmp_path):
     assert health["hard_failure"] is True
     assert any("identity" in problem for problem in health["problems"])
 
-    identity = {"core": {"experiment_id": "exp-1"}, "core_sha256": "core"}
+    identity = {
+        "core": {
+            "experiment_id": "exp-1", "case_id": "c", "loops": 2,
+        },
+        "core_sha256": "core",
+    }
     metadata = {
         "identity": identity, "loops_completed": 2, "target_loop": 2,
     }
     _write_json(run_dir / "experiment_identity.json", identity)
     _write_json(run_dir / "run_metadata.json", metadata)
-    (run_dir / "last.pt").write_bytes(b"x")
-    (run_dir / "best.pt").write_bytes(b"x")
+    _write_checkpoint(
+        run_dir / "last.pt", loop=2, target_loops=2,
+        core_sha256="core", experiment_id="exp-1", case_id="c",
+    )
+    _write_checkpoint(
+        run_dir / "best.pt", loop=1, target_loops=2,
+        core_sha256="core", experiment_id="exp-1", case_id="c",
+    )
     health = experiment_cli._run_health(run_dir, spec)
     assert health["complete"] is True
     assert health["hard_failure"] is False
 
     metadata["loops_completed"] = 1
     _write_json(run_dir / "run_metadata.json", metadata)
+    _write_checkpoint(
+        run_dir / "last.pt", loop=1, target_loops=2,
+        core_sha256="core", experiment_id="exp-1", case_id="c",
+    )
     health = experiment_cli._run_health(run_dir, spec)
     assert health["complete"] is False
     assert health["can_resume"] is True
     assert health["hard_failure"] is False
+
+    # A formal plan asking for 4000 loops must reject a 2-loop test run left in
+    # the same output directory, even though its own metadata says 2/2.
+    formal_spec = dict(spec, target_loops=4000)
+    health = experiment_cli._run_health(run_dir, formal_spec)
+    assert health["complete"] is False
+    assert health["hard_failure"] is True
+    assert any("4000" in problem for problem in health["problems"])
+
+    # A one-byte checkpoint is not a checkpoint.
+    metadata["loops_completed"] = 2
+    _write_json(run_dir / "run_metadata.json", metadata)
+    (run_dir / "last.pt").write_bytes(b"x")
+    health = experiment_cli._run_health(run_dir, spec)
+    assert health["complete"] is False
+    assert health["hard_failure"] is True
+    assert any("cannot be loaded" in problem for problem in health["problems"])
 
 
 def test_summary_rejects_missing_or_foreign_gap_report(tmp_path):
@@ -962,8 +1056,8 @@ def test_summary_rejects_missing_or_foreign_gap_report(tmp_path):
     spec = {
         "experiment_id": "gap-exp", "case_id": case_id,
         "mode": "supervised", "budget_fraction": 1.0,
-        "budget_key": "1.00", "train_seed": 7, "gap": True,
-        "output_dir": str(tmp_path / "run"),
+        "budget_key": "1.00", "train_seed": 7, "target_loops": 1,
+        "gap": True, "output_dir": str(tmp_path / "run"),
     }
     plan = {
         "case_id": case_id,
@@ -982,7 +1076,7 @@ def test_summary_rejects_missing_or_foreign_gap_report(tmp_path):
         "core": {
             "experiment_id": "gap-exp", "case_id": case_id,
             "mode": "supervised", "budget_key": "1.00",
-            "train_seed": 7,
+            "train_seed": 7, "loops": 1,
             "manifest_digest": plan["manifest_digest"],
         },
         "core_sha256": identity_core,
@@ -991,10 +1085,21 @@ def test_summary_rejects_missing_or_foreign_gap_report(tmp_path):
         "experiment_id": "gap-exp", "state": "completed",
         "best_available": True,
     })
-    (run_dir / "best.pt").write_bytes(b"x")
-    (run_dir / "last.pt").write_bytes(b"x")
+    _write_checkpoint(
+        run_dir / "best.pt", loop=1, target_loops=1,
+        core_sha256=identity_core, experiment_id="gap-exp",
+        case_id=case_id,
+    )
+    _write_checkpoint(
+        run_dir / "last.pt", loop=1, target_loops=1,
+        core_sha256=identity_core, experiment_id="gap-exp",
+        case_id=case_id,
+    )
+    checkpoint_sha = ex.file_sha256(run_dir / "best.pt")
     _write_json(run_dir / "run_metadata.json", {
-        "identity": {"core": {"experiment_id": "gap-exp"}},
+        "identity": {"core": {
+            "experiment_id": "gap-exp", "case_id": case_id, "loops": 1,
+        }},
         "loops_completed": 1,
         "target_loop": 1,
     })
@@ -1017,7 +1122,9 @@ def test_summary_rejects_missing_or_foreign_gap_report(tmp_path):
         manifest_digest=plan["manifest_digest"], identity_core=identity_core,
         mode="supervised", budget=1.0, seed=7, split="test",
         rows=test_rows, contact_rows=test_contact,
-        checkpoint=str(run_dir / "best.pt"), selected=True,
+        checkpoint=str(run_dir / "best.pt"),
+        checkpoint_sha256=checkpoint_sha, checkpoint_loop=1,
+        checkpoint_target_loops=1, selected=True,
     )
     _write_json(run_dir / "test_report.json", test_report)
     output = tmp_path / "summary.json"
@@ -1036,7 +1143,9 @@ def test_summary_rejects_missing_or_foreign_gap_report(tmp_path):
         manifest_digest=plan["manifest_digest"], identity_core=identity_core,
         mode="supervised", budget=1.0, seed=7, split="gap",
         rows=gap_rows, contact_rows=0,
-        checkpoint=str(run_dir / "best.pt"), selected=True,
+        checkpoint=str(run_dir / "best.pt"),
+        checkpoint_sha256=checkpoint_sha, checkpoint_loop=1,
+        checkpoint_target_loops=1, selected=True,
         gap_removed=gap_removed,
     )
     _write_json(run_dir / "gap_report.json", foreign)
@@ -1049,6 +1158,21 @@ def test_summary_rejects_missing_or_foreign_gap_report(tmp_path):
     assert experiment_cli.command_summarize_experiments(args) == 0
     summary = json.loads(output.read_text(encoding="utf-8"))
     assert summary["integrity_failures"] == []
+
+    # A stale test report whose recorded loop or checkpoint hash does not match
+    # the current best.pt must be rejected by the summary.
+    stale = dict(test_report)
+    stale["checkpoint_loop"] = 999
+    _write_json(run_dir / "test_report.json", stale)
+    assert experiment_cli.command_summarize_experiments(args) == 1
+    summary = json.loads(output.read_text(encoding="utf-8"))
+    assert summary["integrity_failures"]
+    stale = dict(test_report)
+    stale["checkpoint_sha256"] = "old-hash"
+    _write_json(run_dir / "test_report.json", stale)
+    assert experiment_cli.command_summarize_experiments(args) == 1
+    _write_json(run_dir / "test_report.json", test_report)
+    assert experiment_cli.command_summarize_experiments(args) == 0
 
 
 def _write_json(path: Path, payload) -> None:
