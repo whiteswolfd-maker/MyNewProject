@@ -96,15 +96,30 @@ air_budget_fraction=1.00     1,751,618 条（完整候选训练池）
 固定验证/测试点：
 
 ```text
-验证池行数          385,046；固定验证评价点 8,192
-测试池行数          367,530；固定测试评价点 16,384
-接触可用帧          994
-接触训练/验证/测试   683 / 150 / 150
-接触初始帧          1（t0，强制在训练块）
+主实验验证池行数      385,046；固定验证评价点 8,192
+主实验测试池行数      367,530；固定测试评价点 16,384
+接触可用帧            994
+接触训练/验证/测试     683 / 150 / 150
+接触初始帧            1（t0，强制在训练块）
 ```
 
 验证/测试点在 manifest 中预先固定，不随模型、模式或训练种子改变。数据量大时
 按 `chunk_size: 8192` 分块评价。
+
+**Gap 实验的验证排除**：缺口 manifest 不使用上述完整验证池。缺口时间区间
+`tau ∈ [0.4,0.6]` 内的空气标签同时从训练和验证中移除；验证只能使用缺口外
+空气标签。R50 gap manifest 实际计数：
+
+```text
+原始验证空气行        385,046
+缺口内验证空气行       57,484   （排除，不参与选模）
+缺口外验证空气行      327,562
+固定验证评价点          8,192   （全部在缺口外）
+```
+
+接触标签、激波轨迹、初值/边界仍按既定条件保留，因此缺口实验仍可评价接触项；
+但用于 `best.pt` 选择的空气场验证点绝不包含缺口内答案。如果某次划分使缺口
+外验证点为空，manifest 生成直接报错，而不是退回使用缺口内标签。
 
 `t_end`、给定 `R_s/D_s`、初始几何和 PDE 采样范围不因标签限制而改变。实现上
 不使用 `subset_frames` 来构造训练池（它会重算 `t_end`）；只替换观测池和接触
@@ -184,7 +199,7 @@ runs/<experiment_id>/
   train_log.jsonl             # 每个 loop 的完整记录
   validation_history.jsonl    # 每次验证的门槛、覆盖率、分数
   validation_report.json      # 最终验证（best 选择依据）
-  best.pt                     # 仅当验证覆盖门槛通过并优于历史
+  best.pt                     # 仅当验证完全覆盖、门槛通过并优于历史
   last.pt                     # 最后状态
   label_access.json           # 允许/实际访问的唯一标签、总抽样、逐字段有效数
   test_report.json            # 独立测试（evaluate-split --split test）
@@ -318,8 +333,11 @@ JSON 中 `frame_split.block_counts = {train:69, validation:15, test:15}`，
 
 成功标志：`run-matrix` 退出码 0；
 `outputs/contact_air_experiments/matrix_status.json` 中 `failed`、`missing` 为空。
-已完成的 run 会被跳过；失败或未完成但有 `last.pt` 的 run 会自动带 `--resume`
-重入同一身份。不会因为某次失败而静默汇总成功文件。
+只有同时满足 `state=completed`、身份文件存在、`last.pt` 存在、按规则应有的
+`best.pt` 存在且 `loops_completed == target_loop` 的 run 才会被跳过。只是一个
+`state=completed` 的空目录/缺检查点目录会记为失败。失败或未完成但有
+`last.pt` 的 run 会自动带 `--resume` 重入同一身份；子进程退出 0 后还会再次
+执行完成检查。不会因为某次失败而静默汇总成功文件。
 
 单次运行（调试/补跑）：
 
@@ -362,7 +380,7 @@ non_finite_prediction / coverage / rmse / mae`，`contact` 的违反量统计和
 以及 `selection` 门槛结果。PDE 诊断是补充项，可能因几何无效标为
 `available: false`，不影响主指标。
 
-若没有通过覆盖门槛的 `best.pt`，默认拒绝用 `last.pt` 代替。仅做诊断时：
+若没有通过完全覆盖门槛的 `best.pt`，默认拒绝用 `last.pt` 代替。仅做诊断时：
 
 ```powershell
 ... --split test --checkpoint last.pt --allow-unselected
@@ -390,9 +408,12 @@ non_finite_prediction / coverage / rmse / mae`，`contact` 的违反量统计和
 ```
 
 输出：`outputs/contact_air_experiments/experiment_summary.json`。
-成功标志（全部完成后）：退出码 0；`failed`、`missing` 为空；每个
-(mode,budget) 组有 `n`、`expected`、逐种子结果与 mean/std；默认按预期清单
-核对 27 个身份，不会只汇总成功文件。若测试报告缺失，`--require-test` 退出非零。
+成功标志（全部完成后）：退出码 0；`failed`、`missing`、`integrity_failures`、
+`completion_failures` 为空；每个 (mode,budget) 组有 `n`、`n_validation_complete`、
+`n_test_complete`、逐种子结果与 mean/std。默认按预期清单核对 27 个身份，并核验
+每份报告的 experiment_id、manifest、split、checkpoint、选模状态和固定评价点；
+任一不匹配都以非零退出。部分覆盖结果只出现在 `partial_coverage_runs`，不进入
+主比较。测试报告缺失时 `--require-test` 退出非零；gap 计划缺 gap 报告默认失败。
 
 ---
 
@@ -423,7 +444,8 @@ tau 区间             [0.4, 0.6]
 缺口外训练标签        1,416,818 行
 ```
 
-缺口内空气标签是专用 gap-test，不进入训练或选模；其他验证/测试标签保持互斥。
+缺口内空气标签是专用 gap-test，不进入训练或选模；缺口内验证空气行（57,484）
+也被排除，缺口外验证行（327,562）另设固定评价点。其他验证/测试标签保持互斥。
 缺口内仍保留给定激波轨迹、训练侧接触标签、初值/边界、PDE/界面/右边界约束，因此
 只能称为“连续缺失空气观测重建”，不是完全盲外推，也不是所有信息缺失。
 
@@ -478,17 +500,24 @@ manifest 或计划。正式训练命令与 R50 相同，只是 `--config` 换成
 1. 所有结果都在“给定 `R_s(t)`、`dR_s/dt`”条件下解释；`R_s/D_s` 共同给定。
 2. 分别报告空气训练标签、接触训练标签和外部轨迹数量；1% 仅指空气标签。
 3. 训练/验证/测试由 manifest 固定；测试不参与选模，训练循环不读取测试性能。
-4. 验证覆盖门槛是预先固定的：三个空气场逐字段覆盖率 ≥ 0.95，接触可评价
-   覆盖率 ≥ 0.95；不满足的模型不生成 `best.pt`。没有合格模型时明确报告，
-   不把 `last.pt` 冒充验证最优。
+4. 验证覆盖门槛是 **完全覆盖**：三个空气场逐字段 `evaluable == reference_valid`，
+   接触可评价覆盖率也必须是 1.0。部分覆盖的结果不生成 `best.pt`，也不进入
+   默认主比较。没有合格模型时明确报告，不把 `last.pt` 冒充验证最优。
 5. 主指标为 rho/u/p 固定尺度归一化 RMSE、MAE；接触区间违反量 mean/RMSE/max；
    接触区间覆盖率；评价点覆盖率；训练和推理耗时（分别标注范围）。
 6. 域外点计数后排除，不 clamp 成正常预测；非有限预测单独计数。
-7. 测试覆盖不完整时报告部分覆盖误差与缺失数量，不与完整覆盖结果直接排名；
+7. 只有完全覆盖的验证/测试/gap 结果进入组均值、标准差和配对差值；部分覆盖
+   结果在 `partial_coverage_runs` 中单独列出，禁止与完整覆盖结果直接排名。
    共同可评价子集只在 `supplementary_common_evaluable_subset` 中标注为补充。
 8. PDE 残差只在独立固定配点上作为补充诊断，不替代真实留出误差。
-9. 三个训练种子的波动称为“固定划分下的训练波动”，不是独立工况不确定性。
-10. 本流程不预设 PINN 优势；结果可以是无优势、局部优势或训练失败。
+9. 汇总会核对每份报告的 experiment_id、manifest digest、split、checkpoint
+   （测试/gap 必须是 `best.pt` 且 `selected_by_validation=true`）、固定评价点
+   数量和 gap 移除数量；任一不匹配即拒绝汇总并以非零退出。
+10. `run-matrix` 不把只有 `state=completed` 的目录当作完成：还要求身份文件、
+   `last.pt`、按规则应有的 `best.pt`、完整 loop 数和身份一致；检查失败则
+   记录失败或以 `--resume` 续训，不会静默跳过。
+11. 三个训练种子的波动称为“固定划分下的训练波动”，不是独立工况不确定性。
+12. 本流程不预设 PINN 优势；结果可以是无优势、局部优势或训练失败。
 
 ---
 
@@ -501,7 +530,9 @@ manifest 或计划。正式训练命令与 R50 相同，只是 `--config` 换成
 - 真实数据上的 R50 smoke：9 个 `supervised/no_pde/full × 1%/10%/100%` 2-loop
   run、固定测试评价、汇总；
 - 真实数据上的 gap smoke：2-loop supervised run 与 gap-test 评价；
-- 全量测试套件（307 passed）与新进程 CLI 链路。
+- 全量测试套件（311 passed）与新进程 CLI 链路；新增测试覆盖缺口验证排除、
+  完全覆盖选模、报告身份/checkpoint/split/固定评价点核验、完成状态健康检查
+  和 gap 报告缺失/错配拒绝。
 
 尚未运行（已配置、等待正式执行）：
 

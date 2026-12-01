@@ -116,8 +116,12 @@ contact_air:
     min_candidate_frames: 30
     selection:
       score: mean_air_plus_contact_violation
-      min_air_field_coverage: 0.95
-      min_contact_evaluable_coverage: 0.95
+      # Full coverage is required for best.pt and for the primary comparison.
+      # A model that drops hard points cannot win by evaluating fewer rows;
+      # partial-coverage results are reported separately as diagnostics.
+      min_air_field_coverage: 1.0
+      min_contact_evaluable_coverage: 1.0
+      require_full_coverage: true
       chunk_size: 8192
     output_root: outputs/contact_air_experiments
     pilot:

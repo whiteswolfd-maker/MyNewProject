@@ -651,8 +651,11 @@ summarize-experiments  汇总完成/失败/缺失、逐种子与配对差值
 
 正式矩阵为 3 模式 × 3 预算 × 3 训练种子 = 27 次；`plan-experiments` 先给 pilot
 2 次，`batch 1` 为 A/C 18 次，`batch 2` 为 B 9 次。测试只在选模规则固定后单独
-评价；训练循环不读取测试性能。验证低于预先声明的覆盖率门槛时不生成
-`best.pt`，不会把 `last.pt` 冒充验证最优。
+评价；训练循环不读取测试性能。验证和接触可评价必须**完全覆盖**（evaluable ==
+reference-valid）才生成 `best.pt`；部分覆盖结果只作诊断，不进入主比较，也不会
+把 `last.pt` 冒充验证最优。汇总核对每份报告的 experiment_id、manifest、split、
+checkpoint、选模状态和固定评价点数量；任一不匹配即拒绝。`run-matrix` 还核对
+身份文件、检查点、完整 loop 数，不会把空目录或未完成 run 当作成功跳过。
 
 `configs/contact_air/experiments/r50_smoke.yaml` 是小网络 2-loop 工程检查，不是
 精度结果。`scripts/run_contact_air_experiment_pipeline.py` 只是按顺序调用上述

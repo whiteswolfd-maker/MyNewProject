@@ -38,8 +38,9 @@ from .sampling import CaseBatch
 
 @dataclass(frozen=True)
 class EvaluationSettings:
-    min_air_field_coverage: float = 0.95
-    min_contact_evaluable_coverage: float = 0.95
+    min_air_field_coverage: float = 1.0
+    min_contact_evaluable_coverage: float = 1.0
+    require_full_coverage: bool = True
     chunk_size: int = 8192
     score: str = "mean_air_plus_contact_violation"
 
@@ -48,6 +49,8 @@ class EvaluationSettings:
             value = float(getattr(self, name))
             if not (0.0 <= value <= 1.0):
                 raise LossError(f"{name} must lie in [0, 1]")
+        if not isinstance(self.require_full_coverage, bool):
+            raise LossError("require_full_coverage must be a boolean")
         if int(self.chunk_size) < 1:
             raise LossError("chunk_size must be at least 1")
         if self.score not in ("mean_air_plus_contact_violation",):
@@ -58,10 +61,13 @@ class EvaluationSettings:
         payload = dict(payload or {})
         return cls(
             min_air_field_coverage=float(
-                payload.get("min_air_field_coverage", 0.95)
+                payload.get("min_air_field_coverage", 1.0)
             ),
             min_contact_evaluable_coverage=float(
-                payload.get("min_contact_evaluable_coverage", 0.95)
+                payload.get("min_contact_evaluable_coverage", 1.0)
+            ),
+            require_full_coverage=bool(
+                payload.get("require_full_coverage", True)
             ),
             chunk_size=int(payload.get("chunk_size", 8192)),
             score=str(
@@ -76,12 +82,15 @@ class EvaluationSettings:
             "score": self.score,
             "min_air_field_coverage": self.min_air_field_coverage,
             "min_contact_evaluable_coverage": self.min_contact_evaluable_coverage,
+            "require_full_coverage": self.require_full_coverage,
             "chunk_size": self.chunk_size,
             "rule": (
-                "best.pt is saved only when every field coverage meets the gate "
-                "and the contact evaluable coverage meets its gate; score = mean "
-                "of the three normalized air RMSEs + the R_sep-normalized "
-                "contact-interval violation RMSE.  No test data enters selection."
+                "best.pt is saved only when every field has FULL coverage "
+                "(evaluable == reference-valid) and the contact evaluable "
+                "coverage is full; partial-coverage results are diagnostics and "
+                "never enter the primary comparison.  Score = mean of the three "
+                "normalized air RMSEs + the R_sep-normalized contact-interval "
+                "violation RMSE.  No test data enters selection."
             ),
         }
 
@@ -446,10 +455,51 @@ def evaluate_batch(
     return report
 
 
+def report_coverage_status(report: Mapping[str, Any]) -> dict[str, Any]:
+    """Whether every fixed reference-valid row is evaluable.
+
+    A model that silently drops hard points gets a smaller error on the
+    remaining rows.  This status is intentionally strict: any missing air-field
+    row or non-evaluable contact row makes the result partial.  Partial results
+    are reported but are excluded from the primary comparison and from
+    best-model selection.
+    """
+    reasons: list[str] = []
+    fields = report.get("air", {}).get("fields", {}) or {}
+    any_reference = False
+    for name in ("rho", "u", "p"):
+        entry = fields.get(name, {}) or {}
+        reference = int(entry.get("reference_valid", 0))
+        if reference <= 0:
+            continue
+        any_reference = True
+        coverage = entry.get("coverage")
+        if coverage is None or float(coverage) < 1.0 - 1.0e-12:
+            reasons.append(
+                f"{name} coverage {coverage!r} is not full "
+                f"({entry.get('evaluable')}/{reference})"
+            )
+    contact = report.get("contact", {}) or {}
+    requested = int(contact.get("requested", 0))
+    if requested > 0:
+        coverage = contact.get("evaluable_coverage")
+        if coverage is None or float(coverage) < 1.0 - 1.0e-12:
+            reasons.append(
+                f"contact evaluable coverage {coverage!r} is not full "
+                f"({contact.get('evaluable')}/{requested})"
+            )
+    if not any_reference:
+        reasons.append("no air field has any reference-valid row")
+    return {"complete": not reasons, "reasons": reasons}
+
+
 def selection_from_report(
     report: Mapping[str, Any], settings: EvaluationSettings,
 ) -> dict[str, Any]:
     gate_reasons: list[str] = []
+    coverage_status = report_coverage_status(report)
+    if settings.require_full_coverage and not coverage_status["complete"]:
+        gate_reasons.extend(coverage_status["reasons"])
     fields = report.get("air", {}).get("fields", {})
     available_rmse: list[float] = []
     for name in ("rho", "u", "p"):
@@ -480,21 +530,28 @@ def selection_from_report(
         raw_score = float(np.mean(available_rmse))
         if contact.get("violation_rmse") is not None:
             raw_score += float(contact["violation_rmse"])
-    qualified = not gate_reasons and raw_score is not None
+    # De-duplicate gate reasons while preserving order.
+    deduped = list(dict.fromkeys(gate_reasons))
+    qualified = not deduped and raw_score is not None
     return {
         "qualified": bool(qualified),
         "score": float(raw_score) if qualified else None,
         "raw_score": raw_score,
-        "gate_reasons": gate_reasons,
+        "gate_reasons": deduped,
+        "coverage_complete": bool(coverage_status["complete"]),
+        "coverage_reasons": list(coverage_status["reasons"]),
+        "partial_coverage": not bool(coverage_status["complete"]),
         "gate": {
             "min_air_field_coverage": settings.min_air_field_coverage,
             "min_contact_evaluable_coverage": (
                 settings.min_contact_evaluable_coverage
             ),
+            "require_full_coverage": settings.require_full_coverage,
         },
         "note": (
-            "a run below the coverage gate is not eligible for best.pt; last.pt "
-            "is never relabelled as a validation-best model"
+            "a run with partial coverage, or below the coverage gate, is not "
+            "eligible for best.pt; last.pt is never relabelled as a "
+            "validation-best model"
         ),
     }
 
@@ -522,17 +579,48 @@ def aggregate_reports(
         for reason in report.get("selection", {}).get("gate_reasons", [])
     ]
     available = [float(value) for value in scores if value is not None]
-    return {
+    coverage_complete = all(
+        bool(
+            report.get("selection", {}).get("coverage_complete")
+        )
+        for report in reports
+    )
+    coverage_reasons = [
+        f"{report.get('case_id')}: {reason}"
+        for report in reports
+        for reason in report.get("selection", {}).get("coverage_reasons", [])
+    ]
+    aggregate_score = (
+        float(np.mean(available)) if qualified and available else None
+    )
+    aggregate = {
         "evaluable": bool(available),
         "qualified": bool(qualified and available),
-        "score": float(np.mean(available)) if qualified and available else None,
+        "score": aggregate_score,
         "raw_score": float(np.mean(available)) if available else None,
+        "coverage_complete": bool(coverage_complete),
+        "coverage_reasons": coverage_reasons,
+        "partial_coverage": not bool(coverage_complete),
         "reason": None if qualified and available else (
             "; ".join(reasons) if reasons else "no evaluable validation point"
         ),
         "gate": settings.as_dict(),
         "cases": list(reports),
     }
+    aggregate["selection"] = {
+        "qualified": aggregate["qualified"],
+        "score": aggregate["score"],
+        "raw_score": aggregate["raw_score"],
+        "gate_reasons": list(reasons),
+        "coverage_complete": aggregate["coverage_complete"],
+        "coverage_reasons": coverage_reasons,
+        "partial_coverage": aggregate["partial_coverage"],
+        "note": (
+            "aggregate validation selection used by the training loop; it is "
+            "the best.pt selection source"
+        ),
+    }
+    return aggregate
 
 
 def pde_diagnostic(
@@ -627,5 +715,6 @@ __all__ = [
     "evaluate_batch",
     "pde_diagnostic",
     "per_row_payload",
+    "report_coverage_status",
     "selection_from_report",
 ]

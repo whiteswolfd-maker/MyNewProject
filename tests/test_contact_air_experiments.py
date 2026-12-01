@@ -6,6 +6,7 @@ evaluation and resume identity; they are not TNT accuracy results.
 """
 from __future__ import annotations
 
+import argparse
 import json
 import types
 from pathlib import Path
@@ -18,9 +19,12 @@ from spherical_blast_pinn.contact_air import experiment_trainer as et
 from spherical_blast_pinn.contact_air import experiments as ex
 from spherical_blast_pinn.contact_air import trainer as trainer_module
 from spherical_blast_pinn.contact_air.data import save_case
+from spherical_blast_pinn.contact_air import experiment_cli
 from spherical_blast_pinn.contact_air.experiment_eval import (
     EvaluationSettings,
     evaluate_batch,
+    report_coverage_status,
+    selection_from_report,
 )
 from spherical_blast_pinn.contact_air.experiment_trainer import ExperimentTrainer
 from spherical_blast_pinn.contact_air.models import (
@@ -719,8 +723,28 @@ def test_gap_manifest_removes_only_internal_air_labels(tmp_path):
     assert set(outside.tolist()) | set(gap.tolist()) == set(candidate.tolist())
     assert not set(outside.tolist()) & set(gap.tolist())
     t0, t_end = case.t0, case.t_end
-    tau = (case.observations.time[gap] - t0) / (t_end - t0)
+    tau_all = (case.observations.time - t0) / (t_end - t0)
+    tau = tau_all[gap]
     assert float(tau.min()) >= 0.4 and float(tau.max()) <= 0.6
+    val_raw = manifest.case_array(case.case_id, "air_validation_rows_raw")
+    val_in_gap = manifest.case_array(case.case_id, "air_validation_rows_in_gap")
+    val_rows = manifest.case_array(case.case_id, "air_validation_rows")
+    val_eval = manifest.case_array(case.case_id, "air_validation_eval_rows")
+    assert val_in_gap.size > 0
+    assert set(val_rows.tolist()) | set(val_in_gap.tolist()) == set(
+        val_raw.tolist()
+    )
+    assert not set(val_rows.tolist()) & set(val_in_gap.tolist())
+    assert float(tau_all[val_in_gap].min()) >= 0.4
+    assert float(tau_all[val_in_gap].max()) <= 0.6
+    # Model selection must never look at air labels inside the gap.
+    assert not np.any(
+        (tau_all[val_eval] >= 0.4) & (tau_all[val_eval] <= 0.6)
+    )
+    labels = manifest.case_entry(case.case_id)["labels"]
+    assert labels["air_validation_rows_in_gap"] == int(val_in_gap.size)
+    assert labels["gap"]["validation_rows_excluded"] == int(val_in_gap.size)
+    assert labels["gap"]["validation_rows_outside_gap"] == int(val_rows.size)
     gap_case = ex.training_case(case, manifest, budget=1.0, gap=True)
     allowed = set(outside.tolist()) | set(manifest.case_array(
         case.case_id, "air_common_initial_rows"
@@ -735,6 +759,300 @@ def test_gap_manifest_removes_only_internal_air_labels(tmp_path):
     gap_batch = ex.fixed_batch_for_split(case, manifest, "gap")
     assert int(gap_batch.t_data.numel()) == int(gap.size)
     assert int(gap_batch.t_contact.numel()) == 0
+
+
+def _fake_report(
+    *, case_id, experiment_id, manifest_digest, identity_core, mode,
+    budget, seed, split, rows, contact_rows, checkpoint=None,
+    selected=True, coverage=1.0, gap_removed=None,
+):
+    fields = {
+        name: {
+            "requested": rows, "reference_valid": rows, "in_domain": rows,
+            "evaluable": int(rows * coverage),
+            "out_of_domain": rows - int(rows * coverage),
+            "non_finite_prediction": 0,
+            "coverage": coverage,
+            "rmse": 0.1, "mae": 0.1, "max_abs": 0.2,
+        }
+        for name in ("rho", "u", "p")
+    }
+    complete = coverage >= 1.0 - 1.0e-12
+    report = {
+        "schema_version": 1,
+        "case_id": case_id,
+        "experiment_id": experiment_id,
+        "manifest_digest": manifest_digest,
+        "experiment_identity_core_sha256": identity_core,
+        "split": split,
+        "mode": mode,
+        "budget_fraction": budget,
+        "train_seed": seed,
+        "evaluation_rows": rows,
+        "contact_rows": contact_rows,
+        "checkpoint": checkpoint,
+        "checkpoint_loop": 1 if split != "validation" else None,
+        "selected_by_validation": selected if split != "validation" else None,
+        "air": {
+            "requested": rows,
+            "reference_valid": rows * 3,
+            "evaluable": int(rows * coverage) * 3,
+            "coverage": coverage,
+            "out_of_domain_total": rows - int(rows * coverage),
+            "non_finite_total": 0,
+            "fields": fields,
+        },
+        "contact": {
+            "requested": contact_rows,
+            "evaluable": contact_rows,
+            "inside_interval": contact_rows,
+            "coverage": 1.0 if contact_rows else None,
+            "evaluable_coverage": 1.0 if contact_rows else None,
+            "violation_mean": 0.0 if contact_rows else None,
+            "violation_rmse": 0.0 if contact_rows else None,
+            "violation_max": 0.0 if contact_rows else None,
+            "cells_rmse": 0.0 if contact_rows else None,
+        },
+        "metrics": {
+            "rho_rmse": 0.1, "u_rmse": 0.1, "p_rmse": 0.1,
+            "rho_mae": 0.1, "u_mae": 0.1, "p_mae": 0.1,
+            "contact_violation_mean": 0.0 if contact_rows else None,
+            "contact_violation_rmse": 0.0 if contact_rows else None,
+            "contact_violation_max": 0.0 if contact_rows else None,
+        },
+        "selection": {
+            "qualified": complete,
+            "score": 0.3 if complete else None,
+            "raw_score": 0.3,
+            "gate_reasons": [] if complete else ["partial coverage"],
+            "coverage_complete": complete,
+            "coverage_reasons": [] if complete else ["partial coverage"],
+            "partial_coverage": not complete,
+        },
+    }
+    if split == "gap":
+        report["gap"] = {"removed_rows": gap_removed}
+    return report
+
+
+def test_partial_coverage_is_not_a_valid_selection():
+    partial = {
+        "air": {
+            "fields": {
+                name: {
+                    "reference_valid": 100, "evaluable": 95, "coverage": 0.95,
+                    "rmse": 0.01,
+                }
+                for name in ("rho", "u", "p")
+            }
+        },
+        "contact": {"requested": 0, "evaluable": 0},
+    }
+    status = report_coverage_status(partial)
+    assert status["complete"] is False
+    selection = selection_from_report(
+        partial,
+        EvaluationSettings(
+            min_air_field_coverage=0.0,
+            min_contact_evaluable_coverage=0.0,
+            require_full_coverage=True,
+        ),
+    )
+    assert selection["qualified"] is False
+    assert selection["coverage_complete"] is False
+    assert selection["partial_coverage"] is True
+    assert selection["score"] is None
+
+
+def test_report_identity_verification_rejects_wrong_report(tmp_path):
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+    (run_dir / "best.pt").write_bytes(b"x")
+    spec = {
+        "experiment_id": "exp-1", "case_id": "c", "mode": "full",
+        "budget_fraction": 0.1, "budget_key": "0.10", "train_seed": 7,
+    }
+    plan = {"manifest_digest": "manifest-1"}
+    identity = {"core_sha256": "core-1"}
+    good = _fake_report(
+        case_id="c", experiment_id="exp-1", manifest_digest="manifest-1",
+        identity_core="core-1", mode="full", budget=0.1, seed=7,
+        split="test", rows=10, contact_rows=2,
+        checkpoint=str(run_dir / "best.pt"), selected=True,
+    )
+    assert experiment_cli._verify_report_identity(
+        good, spec=spec, plan=plan, identity=identity, run_dir=run_dir,
+        split="test", expected_rows=10, expected_contact_rows=2,
+        require_selected=True,
+    ) == []
+    mutations = [
+        ("case_id", "other-case"),
+        ("experiment_id", "wrong-exp"),
+        ("manifest_digest", "wrong-manifest"),
+        ("split", "validation"),
+        ("mode", "supervised"),
+        ("budget_fraction", 0.01),
+        ("train_seed", 99),
+        ("evaluation_rows", 11),
+        ("contact_rows", 3),
+        ("selected_by_validation", False),
+        ("checkpoint", str(tmp_path / "other.pt")),
+        ("checkpoint_loop", None),
+    ]
+    for key, value in mutations:
+        report = dict(good)
+        report[key] = value
+        problems = experiment_cli._verify_report_identity(
+            report, spec=spec, plan=plan, identity=identity, run_dir=run_dir,
+            split="test", expected_rows=10, expected_contact_rows=2,
+            require_selected=True,
+        )
+        assert problems, key
+    no_flag = dict(good)
+    no_flag["selection"] = {"qualified": True}
+    assert experiment_cli._verify_report_identity(
+        no_flag, spec=spec, plan=plan, identity=identity, run_dir=run_dir,
+        split="test", expected_rows=10, expected_contact_rows=2,
+        require_selected=True,
+    )
+
+
+def test_run_health_rejects_fake_completed_runs(tmp_path):
+    spec = {"experiment_id": "exp-1"}
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+    _write_json(run_dir / "run_status.json", {
+        "experiment_id": "exp-1", "state": "completed",
+        "best_available": True,
+    })
+    health = experiment_cli._run_health(run_dir, spec)
+    assert health["complete"] is False
+    assert health["hard_failure"] is True
+    assert any("identity" in problem for problem in health["problems"])
+
+    identity = {"core": {"experiment_id": "exp-1"}, "core_sha256": "core"}
+    metadata = {
+        "identity": identity, "loops_completed": 2, "target_loop": 2,
+    }
+    _write_json(run_dir / "experiment_identity.json", identity)
+    _write_json(run_dir / "run_metadata.json", metadata)
+    (run_dir / "last.pt").write_bytes(b"x")
+    (run_dir / "best.pt").write_bytes(b"x")
+    health = experiment_cli._run_health(run_dir, spec)
+    assert health["complete"] is True
+    assert health["hard_failure"] is False
+
+    metadata["loops_completed"] = 1
+    _write_json(run_dir / "run_metadata.json", metadata)
+    health = experiment_cli._run_health(run_dir, spec)
+    assert health["complete"] is False
+    assert health["can_resume"] is True
+    assert health["hard_failure"] is False
+
+
+def test_summary_rejects_missing_or_foreign_gap_report(tmp_path):
+    case, _cache, settings, manifest, _code = _setup(
+        tmp_path, gap_tau_range=(0.4, 0.6)
+    )
+    manifest_path = tmp_path / "manifest.npz"
+    ex.save_manifest(manifest, manifest_path)
+    manifest = ex.load_manifest(manifest_path)
+    case_id = case.case_id
+    identity_core = "core-hash"
+    spec = {
+        "experiment_id": "gap-exp", "case_id": case_id,
+        "mode": "supervised", "budget_fraction": 1.0,
+        "budget_key": "1.00", "train_seed": 7, "gap": True,
+        "output_dir": str(tmp_path / "run"),
+    }
+    plan = {
+        "case_id": case_id,
+        "manifest_digest": manifest.metadata["manifest_digest"],
+        "manifest_path": str(manifest_path),
+        "output_root": str(tmp_path),
+        "gap_tau_range": [0.4, 0.6],
+        "official": [spec],
+        "pilot": [],
+    }
+    plan_path = tmp_path / "plan.json"
+    plan_path.write_text(json.dumps(plan), encoding="utf-8")
+    run_dir = Path(spec["output_dir"])
+    run_dir.mkdir()
+    _write_json(run_dir / "experiment_identity.json", {
+        "core": {
+            "experiment_id": "gap-exp", "case_id": case_id,
+            "mode": "supervised", "budget_key": "1.00",
+            "train_seed": 7,
+            "manifest_digest": plan["manifest_digest"],
+        },
+        "core_sha256": identity_core,
+    })
+    _write_json(run_dir / "run_status.json", {
+        "experiment_id": "gap-exp", "state": "completed",
+        "best_available": True,
+    })
+    (run_dir / "best.pt").write_bytes(b"x")
+    (run_dir / "last.pt").write_bytes(b"x")
+    _write_json(run_dir / "run_metadata.json", {
+        "identity": {"core": {"experiment_id": "gap-exp"}},
+        "loops_completed": 1,
+        "target_loop": 1,
+    })
+    val_rows = int(manifest.case_array(case_id, "air_validation_eval_rows").size)
+    val_contact = int(manifest.case_array(case_id, "contact_validation").size)
+    test_rows = int(manifest.case_array(case_id, "air_test_eval_rows").size)
+    test_contact = int(manifest.case_array(case_id, "contact_test").size)
+    gap_rows = int(manifest.case_array(case_id, "gap_test_rows").size)
+    gap_removed = int(
+        manifest.case_entry(case_id)["labels"]["gap"]["removed_rows"]
+    )
+    _write_json(run_dir / "validation_report.json", _fake_report(
+        case_id=case_id, experiment_id="gap-exp",
+        manifest_digest=plan["manifest_digest"], identity_core=identity_core,
+        mode="supervised", budget=1.0, seed=7, split="validation",
+        rows=val_rows, contact_rows=val_contact, selected=None,
+    ))
+    test_report = _fake_report(
+        case_id=case_id, experiment_id="gap-exp",
+        manifest_digest=plan["manifest_digest"], identity_core=identity_core,
+        mode="supervised", budget=1.0, seed=7, split="test",
+        rows=test_rows, contact_rows=test_contact,
+        checkpoint=str(run_dir / "best.pt"), selected=True,
+    )
+    _write_json(run_dir / "test_report.json", test_report)
+    output = tmp_path / "summary.json"
+    args = argparse.Namespace(
+        plan=str(plan_path), batch="all", output=str(output),
+        require_test=False, allow_incomplete=False,
+    )
+    assert experiment_cli.command_summarize_experiments(args) == 1
+    summary = json.loads(output.read_text(encoding="utf-8"))
+    assert summary["gap_missing"] == ["gap-exp"]
+
+    # A report that exists but belongs to another experiment must be rejected
+    # as an integrity failure, not counted as completion.
+    foreign = _fake_report(
+        case_id=case_id, experiment_id="other-exp",
+        manifest_digest=plan["manifest_digest"], identity_core=identity_core,
+        mode="supervised", budget=1.0, seed=7, split="gap",
+        rows=gap_rows, contact_rows=0,
+        checkpoint=str(run_dir / "best.pt"), selected=True,
+        gap_removed=gap_removed,
+    )
+    _write_json(run_dir / "gap_report.json", foreign)
+    assert experiment_cli.command_summarize_experiments(args) == 1
+    summary = json.loads(output.read_text(encoding="utf-8"))
+    assert summary["integrity_failures"]
+
+    foreign["experiment_id"] = "gap-exp"
+    _write_json(run_dir / "gap_report.json", foreign)
+    assert experiment_cli.command_summarize_experiments(args) == 0
+    summary = json.loads(output.read_text(encoding="utf-8"))
+    assert summary["integrity_failures"] == []
+
+
+def _write_json(path: Path, payload) -> None:
+    path.write_text(json.dumps(payload), encoding="utf-8")
 
 
 def test_fixed_evaluation_rows_are_declared_and_capped(tmp_path):

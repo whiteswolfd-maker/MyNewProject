@@ -759,6 +759,23 @@ def command_run_experiment(args) -> int:
             "Rs(t), dRs/dt; Rs and Ds are common external inputs, not model "
             "predictions"
         )
+        validation.update({
+            "case_id": case_id,
+            "experiment_id": identifier,
+            "manifest_digest": manifest.metadata.get("manifest_digest"),
+            "experiment_identity_core_sha256": identity["core_sha256"],
+            "split": "validation",
+            "mode": mode,
+            "budget_fraction": budget,
+            "train_seed": train_seed,
+            "evaluation_rows": int(val_batch.t_data.numel()),
+            "contact_rows": int(val_batch.t_contact.numel()),
+            "checkpoint": None,
+            "selected_by_validation": None,
+            "selection_source": (
+                "this fixed validation report is the best.pt selection source"
+            ),
+        })
         _write_json(run_dir / "validation_report.json", validation)
         allowed_rows = manifest.case_array(
             case_id, "gap_train_rows" if gap else f"air_budget_rows::{budget_key(budget)}"
@@ -905,6 +922,9 @@ def command_run_experiment(args) -> int:
                 started=started_utc, finished=_now(), wall=wall,
                 loops=int(trainer.loop), best_available=best_available,
                 extra={
+                    "start_loop": start_loop,
+                    "target_loop": int(train_config.loops),
+                    "loops_completed": int(trainer.loop),
                     "validation_qualified": bool(validation.get("qualified")),
                     "validation_score": validation.get("score"),
                     "validation_reason": validation.get("reason"),
@@ -969,6 +989,83 @@ def _spec_command(
     return command
 
 
+def _run_health(
+    run_dir: Path, spec: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Check that a 'completed' run really has its identity and checkpoints."""
+    problems: list[str] = []
+    status_path = run_dir / "run_status.json"
+    identity_path = run_dir / "experiment_identity.json"
+    metadata_path = run_dir / "run_metadata.json"
+    last_path = run_dir / "last.pt"
+    best_path = run_dir / "best.pt"
+    status = _read_json(status_path) if status_path.is_file() else None
+    metadata = _read_json(metadata_path) if metadata_path.is_file() else None
+    identity_ok = identity_path.is_file()
+    last_ok = last_path.is_file()
+    can_resume = bool(identity_ok and last_ok)
+    hard_failure = False
+    state = None
+    loops = target = None
+    if status is None:
+        problems.append("run_status.json is missing")
+        return {
+            "complete": False, "problems": problems,
+            "can_resume": can_resume, "hard_failure": False,
+            "state": None, "loops_completed": None, "target_loop": None,
+        }
+    state = status.get("state")
+    if status.get("experiment_id") != spec.get("experiment_id"):
+        problems.append(
+            f"run_status experiment_id {status.get('experiment_id')!r} != "
+            f"{spec.get('experiment_id')!r}"
+        )
+    if state == "completed":
+        if not identity_ok:
+            problems.append("experiment_identity.json is missing")
+        if not last_ok:
+            problems.append("last.pt is missing")
+        if status.get("best_available") and not best_path.is_file():
+            problems.append("best_available=true but best.pt is missing")
+        if metadata is None:
+            problems.append("run_metadata.json is missing")
+        else:
+            core = (metadata.get("identity") or {}).get("core", {})
+            if core.get("experiment_id") != spec.get("experiment_id"):
+                problems.append(
+                    "run_metadata identity does not match the experiment id"
+                )
+            loops = metadata.get("loops_completed")
+            target = metadata.get("target_loop")
+            if loops is None or target is None:
+                problems.append("run_metadata has no loops_completed/target_loop")
+            elif int(loops) != int(target):
+                problems.append(
+                    f"training stopped at loop {loops}, target {target}"
+                )
+            elif int(target) <= 0:
+                problems.append("target_loop is not positive")
+        complete = not problems
+        can_resume = bool(
+            identity_ok and last_ok and metadata is not None
+            and loops is not None and target is not None
+            and int(loops) < int(target)
+        )
+        hard_failure = bool(problems and not can_resume)
+        return {
+            "complete": complete, "problems": problems,
+            "can_resume": can_resume, "hard_failure": hard_failure,
+            "state": state, "loops_completed": loops, "target_loop": target,
+        }
+    # Missing/failed/running status: rerun or resume if a matching checkpoint
+    # pair is present; otherwise start from scratch.
+    return {
+        "complete": False, "problems": problems,
+        "can_resume": can_resume, "hard_failure": False,
+        "state": state, "loops_completed": loops, "target_loop": target,
+    }
+
+
 def _run_specs(
     plan_path: Path,
     specs: Sequence[Mapping[str, Any]],
@@ -994,20 +1091,32 @@ def _run_specs(
         run_dir = Path(str(spec["output_dir"]))
         if not run_dir.is_absolute():
             run_dir = repo_root / run_dir
-        status_path = run_dir / "run_status.json"
-        status = _read_json(status_path) if status_path.is_file() else None
-        if (
-            status is not None
-            and status.get("state") == "completed"
-            and not force
-        ):
+        health = _run_health(run_dir, spec)
+        if health["complete"] and not force:
             skipped.append(identifier)
-            print(f"[skip] {identifier}: already completed")
+            print(f"[skip] {identifier}: completed and verified")
             continue
-        resume = bool(
-            (run_dir / "last.pt").is_file()
+        if health["hard_failure"]:
+            failed.append({
+                "experiment_id": identifier,
+                "returncode": None,
+                "problems": list(health["problems"]),
+                "stderr_tail": "",
+            })
+            print(
+                f"[fail] {identifier}: incomplete/inconsistent completed run: "
+                + "; ".join(health["problems"][:3])
+            )
+            if stop_on_error:
+                break
+            continue
+        resume = bool(health["can_resume"])
+        if (
+            force and not resume
+            and (run_dir / "last.pt").is_file()
             and (run_dir / "experiment_identity.json").is_file()
-        )
+        ):
+            resume = True
         command = _spec_command(
             plan, spec, max_loops=max_loops, resume=resume
         )
@@ -1031,12 +1140,28 @@ def _run_specs(
             handle.write(result.stderr)
             handle.write("\n")
         if result.returncode == 0:
-            completed.append(identifier)
-            print(f"[ ok ] {identifier}")
+            post = _run_health(run_dir, spec)
+            if post["complete"]:
+                completed.append(identifier)
+                print(f"[ ok ] {identifier}")
+            else:
+                failed.append({
+                    "experiment_id": identifier,
+                    "returncode": 0,
+                    "problems": list(post["problems"]),
+                    "stderr_tail": result.stderr[-2000:],
+                })
+                print(
+                    f"[fail] {identifier}: process exited 0 but completion "
+                    "check failed: " + "; ".join(post["problems"][:3])
+                )
+                if stop_on_error:
+                    break
         else:
             failed.append({
                 "experiment_id": identifier,
                 "returncode": int(result.returncode),
+                "problems": [],
                 "stderr_tail": result.stderr[-2000:],
             })
             print(f"[fail] {identifier} rc={result.returncode}")
@@ -1270,6 +1395,120 @@ _COVERAGE_NAMES = (
 )
 
 
+def _verify_report_identity(
+    report: Mapping[str, Any],
+    *,
+    spec: Mapping[str, Any],
+    plan: Mapping[str, Any],
+    identity: Mapping[str, Any],
+    run_dir: Path,
+    split: str,
+    expected_rows: int | None,
+    expected_contact_rows: int | None,
+    expected_gap_removed: int | None = None,
+    require_selected: bool = True,
+) -> list[str]:
+    """Reject a report that does not belong to this exact experiment/split."""
+    problems: list[str] = []
+    if str(report.get("case_id")) != str(spec.get("case_id")):
+        problems.append(
+            f"case_id {report.get('case_id')!r} != {spec.get('case_id')!r}"
+        )
+    if report.get("experiment_id") != spec.get("experiment_id"):
+        problems.append(
+            f"experiment_id {report.get('experiment_id')!r} != "
+            f"{spec.get('experiment_id')!r}"
+        )
+    if report.get("manifest_digest") != plan.get("manifest_digest"):
+        problems.append(
+            f"manifest_digest {report.get('manifest_digest')!r} != plan "
+            f"{plan.get('manifest_digest')!r}"
+        )
+    if report.get("experiment_identity_core_sha256") != identity.get("core_sha256"):
+        problems.append("experiment identity core hash does not match")
+    if str(report.get("split")) != split:
+        problems.append(f"split {report.get('split')!r} != {split!r}")
+    if str(report.get("mode")) != str(spec.get("mode")):
+        problems.append(
+            f"mode {report.get('mode')!r} != {spec.get('mode')!r}"
+        )
+    try:
+        budget_matches = math.isclose(
+            float(report.get("budget_fraction")),
+            float(spec.get("budget_fraction")),
+            rel_tol=0.0, abs_tol=1.0e-12,
+        )
+    except (TypeError, ValueError):
+        budget_matches = False
+    if not budget_matches:
+        problems.append(
+            f"budget_fraction {report.get('budget_fraction')!r} != "
+            f"{spec.get('budget_fraction')!r}"
+        )
+    if int(report.get("train_seed", -1)) != int(spec.get("train_seed", -2)):
+        problems.append(
+            f"train_seed {report.get('train_seed')!r} != "
+            f"{spec.get('train_seed')!r}"
+        )
+    if expected_rows is not None:
+        if int(report.get("evaluation_rows", -1)) != int(expected_rows):
+            problems.append(
+                f"evaluation_rows {report.get('evaluation_rows')!r} != "
+                f"{int(expected_rows)}"
+            )
+    if expected_contact_rows is not None:
+        if int(report.get("contact_rows", -1)) != int(expected_contact_rows):
+            problems.append(
+                f"contact_rows {report.get('contact_rows')!r} != "
+                f"{int(expected_contact_rows)}"
+            )
+    selection = report.get("selection")
+    if not isinstance(selection, Mapping):
+        cases = report.get("cases")
+        if isinstance(cases, list) and cases and isinstance(
+            cases[0].get("selection"), Mapping
+        ):
+            selection = cases[0]["selection"]
+    if not isinstance(selection, Mapping):
+        problems.append("report has no selection/coverage block")
+    elif "coverage_complete" not in selection:
+        problems.append(
+            "report has no coverage_complete flag; re-run the fixed evaluation"
+        )
+    if require_selected:
+        if report.get("selected_by_validation") is not True:
+            problems.append("report was not produced from a validation-selected model")
+        expected_checkpoint = (run_dir / "best.pt").resolve()
+        checkpoint = Path(str(report.get("checkpoint", "")))
+        candidates = [checkpoint]
+        if not checkpoint.is_absolute():
+            candidates.extend([run_dir / checkpoint, _repo_root() / checkpoint])
+        resolved = False
+        for candidate in candidates:
+            try:
+                if candidate.resolve() == expected_checkpoint:
+                    resolved = True
+                    break
+            except OSError:
+                continue
+        if not resolved:
+            problems.append(
+                f"checkpoint {report.get('checkpoint')!r} is not {expected_checkpoint}"
+            )
+        if not expected_checkpoint.is_file():
+            problems.append(f"expected checkpoint {expected_checkpoint} is missing")
+        if report.get("checkpoint_loop") is None:
+            problems.append("report has no checkpoint_loop")
+    if expected_gap_removed is not None:
+        gap = report.get("gap") or {}
+        if int(gap.get("removed_rows", -1)) != int(expected_gap_removed):
+            problems.append(
+                f"gap removed_rows {gap.get('removed_rows')!r} != "
+                f"{int(expected_gap_removed)}"
+            )
+    return problems
+
+
 def _flatten_report(report: Mapping[str, Any] | None) -> dict[str, Any]:
     if not isinstance(report, Mapping):
         return {}
@@ -1278,15 +1517,27 @@ def _flatten_report(report: Mapping[str, Any] | None) -> dict[str, Any]:
         # controlled matrix has one training case; keep its report and carry
         # the aggregate selection verdict.
         case_report = dict(report["cases"][0])
-        case_report["selection"] = {
-            "score": report.get("score"),
-            "qualified": report.get("qualified"),
-        }
+        if isinstance(report.get("selection"), Mapping):
+            selection = dict(report["selection"])
+        elif isinstance(case_report.get("selection"), Mapping) and (
+            "coverage_complete" in case_report["selection"]
+        ):
+            selection = dict(case_report["selection"])
+        else:
+            selection = {
+                "score": report.get("score"),
+                "qualified": report.get("qualified"),
+                "coverage_complete": report.get("coverage_complete"),
+                "coverage_reasons": report.get("coverage_reasons", []),
+                "partial_coverage": report.get("partial_coverage"),
+            }
+        case_report["selection"] = selection
         report = case_report
     metrics = dict(report.get("metrics", {}) or {})
     air = report.get("air", {}) or {}
     contact = report.get("contact", {}) or {}
     fields = air.get("fields", {}) or {}
+    selection = report.get("selection", {}) or {}
     result = {name: metrics.get(name) for name in _METRIC_NAMES}
     result.update({
         "air_coverage": air.get("coverage"),
@@ -1295,8 +1546,14 @@ def _flatten_report(report: Mapping[str, Any] | None) -> dict[str, Any]:
         "p_coverage": fields.get("p", {}).get("coverage"),
         "contact_evaluable_coverage": contact.get("evaluable_coverage"),
         "contact_violation_coverage": contact.get("coverage"),
-        "selection_score": (report.get("selection", {}) or {}).get("score"),
-        "qualified": (report.get("selection", {}) or {}).get("qualified"),
+        "rho_reference_valid": fields.get("rho", {}).get("reference_valid"),
+        "u_reference_valid": fields.get("u", {}).get("reference_valid"),
+        "p_reference_valid": fields.get("p", {}).get("reference_valid"),
+        "selection_score": selection.get("score"),
+        "qualified": selection.get("qualified"),
+        "coverage_complete": selection.get("coverage_complete"),
+        "coverage_reasons": selection.get("coverage_reasons", []),
+        "partial_coverage": selection.get("partial_coverage"),
         "reference_valid": air.get("reference_valid"),
         "evaluable": air.get("evaluable"),
         "requested": air.get("requested"),
@@ -1382,7 +1639,7 @@ def _supplementary_common_subset(
     """
     groups: dict[str, list[tuple[str, dict[str, np.ndarray]]]] = {}
     for run in runs:
-        if run.get("status") != "completed":
+        if not run.get("summarizable") or not run.get("test_valid"):
             continue
         path = run.get("test_per_row")
         if not path or not Path(path).is_file():
@@ -1444,9 +1701,52 @@ def command_summarize_experiments(args) -> int:
         expected = plan.get("batch_2", [])
     if not expected:
         raise ExperimentCommandError("the plan contains no expected experiments")
+    manifest_path = Path(str(plan.get("manifest_path", "")))
+    if not manifest_path.is_absolute():
+        manifest_path = _repo_root() / manifest_path
+    manifest = load_manifest(manifest_path) if manifest_path.is_file() else None
+    case_id = plan.get("case_id")
+    expected_validation_rows = expected_validation_contact = None
+    expected_test_rows = expected_test_contact = None
+    expected_gap_rows = expected_gap_removed = None
+    manifest_problems: list[str] = []
+    if manifest is None:
+        manifest_problems.append(
+            f"split manifest {manifest_path} is missing; report identity "
+            "cannot be verified"
+        )
+    elif manifest.metadata.get("manifest_digest") != plan.get("manifest_digest"):
+        manifest_problems.append(
+            "plan manifest_digest does not match the manifest file"
+        )
+    else:
+        try:
+            expected_validation_rows = int(manifest.case_array(
+                case_id, "air_validation_eval_rows"
+            ).size)
+            expected_validation_contact = int(manifest.case_array(
+                case_id, "contact_validation"
+            ).size)
+            expected_test_rows = int(manifest.case_array(
+                case_id, "air_test_eval_rows"
+            ).size)
+            expected_test_contact = int(manifest.case_array(
+                case_id, "contact_test"
+            ).size)
+            if f"{case_id}::gap_test_rows" in manifest.arrays:
+                expected_gap_rows = int(manifest.case_array(
+                    case_id, "gap_test_rows"
+                ).size)
+                expected_gap_removed = int(
+                    manifest.case_entry(case_id)["labels"]["gap"]["removed_rows"]
+                )
+        except ExperimentError as error:
+            manifest_problems.append(str(error))
     runs: list[dict[str, Any]] = []
     missing: list[str] = []
     failed: list[str] = []
+    integrity_failures: list[dict[str, Any]] = []
+    completion_failures: list[dict[str, Any]] = []
     for spec in expected:
         identifier = str(spec["experiment_id"])
         run_dir = Path(str(spec["output_dir"]))
@@ -1479,6 +1779,7 @@ def command_summarize_experiments(args) -> int:
                         f"{expected_value!r}"
                     )
                     break
+        completion_problems: list[str] = []
         if status is None:
             missing.append(identifier)
             state = "missing"
@@ -1489,22 +1790,115 @@ def command_summarize_experiments(args) -> int:
             failed.append(identifier)
             state = "identity_mismatch"
         elif status.get("state") == "completed":
-            state = "completed"
+            health = _run_health(run_dir, spec)
+            completion_problems = list(health["problems"])
+            if health["complete"]:
+                state = "completed"
+            else:
+                state = "completed_incomplete"
+                completion_failures.append({
+                    "experiment_id": identifier,
+                    "problems": completion_problems,
+                })
+                if identifier not in failed:
+                    failed.append(identifier)
         else:
             missing.append(identifier)
             state = str(status.get("state", "unknown"))
-        validation = (
-            _flatten_report(_read_json(validation_path))
-            if validation_path.is_file() else {}
+        validation_report = (
+            _read_json(validation_path) if validation_path.is_file() else None
         )
         test_report = (
             _read_json(test_path) if test_path.is_file() else None
         )
-        test = _flatten_report(test_report)
         gap_report = (
             _read_json(gap_path) if gap_path.is_file() else None
         )
+        report_problems: list[str] = []
+        if validation_report is not None:
+            if identity is None:
+                report_problems.append(
+                    "validation: report present but experiment identity is missing"
+                )
+            else:
+                report_problems.extend(
+                    f"validation: {problem}"
+                    for problem in _verify_report_identity(
+                        validation_report, spec=spec, plan=plan,
+                        identity=identity, run_dir=run_dir,
+                        split="validation",
+                        expected_rows=expected_validation_rows,
+                        expected_contact_rows=expected_validation_contact,
+                        require_selected=False,
+                    )
+                )
+        if test_report is not None:
+            if identity is None:
+                report_problems.append(
+                    "test: report present but experiment identity is missing"
+                )
+            else:
+                report_problems.extend(
+                    f"test: {problem}"
+                    for problem in _verify_report_identity(
+                        test_report, spec=spec, plan=plan,
+                        identity=identity, run_dir=run_dir, split="test",
+                        expected_rows=expected_test_rows,
+                        expected_contact_rows=expected_test_contact,
+                        require_selected=True,
+                    )
+                )
+        if gap_report is not None:
+            if identity is None:
+                report_problems.append(
+                    "gap: report present but experiment identity is missing"
+                )
+            else:
+                report_problems.extend(
+                    f"gap: {problem}"
+                    for problem in _verify_report_identity(
+                        gap_report, spec=spec, plan=plan,
+                        identity=identity, run_dir=run_dir, split="gap",
+                        expected_rows=expected_gap_rows,
+                        expected_contact_rows=0,
+                        expected_gap_removed=expected_gap_removed,
+                        require_selected=True,
+                    )
+                )
+        if report_problems:
+            integrity_failures.append({
+                "experiment_id": identifier,
+                "problems": report_problems,
+            })
+            if identifier not in failed:
+                failed.append(identifier)
+        validation = _flatten_report(validation_report)
+        test = _flatten_report(test_report)
         gap_metrics = _flatten_report(gap_report)
+        validation_valid = validation_report is not None and not any(
+            problem.startswith("validation:") for problem in report_problems
+        )
+        test_valid = test_report is not None and not any(
+            problem.startswith("test:") for problem in report_problems
+        )
+        gap_valid = gap_report is not None and not any(
+            problem.startswith("gap:") for problem in report_problems
+        )
+        best_available = bool(status.get("best_available")) if status else False
+        validation_complete = bool(
+            validation_valid
+            and validation.get("coverage_complete")
+            and best_available
+        )
+        test_complete = bool(test_valid and test.get("coverage_complete"))
+        gap_complete = bool(gap_valid and gap_metrics.get("coverage_complete"))
+        gap_expected = bool(spec.get("gap"))
+        summarizable = bool(
+            state == "completed"
+            and identity_problem is None
+            and not report_problems
+            and not completion_problems
+        )
         runs.append({
             "experiment_id": identifier,
             "case_id": spec.get("case_id"),
@@ -1512,11 +1906,20 @@ def command_summarize_experiments(args) -> int:
             "budget_key": spec.get("budget_key"),
             "train_seed": spec.get("train_seed"),
             "status": state,
+            "summarizable": summarizable,
+            "best_available": best_available,
             "run_status": status,
             "identity_problem": identity_problem,
+            "completion_problems": completion_problems,
+            "report_problems": report_problems,
             "validation": validation,
+            "validation_valid": validation_valid,
+            "validation_complete": validation_complete,
             "test": test,
             "test_available": test_report is not None,
+            "test_valid": test_valid,
+            "test_complete": test_complete,
+            "test_expected": True,
             "validation_report": str(validation_path) if validation_path.is_file() else None,
             "test_report": str(test_path) if test_path.is_file() else None,
             "test_per_row": (
@@ -1524,21 +1927,31 @@ def command_summarize_experiments(args) -> int:
             ),
             "gap": gap_metrics,
             "gap_available": gap_report is not None,
+            "gap_valid": gap_valid,
+            "gap_complete": gap_complete,
+            "gap_expected": gap_expected,
             "gap_report": str(gap_path) if gap_path.is_file() else None,
         })
     groups: list[dict[str, Any]] = []
     group_keys = sorted({
         (run["mode"], run["budget_key"]) for run in runs
-        if run["status"] == "completed"
+        if run["summarizable"]
     })
     for mode, budget in group_keys:
         members = [
             run for run in runs
-            if run["status"] == "completed"
+            if run["summarizable"]
             and run["mode"] == mode and run["budget_key"] == budget
         ]
-        validation_rows = [run["validation"] for run in members]
-        test_rows = [run["test"] for run in members]
+        validation_rows = [
+            run["validation"] for run in members if run["validation_complete"]
+        ]
+        test_rows = [
+            run["test"] for run in members if run["test_complete"]
+        ]
+        gap_rows = [
+            run["gap"] for run in members if run["gap_complete"]
+        ]
         groups.append({
             "mode": mode,
             "budget_key": budget,
@@ -1547,6 +1960,21 @@ def command_summarize_experiments(args) -> int:
                 1 for spec in expected
                 if spec.get("mode") == mode and spec.get("budget_key") == budget
             ),
+            "n_validation_complete": len(validation_rows),
+            "n_test_complete": len(test_rows),
+            "n_gap_complete": len(gap_rows),
+            "validation_partial": [
+                run["experiment_id"] for run in members
+                if not run["validation_complete"]
+            ],
+            "test_partial": [
+                run["experiment_id"] for run in members
+                if run["test_available"] and not run["test_complete"]
+            ],
+            "gap_partial": [
+                run["experiment_id"] for run in members
+                if run["gap_available"] and not run["gap_complete"]
+            ],
             "validation": {
                 name: _summary_group(validation_rows, name)
                 for name in _METRIC_NAMES
@@ -1564,16 +1992,18 @@ def command_summarize_experiments(args) -> int:
                 for name in _COVERAGE_NAMES
             },
             "gap": {
-                name: _summary_group(
-                    [run["gap"] for run in members], name
-                )
+                name: _summary_group(gap_rows, name)
                 for name in _METRIC_NAMES
             },
             "per_seed": [
                 {
                     "train_seed": run["train_seed"],
+                    "validation_complete": run["validation_complete"],
+                    "test_complete": run["test_complete"],
+                    "gap_complete": run["gap_complete"],
                     "validation": run["validation"],
                     "test": run["test"],
+                    "gap": run["gap"],
                 }
                 for run in members
             ],
@@ -1586,7 +2016,7 @@ def command_summarize_experiments(args) -> int:
             "budget_key": run["budget_key"],
             "train_seed": run["train_seed"],
         }
-        for run in runs if run["status"] == "completed"
+        for run in runs if run["summarizable"] and run["validation_complete"]
     ]
     paired = [
         _paired_differences(metric_runs, name)
@@ -1601,11 +2031,57 @@ def command_summarize_experiments(args) -> int:
             "train_seed": run["train_seed"],
         }
         for run in runs
-        if run["status"] == "completed" and run["test_available"]
+        if run["summarizable"] and run["test_available"]
+        and run["test_valid"] and run["test_complete"]
     ]
     paired_test = [
         _paired_differences(test_metric_runs, name)
         for name in ("rho_rmse", "u_rmse", "p_rmse", "contact_violation_rmse")
+    ]
+    partial_coverage_runs: list[dict[str, Any]] = []
+    for run in runs:
+        if not run["summarizable"]:
+            continue
+        checks = [
+            ("validation", True, run["validation_complete"]),
+            ("test", True, run["test_complete"]),
+            ("gap", run["gap_expected"], run["gap_complete"]),
+        ]
+        for split, expected_split, complete in checks:
+            if expected_split and not complete:
+                reasons = list(run[split].get("coverage_reasons") or [])
+                if not reasons:
+                    reasons = [
+                        "report missing or invalid; partial coverage cannot "
+                        "enter the primary comparison"
+                    ]
+                partial_coverage_runs.append({
+                    "experiment_id": run["experiment_id"],
+                    "mode": run["mode"],
+                    "budget_key": run["budget_key"],
+                    "train_seed": run["train_seed"],
+                    "split": split,
+                    "reasons": reasons,
+                    "coverage": {
+                        "air": run[split].get("air_coverage"),
+                        "rho": run[split].get("rho_coverage"),
+                        "u": run[split].get("u_coverage"),
+                        "p": run[split].get("p_coverage"),
+                        "contact": run[split].get("contact_evaluable_coverage"),
+                    },
+                })
+    test_missing = [
+        run["experiment_id"] for run in runs
+        if run["summarizable"] and not run["test_available"]
+    ]
+    gap_missing = [
+        run["experiment_id"] for run in runs
+        if run["summarizable"] and run["gap_expected"]
+        and not run["gap_available"]
+    ]
+    no_qualified_best = [
+        run["experiment_id"] for run in runs
+        if run["summarizable"] and not run["best_available"]
     ]
     payload = {
         "schema_version": 1,
@@ -1613,11 +2089,27 @@ def command_summarize_experiments(args) -> int:
         "plan": str(args.plan),
         "case_id": plan.get("case_id"),
         "manifest_digest": plan.get("manifest_digest"),
+        "manifest_path": str(manifest_path),
+        "manifest_problems": manifest_problems,
         "mode_descriptions": dict(_MODE_DESCRIPTIONS),
         "expected": len(expected),
         "completed": sum(1 for run in runs if run["status"] == "completed"),
+        "summarizable": sum(1 for run in runs if run["summarizable"]),
         "failed": failed,
         "missing": missing,
+        "test_missing": test_missing,
+        "gap_missing": gap_missing,
+        "no_qualified_best": no_qualified_best,
+        "integrity_failures": integrity_failures,
+        "completion_failures": completion_failures,
+        "partial_coverage_runs": partial_coverage_runs,
+        "coverage_policy": (
+            "Only runs with full coverage (evaluable == reference-valid for "
+            "every field and full contact evaluability) enter the primary "
+            "validation/test/gap means, standard deviations and paired "
+            "differences.  Partial-coverage results are listed separately and "
+            "may only be compared on the supplementary common-evaluable subset."
+        ),
         "runs": runs,
         "groups": groups,
         "paired_validation_differences": paired,
@@ -1661,22 +2153,37 @@ def command_summarize_experiments(args) -> int:
         ],
     }, indent=2, default=_json_default))
     print(f"written: {output}")
-    test_missing = [
-        run["experiment_id"] for run in runs
-        if run["status"] == "completed" and not run["test_available"]
-    ]
     if test_missing:
         print(f"test reports pending for {len(test_missing)} completed run(s)")
-    gap_missing = [
-        run["experiment_id"] for run in runs
-        if run["status"] == "completed" and run.get("gap")
-        and not run.get("gap_available")
-    ]
     if gap_missing:
-        print(f"gap reports pending for {len(gap_missing)} completed run(s)")
-    failure = bool(failed or missing)
-    if args.require_test and test_missing:
-        failure = True
+        print(f"gap reports pending for {len(gap_missing)} gap run(s)")
+    if no_qualified_best:
+        print(
+            f"{len(no_qualified_best)} completed run(s) have no "
+            "validation-qualified best.pt; they are excluded from the primary "
+            "comparison"
+        )
+    if manifest_problems:
+        print(
+            "manifest verification failed: " + "; ".join(manifest_problems)
+        )
+    if integrity_failures:
+        print(
+            f"refusing to summarize {len(integrity_failures)} run(s) with "
+            "report identity/coverage-integrity failures"
+        )
+    failure = bool(failed or missing or gap_missing)
+    if completion_failures:
+        print(
+            f"refusing to summarize {len(completion_failures)} completed run(s) "
+            "with missing/inconsistent completion state"
+        )
+    if integrity_failures or completion_failures or manifest_problems:
+        # Identity/integrity/completion failures are never suppressed by
+        # --allow-incomplete.
+        return 1
+    if args.require_test and (test_missing or gap_missing):
+        return 1
     if failure and not args.allow_incomplete:
         return 1
     return 0

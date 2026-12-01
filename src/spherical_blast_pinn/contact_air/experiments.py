@@ -709,7 +709,34 @@ def build_label_pools(
     def split_rows(name: str) -> np.ndarray:
         return np.flatnonzero(valid_any & frame_mask(name) & ~initial & in_range)
 
-    validation_rows = split_rows("validation")
+    validation_rows_raw = split_rows("validation")
+    validation_rows_in_gap = np.zeros(0, dtype=np.int64)
+    tau_all: np.ndarray | None = None
+    in_gap_all: np.ndarray | None = None
+    if settings.gap_tau_range is not None:
+        # The gap is a fixed physical-time interval.  Its air labels must be
+        # absent from BOTH training and validation: otherwise best.pt would be
+        # selected while looking at the very observations the gap experiment
+        # is supposed to reconstruct.  Contact labels remain available.
+        tau_all = (
+            (obs_time - t0) / (t_end - t0)
+            if t_end > t0 else np.full(n_obs, np.nan)
+        )
+        lo, hi = settings.gap_tau_range
+        in_gap_all = (tau_all >= lo) & (tau_all <= hi)
+        validation_rows_in_gap = validation_rows_raw[
+            in_gap_all[validation_rows_raw]
+        ]
+        validation_rows = validation_rows_raw[
+            ~in_gap_all[validation_rows_raw]
+        ]
+        if validation_rows.size == 0:
+            raise ExperimentError(
+                "the gap removes every air validation row; a model cannot be "
+                "selected without using air labels inside the gap"
+            )
+    else:
+        validation_rows = validation_rows_raw
     test_rows = split_rows("test")
 
     # Budget selection: one seeded permutation of candidate observation rows
@@ -756,6 +783,11 @@ def build_label_pools(
         validation_rows, obs_frame, int(settings.validation_max_points_per_case),
         int(settings.validation_seed),
     )
+    if validation_eval.size == 0:
+        raise ExperimentError(
+            "no fixed validation evaluation point remains after the gap "
+            "exclusion; refusing to select a model without held-out air labels"
+        )
     test_eval = _stratified_eval_rows(
         test_rows, obs_frame, int(settings.test_max_points_per_case),
         int(settings.test_seed),
@@ -793,6 +825,8 @@ def build_label_pools(
         "frame_split": frame_split,
         "air_candidate_rows": candidate.astype(np.int64),
         "air_common_initial_rows": common_initial.astype(np.int64),
+        "air_validation_rows_raw": validation_rows_raw.astype(np.int64),
+        "air_validation_rows_in_gap": validation_rows_in_gap.astype(np.int64),
         "air_validation_rows": validation_rows.astype(np.int64),
         "air_test_rows": test_rows.astype(np.int64),
         "air_validation_eval_rows": validation_eval.astype(np.int64),
@@ -806,14 +840,10 @@ def build_label_pools(
     for key in keys:
         out[f"air_budget_rows::{key}"] = budget_rows[key]
     if settings.gap_tau_range is not None:
-        tau = (
-            (obs_time - t0) / (t_end - t0)
-            if t_end > t0 else np.full(n_obs, np.nan)
-        )
-        lo, hi = settings.gap_tau_range
-        in_gap = (tau >= lo) & (tau <= hi)
-        gap_rows = candidate[in_gap[candidate]]
-        outside = candidate[~in_gap[candidate]]
+        if tau_all is None or in_gap_all is None:
+            raise ExperimentError("internal gap mask was not constructed")
+        gap_rows = candidate[in_gap_all[candidate]]
+        outside = candidate[~in_gap_all[candidate]]
         if gap_rows.size == 0:
             raise ExperimentError("the requested gap removes no air training labels")
         if outside.size == 0:
@@ -1031,6 +1061,12 @@ def build_manifest(
                 "air_common_initial_rows": int(
                     pools["air_common_initial_rows"].size
                 ),
+                "air_validation_rows_raw": int(
+                    pools["air_validation_rows_raw"].size
+                ),
+                "air_validation_rows_in_gap": int(
+                    pools["air_validation_rows_in_gap"].size
+                ),
                 "air_validation_rows": int(pools["air_validation_rows"].size),
                 "air_test_rows": int(pools["air_test_rows"].size),
                 "air_validation_eval_rows": int(
@@ -1138,9 +1174,17 @@ def build_manifest(
                 "removed_frames": int(gap_frames.size),
                 "removed_valid": _field_counts(store, gap_rows),
                 "train_rows_outside_gap": int(pools["gap_train_rows"].size),
+                "validation_rows_excluded": int(
+                    pools["air_validation_rows_in_gap"].size
+                ),
+                "validation_rows_outside_gap": int(
+                    pools["air_validation_rows"].size
+                ),
                 "note": (
-                    "air-field observations are removed inside the tau interval; "
-                    "the shock trajectory, contact labels, initial and boundary "
+                    "air-field observations are removed inside the tau interval "
+                    "from BOTH the training pool and the model-selection "
+                    "validation rows; validation is taken outside the gap.  The "
+                    "shock trajectory, contact labels, initial and boundary "
                     "conditions remain.  This is continuous missing-observation "
                     "reconstruction, not blind extrapolation."
                 ),
@@ -1287,6 +1331,12 @@ def check_manifest(
             frame_split = manifest.case_array(case_id, "frame_split")
             candidate = manifest.case_array(case_id, "air_candidate_rows")
             common = manifest.case_array(case_id, "air_common_initial_rows")
+            val_rows_raw = manifest.case_array(
+                case_id, "air_validation_rows_raw"
+            )
+            val_rows_in_gap = manifest.case_array(
+                case_id, "air_validation_rows_in_gap"
+            )
             val_rows = manifest.case_array(case_id, "air_validation_rows")
             test_rows = manifest.case_array(case_id, "air_test_rows")
             val_eval = manifest.case_array(case_id, "air_validation_eval_rows")
@@ -1312,6 +1362,8 @@ def check_manifest(
         for name, values in (
             ("air_candidate_rows", candidate),
             ("air_common_initial_rows", common),
+            ("air_validation_rows_raw", val_rows_raw),
+            ("air_validation_rows_in_gap", val_rows_in_gap),
             ("air_validation_rows", val_rows),
             ("air_test_rows", test_rows),
             ("air_validation_eval_rows", val_eval),
@@ -1382,10 +1434,55 @@ def check_manifest(
                     row["problems"].append(
                         f"{left}/{right} air rows overlap: {overlap.size}"
                     )
+        labels = entry.get("labels", {})
         if np.intersect1d(common, candidate).size:
             row["problems"].append("common initial rows overlap the candidate pool")
         if np.intersect1d(common, np.concatenate([val_rows, test_rows])).size:
             row["problems"].append("common initial rows overlap held-out rows")
+        if not np.array_equal(
+            np.sort(np.concatenate([val_rows, val_rows_in_gap])),
+            np.sort(val_rows_raw),
+        ):
+            row["problems"].append(
+                "validation rows and gap-excluded validation rows do not "
+                "partition the raw validation pool"
+            )
+        if np.intersect1d(val_rows, val_rows_in_gap).size:
+            row["problems"].append(
+                "gap-excluded validation rows overlap the retained validation rows"
+            )
+        tau_range = labels.get("gap", {}).get("tau_range")
+        if tau_range is not None:
+            lo, hi = float(tau_range[0]), float(tau_range[1])
+            obs_time = np.asarray(case.observations.time, dtype=np.float64)
+            tau_all = (
+                (obs_time - float(case.t0))
+                / (float(case.t_end) - float(case.t0))
+            )
+            if val_rows_in_gap.size and (
+                float(tau_all[val_rows_in_gap].min()) < lo - 1.0e-12
+                or float(tau_all[val_rows_in_gap].max()) > hi + 1.0e-12
+            ):
+                row["problems"].append(
+                    "gap-excluded validation rows are outside the tau interval"
+                )
+            for name, values in (
+                ("validation rows", val_rows),
+                ("validation eval rows", val_eval),
+            ):
+                if values.size and np.any(
+                    (tau_all[values] >= lo - 1.0e-12)
+                    & (tau_all[values] <= hi + 1.0e-12)
+                ):
+                    row["problems"].append(
+                        f"{name} still contain air labels inside the gap"
+                    )
+            if labels.get("gap", {}).get("validation_rows_excluded") != int(
+                val_rows_in_gap.size
+            ):
+                row["problems"].append(
+                    "gap validation_rows_excluded metadata does not match the array"
+                )
         if not np.all(np.isin(val_eval, val_rows)):
             row["problems"].append("validation eval rows are not a subset of val rows")
         if not np.all(np.isin(test_eval, test_rows)):
@@ -1407,6 +1504,8 @@ def check_manifest(
         expected_counts = {
             "air_candidate_train_rows": candidate.size,
             "air_common_initial_rows": common.size,
+            "air_validation_rows_raw": val_rows_raw.size,
+            "air_validation_rows_in_gap": val_rows_in_gap.size,
             "air_validation_rows": val_rows.size,
             "air_test_rows": test_rows.size,
             "air_validation_eval_rows": val_eval.size,
