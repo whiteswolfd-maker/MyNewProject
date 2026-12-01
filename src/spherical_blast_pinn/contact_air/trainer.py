@@ -59,11 +59,103 @@ from .models import (
     closure_from_precursor,
     scales_from_precursor,
 )
-from .sampling import CaseBatch, sample_case_batch, split_counts
+from .sampling import (
+    CaseBatch,
+    SamplingStreams,
+    sample_case_batch,
+    split_counts,
+)
 
 
 class TrainingError(RuntimeError):
     """Training cannot start or an isolation check failed."""
+
+
+#: The three controlled experiment modes.  ``full`` is the existing physical
+#: model and is also the default for every unchanged code path.
+EXPERIMENT_MODES = ("supervised", "no_pde", "full")
+
+
+@dataclass(frozen=True)
+class TermPlan:
+    """Which loss terms are evaluated and back-propagated in each stage.
+
+    A disabled term is **not computed**: no PDE derivative graph, no interface
+    forward, no zero-multiplied expensive work.  ``full`` matches the existing
+    trainer exactly.  ``no_pde`` removes only the two PDE targets; the initial,
+    interface, right-boundary and data terms remain.  ``supervised`` is the
+    same-architecture data-driven control and additionally removes the
+    interface-consistency term.
+    """
+
+    name: str = "full"
+    pde: bool = True
+    interface: bool = True
+    air_ic: bool = True
+    right: bool = True
+    data: bool = True
+    contact_ic: bool = True
+    contact_data: bool = True
+
+    def __post_init__(self) -> None:
+        if self.name not in ("full", "no_pde", "supervised", "custom"):
+            raise TrainingError(f"unknown term plan {self.name!r}")
+        if self.contact_ic is not True or self.contact_data is not True:
+            raise TrainingError(
+                "contact initial/data supervision is common to every experiment "
+                "mode and cannot be disabled"
+            )
+        if self.air_ic is not True or self.right is not True or self.data is not True:
+            raise TrainingError(
+                "air initial/right-boundary/data supervision is common to every "
+                "experiment mode and cannot be disabled"
+            )
+
+    @classmethod
+    def for_mode(cls, mode: str) -> "TermPlan":
+        value = str(mode)
+        if value == "full":
+            return cls(name="full")
+        if value == "no_pde":
+            return cls(name="no_pde", pde=False)
+        if value == "supervised":
+            return cls(name="supervised", pde=False, interface=False)
+        raise TrainingError(
+            f"experiment mode must be one of {EXPERIMENT_MODES}, got {value!r}"
+        )
+
+    def status(self, stage: str) -> dict[str, str]:
+        """Explicit participation table for one training stage."""
+        if stage == "air":
+            return {
+                "pde": "backward" if self.pde else "not_computed",
+                "air_ic": "backward" if self.air_ic else "not_computed",
+                "interface": "backward" if self.interface else "not_computed",
+                "right": "backward" if self.right else "not_computed",
+                "air_data": "backward" if self.data else "not_computed",
+            }
+        if stage == "contact":
+            return {
+                "pde": "backward" if self.pde else "not_computed",
+                "contact_ic": "backward" if self.contact_ic else "not_computed",
+                "interface": "backward" if self.interface else "not_computed",
+                "contact_data": "backward" if self.contact_data else "not_computed",
+            }
+        raise TrainingError(f"unknown stage {stage!r}")
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "name": self.name,
+            "pde": self.pde,
+            "interface": self.interface,
+            "air_ic": self.air_ic,
+            "right": self.right,
+            "data": self.data,
+            "contact_ic": self.contact_ic,
+            "contact_data": self.contact_data,
+            "air_stage": self.status("air"),
+            "contact_stage": self.status("contact"),
+        }
 
 
 def _detach_fields(fields: AirFields) -> AirFields:
@@ -296,6 +388,11 @@ class TrainingHistory:
 
 
 class AlternatingTrainer:
+    #: The default trainer is not an experiment run.  ``ExperimentTrainer``
+    #: overrides this so a default resume cannot silently adopt an experiment
+    #: checkpoint (and vice versa).
+    is_experiment = False
+
     def __init__(
         self,
         *,
@@ -305,6 +402,11 @@ class AlternatingTrainer:
         config: TrainConfig,
         output_dir: Path | str,
         external_validation_cases: Sequence[CaseData] = (),
+        fixed_validation: Sequence[ValidationSample] | None = None,
+        term_plan: TermPlan | None = None,
+        sampling_streams: SamplingStreams | None = None,
+        access_tracker: Any | None = None,
+        allow_zero_gradient_stage: bool = False,
     ) -> None:
         if not cases:
             raise TrainingError("at least one training case is required")
@@ -338,11 +440,16 @@ class AlternatingTrainer:
                 f"duplicate case_id in external validation cases: {external_ids}"
             )
         overlap = set(external_ids) & set(ids)
-        if overlap:
+        if overlap and fixed_validation is None:
             raise TrainingError(
                 "a case cannot be both training and external validation: "
                 f"{sorted(overlap)}"
             )
+        # A controlled experiment splits one case by fixed frame blocks.  The
+        # validation case therefore shares the case_id but not a single
+        # supervision row; this is only allowed when the caller supplies fixed
+        # validation batches (and the experiment layer has already proved
+        # frame/row disjointness).
         train_cases: list[CaseData] = []
         validation_cases: list[CaseData] = []
         fraction = float(config.validation_holdout_fraction)
@@ -398,7 +505,36 @@ class AlternatingTrainer:
         self.loop = 0
         self.stage_state = "alternating"
         self.history = TrainingHistory()
-        self._validation = self._build_validation()
+        self.term_plan = TermPlan.for_mode("full") if term_plan is None else term_plan
+        if not isinstance(self.term_plan, TermPlan):
+            raise TrainingError("term_plan must be a TermPlan")
+        if config.training_mode == "joint" and self.term_plan.name != "full":
+            raise TrainingError(
+                "the controlled experiment modes are implemented for the "
+                "alternating trainer only; joint training keeps the full plan"
+            )
+        self.sampling_streams = sampling_streams
+        if sampling_streams is not None and not isinstance(
+            sampling_streams, SamplingStreams
+        ):
+            raise TrainingError("sampling_streams must be SamplingStreams")
+        self.access_tracker = access_tracker
+        self.allow_zero_gradient_stage = bool(allow_zero_gradient_stage)
+        self.on_loop = None
+        self.on_validation = None
+        self.last_air_update_status = "applied"
+        self.last_contact_update_status = "applied"
+        if fixed_validation is not None:
+            fixed_ids = [sample.case_id for sample in fixed_validation]
+            expected_ids = [case.case_id for case in validation_cases]
+            if fixed_ids != expected_ids:
+                raise TrainingError(
+                    "fixed validation batches do not match the configured "
+                    f"validation cases: {fixed_ids!r} vs {expected_ids!r}"
+                )
+            self._validation = list(fixed_validation)
+        else:
+            self._validation = self._build_validation()
         like = torch.zeros(1, 1, dtype=torch.float64)
         scored_cases = list(self.cases) + list(self.validation_cases)
         self._closures = {
@@ -435,18 +571,19 @@ class AlternatingTrainer:
         }
         result = []
         for index, case in enumerate(self.cases):
-            result.append((
+            batch = sample_case_batch(
                 case,
-                sample_case_batch(
-                    case,
-                    n_pde=counts["pde"][index], n_ic=counts["ic"][index],
-                    n_right=counts["right"][index], n_data=counts["data"][index],
-                    n_contact=counts["contact"][index],
-                    generator=self.generator if generator is None else generator,
-                    pde_time_range=pde_time_range,
-                    contact_time_range=contact_time_range,
-                ),
-            ))
+                n_pde=counts["pde"][index], n_ic=counts["ic"][index],
+                n_right=counts["right"][index], n_data=counts["data"][index],
+                n_contact=counts["contact"][index],
+                generator=self.generator if generator is None else generator,
+                streams=self.sampling_streams,
+                pde_time_range=pde_time_range,
+                contact_time_range=contact_time_range,
+            )
+            if self.access_tracker is not None:
+                self.access_tracker.record_batch(case, batch)
+            result.append((case, batch))
         return result
 
     def _build_validation(self) -> list[ValidationSample]:
@@ -481,26 +618,41 @@ class AlternatingTrainer:
 
     def _check_target_gradients(
         self, target: torch.nn.Module, other: torch.nn.Module, *, stage: str
-    ) -> None:
+    ) -> str:
+        """Validate the backward graph and return the stage update status.
+
+        A completely absent target gradient means the enabled terms are not
+        connected to the target network: that is a hard error.  All-zero
+        gradients are different: the contact interval can be exactly satisfied,
+        which legitimately gives a zero gradient.  Only experiment mode may
+        accept that case; the caller then records it and skips the optimizer
+        step instead of fabricating a loss or perturbing parameters.
+        """
         target_grads = [p.grad for p in target.parameters()]
         other_grads = [p.grad for p in other.parameters()]
         generated = [g for g in target_grads if g is not None]
         if not generated:
-            raise TrainingError(f"{stage}: target network has no gradient at all")
+            raise TrainingError(
+                f"{stage}: target network has no gradient at all; the enabled "
+                "terms are not connected to the target parameters"
+            )
         non_finite = [name for (name, _), g in zip(target.named_parameters(), target_grads)
                       if g is not None and not bool(torch.isfinite(g).all())]
         if non_finite:
             raise TrainingError(
                 f"{stage}: non-finite gradients in the target network at {non_finite[:5]}"
             )
-        if not any(bool(g.abs().sum() > 0) for g in generated):
-            raise TrainingError(f"{stage}: target network has no usable gradient")
         leaked = [name for (name, _), g in zip(other.named_parameters(), other_grads)
                   if g is not None]
         if leaked:
             raise TrainingError(
                 f"{stage}: gradients leaked into the non-target network at {leaked[:3]}"
             )
+        if not any(bool(g.abs().sum() > 0) for g in generated):
+            if self.allow_zero_gradient_stage:
+                return "zero_gradient"
+            raise TrainingError(f"{stage}: target network has no usable gradient")
+        return "applied"
 
     def _clip(self) -> None:
         if self.config.gradient_clip > 0.0:
@@ -512,11 +664,47 @@ class AlternatingTrainer:
             )
 
     # -- one alternating loop -------------------------------------------
+    def _combine_air_plan(
+        self, *, pde, ic, interface, right, data, lambda_pde, lambda_data,
+    ) -> TermResult:
+        """Assemble only the enabled AirNet terms (full mode uses the original)."""
+        if self.term_plan.name == "full":
+            return combine_air(
+                pde=pde, ic=ic, interface=interface, right=right, data=data,
+                lambda_pde=lambda_pde, lambda_data=lambda_data,
+            )
+        total = ic.total
+        counts = dict(ic.counts)
+        parts = dict(ic.parts)
+        if self.term_plan.pde:
+            total = total + float(lambda_pde) * pde.total
+            counts.update(pde.counts)
+            parts.update(pde.parts)
+        if self.term_plan.interface:
+            total = total + interface.total
+            counts.update(interface.counts)
+            parts.update(interface.parts)
+        if self.term_plan.right:
+            total = total + right.total
+            counts.update(right.counts)
+            parts.update(right.parts)
+        if self.term_plan.data:
+            total = total + float(lambda_data) * data.total
+            counts.update(data.counts)
+            parts.update(data.parts)
+        return TermResult(total=total, counts=counts, parts=parts)
+
     def _air_update(self, batches) -> tuple[TermResult, float, float]:
-        """AirNet stage, exactly as used by :meth:`step`."""
+        """AirNet stage, exactly as used by :meth:`step`.
+
+        Disabled terms are skipped before their expensive graph is built.  The
+        sampling batch is always drawn in full, so changing the term plan never
+        shifts the supervision RNG stream.
+        """
         lambda_pde, lambda_data = schedule_weights(
             self.loop, self.config.n_schedule
         )
+        plan = self.term_plan
         self.opt_contact.zero_grad(set_to_none=True)
         self.opt_air.zero_grad(set_to_none=True)
         contact_before = self._parameter_snapshot(self.contact_net)
@@ -524,24 +712,35 @@ class AlternatingTrainer:
         for case, batch in batches:
             closure = self._closures[case.case_id]
             scales = self._scales[case.case_id]
-            r0, rs, ds = self._contact_inputs(case, batch.t_pde)
-            c_fields = self.contact_net(
-                batch.t_pde.reshape(-1, 1), r0, rs, ds, closure,
-                time_input=case.time_input, create_graph=False,
+            c_fields = None
+            r0 = rs = ds = None
+            if plan.pde or plan.interface:
+                r0, rs, ds = self._contact_inputs(case, batch.t_pde)
+                c_fields = self.contact_net(
+                    batch.t_pde.reshape(-1, 1), r0, rs, ds, closure,
+                    time_input=case.time_input, create_graph=False,
+                )
+                c_fields = _detach_contact(c_fields)
+            if plan.pde:
+                geometry = build_geometry(
+                    c_fields.radius, c_fields.speed, rs, ds,
+                    batch.zeta_pde.reshape(-1, 1),
+                )
+                fields, derivatives = air_fields_with_derivatives(
+                    self.air_net, batch.zeta_pde, batch.t_pde, r0, scales,
+                    create_graph=True, time_input=case.time_input,
+                )
+                pde = pde_loss(
+                    fields=fields, derivatives=derivatives, geometry=geometry,
+                    case=case,
+                )
+            else:
+                pde = None
+            ic = (
+                air_ic_loss(self.air_net, batch, case, scales)
+                if plan.air_ic else None
             )
-            c_fields = _detach_contact(c_fields)
-            geometry = build_geometry(
-                c_fields.radius, c_fields.speed, rs, ds, batch.zeta_pde.reshape(-1, 1)
-            )
-            fields, derivatives = air_fields_with_derivatives(
-                self.air_net, batch.zeta_pde, batch.t_pde, r0, scales,
-                create_graph=True, time_input=case.time_input,
-            )
-            pde = pde_loss(
-                fields=fields, derivatives=derivatives, geometry=geometry, case=case
-            )
-            ic = air_ic_loss(self.air_net, batch, case, scales)
-            if batch.t_pde.numel():
+            if plan.interface and batch.t_pde.numel():
                 air0 = self.air_net(
                     torch.zeros_like(batch.t_pde).reshape(-1, 1),
                     batch.t_pde.reshape(-1, 1), r0.reshape(-1, 1), scales,
@@ -550,9 +749,16 @@ class AlternatingTrainer:
                 interface = interface_loss(
                     air_at_contact=air0, contact=c_fields, case=case
                 )
+            elif plan.interface:
+                interface = TermResult(
+                    total=torch.zeros((), dtype=torch.float64)
+                )
             else:
-                interface = TermResult(total=torch.zeros((), dtype=torch.float64))
-            right = right_loss(net=self.air_net, batch=batch, case=case, scales=scales)
+                interface = None
+            right = (
+                right_loss(net=self.air_net, batch=batch, case=case, scales=scales)
+                if plan.right else None
+            )
             if batch.t_data.numel():
                 r0d, rsd, dsd = self._contact_inputs(case, batch.t_data)
                 c_data = self.contact_net(
@@ -567,10 +773,9 @@ class AlternatingTrainer:
                     self.air_net, batch, case, scales, c_data,
                     pressure_loss=self.config.pressure_data_loss,
                 )
-                if c_data is not None else
-                TermResult(total=torch.zeros((), dtype=torch.float64))
+                if c_data is not None and plan.data else None
             )
-            air_results.append(combine_air(
+            air_results.append(self._combine_air_plan(
                 pde=pde, ic=ic, interface=interface, right=right, data=data,
                 lambda_pde=lambda_pde, lambda_data=lambda_data,
             ))
@@ -578,39 +783,55 @@ class AlternatingTrainer:
         if not bool(torch.isfinite(air_total.total)):
             raise TrainingError("AirNet loss is not finite")
         air_total.total.backward()
-        self._check_target_gradients(self.air_net, self.contact_net, stage="air")
-        self._clip()
-        self.opt_air.step()
+        status = self._check_target_gradients(
+            self.air_net, self.contact_net, stage="air"
+        )
+        self.last_air_update_status = status
+        if status == "applied":
+            self._clip()
+            self.opt_air.step()
         self._restore_if_changed(self.contact_net, contact_before, "ContactNet")
         return air_total, lambda_pde, lambda_data
 
     def contact_stage_terms(
         self, case: CaseData, batch: CaseBatch,
-    ) -> dict[str, TermResult]:
-        """The four ContactNet-stage terms for one case batch.
+    ) -> dict[str, TermResult | None]:
+        """The ContactNet-stage terms for one case batch.
 
         This is the single implementation shared by training and the read-only
         diagnostics.  The PDE term uses a functional AirNet with frozen
         parameters; all input derivatives and the contact geometry stay live.
+        A term disabled by the experiment plan is ``None`` and its expensive
+        derivative graph is not built.  The contact initial-condition term is
+        always evaluated, independently of whether the PDE term is enabled.
         """
+        plan = self.term_plan
         closure = self._closures[case.case_id]
         scales = self._scales[case.case_id]
-        r0, rs, ds = self._contact_inputs(case, batch.t_pde)
-        c_fields = self.contact_net(
-            batch.t_pde.reshape(-1, 1), r0, rs, ds, closure,
-            time_input=case.time_input, create_graph=True,
-        )
-        geometry = build_geometry(
-            c_fields.radius, c_fields.speed, rs, ds, batch.zeta_pde.reshape(-1, 1)
-        )
-        # Frozen AirNet parameters, live zeta/t derivatives and live geometry.
-        a_fields, a_derivs = air_fields_with_derivatives(
-            self.air_net, batch.zeta_pde, batch.t_pde, r0, scales,
-            create_graph=True, functional=True, time_input=case.time_input,
-        )
-        pde = pde_loss(
-            fields=a_fields, derivatives=a_derivs, geometry=geometry, case=case
-        )
+        c_fields = None
+        r0 = rs = ds = None
+        if plan.pde or plan.interface:
+            r0, rs, ds = self._contact_inputs(case, batch.t_pde)
+            c_fields = self.contact_net(
+                batch.t_pde.reshape(-1, 1), r0, rs, ds, closure,
+                time_input=case.time_input, create_graph=True,
+            )
+        if plan.pde:
+            geometry = build_geometry(
+                c_fields.radius, c_fields.speed, rs, ds,
+                batch.zeta_pde.reshape(-1, 1),
+            )
+            # Frozen AirNet parameters, live zeta/t derivatives and live geometry.
+            a_fields, a_derivs = air_fields_with_derivatives(
+                self.air_net, batch.zeta_pde, batch.t_pde, r0, scales,
+                create_graph=True, functional=True, time_input=case.time_input,
+            )
+            pde = pde_loss(
+                fields=a_fields, derivatives=a_derivs, geometry=geometry,
+                case=case,
+            )
+        else:
+            pde = None
         t0 = torch.full_like(batch.t_pde, float(case.t0))
         r00, rs0, ds0 = self._contact_inputs(case, t0)
         c0 = self.contact_net(
@@ -618,7 +839,7 @@ class AlternatingTrainer:
             time_input=case.time_input, create_graph=True,
         )
         ic = contact_ic_loss(c0, case)
-        if batch.t_pde.numel():
+        if plan.interface and batch.t_pde.numel():
             air0 = self.air_net.forward_functional(
                 torch.zeros_like(batch.t_pde).reshape(-1, 1),
                 batch.t_pde.reshape(-1, 1), r0.reshape(-1, 1), scales,
@@ -627,8 +848,10 @@ class AlternatingTrainer:
             interface = interface_loss(
                 air_at_contact=air0, contact=c_fields, case=case
             )
-        else:
+        elif plan.interface:
             interface = TermResult(total=torch.zeros((), dtype=torch.float64))
+        else:
+            interface = None
         if batch.t_contact.numel():
             # L_c's data term is the contact-interval supervision, evaluated
             # at the label times.  Air observations belong to L_a only.
@@ -660,6 +883,39 @@ class AlternatingTrainer:
             "interface": interface, "contact_data": data,
         }
 
+    def _combine_contact_plan(
+        self, *, terms: Mapping[str, TermResult | None],
+        lambda_pde: float, lambda_data: float,
+    ) -> TermResult:
+        """Assemble only the enabled ContactNet terms."""
+        if self.term_plan.name == "full":
+            return combine_contact(
+                pde=terms["pde"], ic=terms["contact_ic"],
+                interface=terms["interface"], data=terms["contact_data"],
+                lambda_pde=lambda_pde, lambda_data=lambda_data,
+                contact_data_weight=self.config.contact_data_weight,
+            )
+        total = terms["contact_ic"].total
+        counts = dict(terms["contact_ic"].counts)
+        parts = dict(terms["contact_ic"].parts)
+        if self.term_plan.pde:
+            total = total + float(lambda_pde) * terms["pde"].total
+            counts.update(terms["pde"].counts)
+            parts.update(terms["pde"].parts)
+        if self.term_plan.interface:
+            total = total + terms["interface"].total
+            counts.update(terms["interface"].counts)
+            parts.update(terms["interface"].parts)
+        if self.term_plan.contact_data:
+            total = total + (
+                float(lambda_data)
+                * float(self.config.contact_data_weight)
+                * terms["contact_data"].total
+            )
+            counts.update(terms["contact_data"].counts)
+            parts.update(terms["contact_data"].parts)
+        return TermResult(total=total, counts=counts, parts=parts)
+
     def contact_update(
         self, batches, *, lambda_pde: float, lambda_data: float,
         objective: str = "full", return_terms: bool = False,
@@ -671,10 +927,16 @@ class AlternatingTrainer:
         ``lambda_data * contact_data_weight * L_contact_data``.  The PDE, IC
         and interface terms are still evaluated and returned for logging, but
         they are not part of the backward graph.  The default ``"full"`` path
-        is unchanged.
+        is unchanged.  It is a diagnostic, not the ``supervised`` experiment
+        mode, and cannot be combined with a non-full term plan.
         """
         if objective not in ("full", "contact_data_only"):
             raise TrainingError(f"unknown ContactNet objective {objective!r}")
+        if objective == "contact_data_only" and self.term_plan.name != "full":
+            raise TrainingError(
+                "objective='contact_data_only' is a full-plan diagnostic and "
+                "cannot be combined with an experiment term plan"
+            )
         self.opt_contact.zero_grad(set_to_none=True)
         self.opt_air.zero_grad(set_to_none=True)
         air_before = self._parameter_snapshot(self.air_net)
@@ -692,19 +954,20 @@ class AlternatingTrainer:
                     contact_data_weight=self.config.contact_data_weight,
                 ))
             else:
-                contact_results.append(combine_contact(
-                    pde=terms["pde"], ic=terms["contact_ic"],
-                    interface=terms["interface"], data=terms["contact_data"],
-                    lambda_pde=lambda_pde, lambda_data=lambda_data,
-                    contact_data_weight=self.config.contact_data_weight,
+                contact_results.append(self._combine_contact_plan(
+                    terms=terms, lambda_pde=lambda_pde, lambda_data=lambda_data,
                 ))
         contact_total = _summarise(contact_results, batches[0][1].t_ic)
         if not bool(torch.isfinite(contact_total.total)):
             raise TrainingError("ContactNet loss is not finite")
         contact_total.total.backward()
-        self._check_target_gradients(self.contact_net, self.air_net, stage="contact")
-        self._clip()
-        self.opt_contact.step()
+        status = self._check_target_gradients(
+            self.contact_net, self.air_net, stage="contact"
+        )
+        self.last_contact_update_status = status
+        if status == "applied":
+            self._clip()
+            self.opt_contact.step()
         self._restore_if_changed(self.air_net, air_before, "AirNet")
         self.last_contact_terms = terms_by_case
         if return_terms:
@@ -926,6 +1189,23 @@ class AlternatingTrainer:
             ),
             "contact_target": self.config.contact_target,
             "contact_point_scale": self.config.contact_point_scale,
+            "term_plan": self.term_plan.as_dict(),
+            "air_stage_update": self.last_air_update_status,
+            "contact_stage_update": self.last_contact_update_status,
+            "effective_weights": {
+                "air_pde": lambda_pde if self.term_plan.pde else None,
+                "air_ic": 1.0,
+                "air_interface": 1.0 if self.term_plan.interface else None,
+                "air_right": 1.0,
+                "air_data": lambda_data,
+                "contact_pde": lambda_pde if self.term_plan.pde else None,
+                "contact_ic": 1.0,
+                "contact_interface": 1.0 if self.term_plan.interface else None,
+                "contact_data": (
+                    float(lambda_data) * float(self.config.contact_data_weight)
+                    if self.term_plan.contact_data else None
+                ),
+            },
             "lambda_pde": lambda_pde,
             "lambda_data": lambda_data,
             "contact_learning_rate": float(
@@ -1079,6 +1359,8 @@ class AlternatingTrainer:
             record["air_learning_rate"] = rates["air"]
             record["contact_data_weight"] = float(self.config.contact_data_weight)
             records.append(record)
+            if self.on_loop is not None:
+                self.on_loop(record)
             if self.config.log_every > 0 and self.loop % self.config.log_every == 0:
                 parts = record.get("air_parts", {})
                 print(
@@ -1093,6 +1375,8 @@ class AlternatingTrainer:
                 )
             if self.config.validate_every > 0 and self.loop % self.config.validate_every == 0:
                 verdict = self.evaluate()
+                if self.on_validation is not None:
+                    self.on_validation(self.loop, verdict)
                 if verdict["evaluable"] and verdict["score"] is not None:
                     if verdict["score"] < self.history.best_score:
                         self.history.best_score = verdict["score"]
@@ -1184,6 +1468,13 @@ class AlternatingTrainer:
             None if reference is None
             else torch.as_tensor(reference).detach().cpu().numpy()
         )
+        for name in ("data_row_index", "contact_row_index"):
+            value = getattr(batch, name, None)
+            payload[name] = (
+                None
+                if value is None
+                else np.asarray(value, dtype=np.int64)
+            )
         return payload
 
     @staticmethod
@@ -1208,6 +1499,14 @@ class AlternatingTrainer:
             contact_reference=(
                 None if payload.get("contact_reference") is None
                 else array("contact_reference", "float64")
+            ),
+            data_row_index=(
+                None if payload.get("data_row_index") is None
+                else np.asarray(payload["data_row_index"], dtype=np.int64)
+            ),
+            contact_row_index=(
+                None if payload.get("contact_row_index") is None
+                else np.asarray(payload["contact_row_index"], dtype=np.int64)
             ),
         )
 
@@ -1253,6 +1552,23 @@ class AlternatingTrainer:
                         f"shape {tuple(value.shape)}, parameter has {tuple(parameter.shape)}"
                     )
 
+    # -- experiment checkpoint extension hooks ---------------------------
+    def _checkpoint_extra_payload(self) -> dict[str, Any]:
+        """Extra checkpoint fields (experiment identity).  Default: none."""
+        return {}
+
+    def _validate_checkpoint_extra(self, payload: Mapping[str, Any]) -> None:
+        """Reject an incompatible experiment checkpoint before restoring state."""
+        if "experiment" in payload and not self.is_experiment:
+            raise TrainingError(
+                "checkpoint belongs to a controlled experiment run; a default "
+                "trainer must not resume it"
+            )
+
+    def _restore_checkpoint_extra(self, payload: Mapping[str, Any]) -> None:
+        """Restore accessory experiment state after the networks/RNGs."""
+        return None
+
     def save(self, path: Path | str) -> Path:
         path = Path(path)
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -1261,6 +1577,7 @@ class AlternatingTrainer:
             "version": 5,
             "loop": self.loop,
             "stage_state": self.stage_state,
+            "term_plan": self.term_plan.as_dict(),
             "contact_net": self.contact_net.state_dict(),
             "air_net": self.air_net.state_dict(),
             "opt_contact": self.opt_contact.state_dict(),
@@ -1289,6 +1606,9 @@ class AlternatingTrainer:
             "numpy_rng": np.random.get_state(),
             "python_rng": random.getstate(),
         }
+        if self.sampling_streams is not None:
+            payload["sampling_streams"] = self.sampling_streams.state_dict()
+        payload.update(self._checkpoint_extra_payload())
         torch.save(payload, path)
         return path
 
@@ -1303,6 +1623,23 @@ class AlternatingTrainer:
                 "supported. Retrain: version 5 uses uniform frame weighting "
                 "without theta-cell weights"
             )
+        if "experiment" in payload and not self.is_experiment:
+            raise TrainingError(
+                f"{path}: this checkpoint belongs to a controlled experiment "
+                "run; the default trainer refuses to adopt it"
+            )
+        saved_plan = payload.get("term_plan")
+        if saved_plan is not None and saved_plan != self.term_plan.as_dict():
+            raise TrainingError(
+                f"{path}: checkpoint term plan {saved_plan.get('name')!r} does "
+                f"not match the current plan {self.term_plan.name!r}"
+            )
+        if saved_plan is None and self.term_plan.name != "full":
+            raise TrainingError(
+                f"{path}: checkpoint has no term plan, but the current run uses "
+                f"{self.term_plan.name!r}; refusing to resume"
+            )
+        self._validate_checkpoint_extra(payload)
         expected = [case.case_id for case in self.cases]
         if list(payload.get("case_ids", [])) != expected:
             raise TrainingError(
@@ -1442,11 +1779,26 @@ class AlternatingTrainer:
             np.random.set_state(payload["numpy_rng"])
         if "python_rng" in payload:
             random.setstate(payload["python_rng"])
+        if self.sampling_streams is not None:
+            if "sampling_streams" not in payload:
+                raise TrainingError(
+                    f"{path}: checkpoint has no experiment sampling-stream state; "
+                    "it cannot resume a stream-separated run"
+                )
+            self.sampling_streams.load_state_dict(payload["sampling_streams"])
+        elif "sampling_streams" in payload:
+            raise TrainingError(
+                f"{path}: checkpoint carries experiment sampling streams, but "
+                "the current trainer does not"
+            )
+        self._restore_checkpoint_extra(payload)
         return {"loop": self.loop, "case_ids": expected, "stage_state": self.stage_state}
 
 
 __all__ = [
     "AlternatingTrainer",
+    "EXPERIMENT_MODES",
+    "TermPlan",
     "TrainConfig",
     "TrainingError",
     "TrainingHistory",

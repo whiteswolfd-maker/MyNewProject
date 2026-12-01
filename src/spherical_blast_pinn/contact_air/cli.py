@@ -1067,12 +1067,26 @@ def build_parser() -> argparse.ArgumentParser:
     ev.add_argument("--prediction", required=True)
     ev.add_argument("--output", required=True)
     ev.add_argument("--case", required=True)
+    # The controlled-experiment commands live in experiment_cli but register on
+    # this same parser; there is no second CLI.
+    from .experiment_cli import register as register_experiment_commands
+
+    register_experiment_commands(sub)
     return parser
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     try:
+        from .experiment_cli import (
+            ExperimentCommandError,
+            dispatch as dispatch_experiment_commands,
+        )
+        from .experiments import ExperimentError
+
+        handled = dispatch_experiment_commands(args)
+        if handled is not None:
+            return handled
         if args.command == "precheck":
             return command_precheck(args)
         if args.command == "build-cache":
@@ -1087,6 +1101,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     except (
         CommandError, CaseDataError, PrecursorError, TrainingError, LossError,
         SamplingError, GeometryError, OneDDataError, ModelError, ValueError,
+        ExperimentError, ExperimentCommandError,
     ) as exc:
         print(f"\n** {exc} **\n", file=sys.stderr)
         return 6

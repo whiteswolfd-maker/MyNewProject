@@ -397,6 +397,10 @@ class ContactIntervalTable:
     reasons: list[str] = field(default_factory=list)
     reference: np.ndarray | None = None
     reference_source: np.ndarray | None = None
+    #: Original frame index in the parent table.  A frame-restricted training
+    #: pool keeps this mapping so logs and manifests report stable frame ids,
+    #: never subset-local positions.
+    origin_index: np.ndarray | None = None
 
     def __post_init__(self) -> None:
         self.times = np.asarray(self.times, dtype=np.float64).reshape(-1)
@@ -447,6 +451,15 @@ class ContactIntervalTable:
                     "contact reference_source must have one entry per frame"
                 )
             self.reference_source = source.astype(str)
+        if self.origin_index is None:
+            self.origin_index = np.arange(n, dtype=np.int64)
+        else:
+            origin = np.asarray(self.origin_index, dtype=np.int64).reshape(-1)
+            if origin.size != n:
+                raise GeometryError(
+                    "contact origin_index must have one entry per frame"
+                )
+            self.origin_index = origin
 
     @property
     def n_valid(self) -> int:

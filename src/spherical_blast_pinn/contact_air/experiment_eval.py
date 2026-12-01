@@ -1,0 +1,631 @@
+"""Fixed-point validation/test evaluation and coverage reporting.
+
+The evaluation rows are pre-declared in the split manifest and never resampled
+per model or per seed.  Each model uses **its own predicted contact radius**
+for the coordinate mapping; the reference contact interval is only a label
+interval and its midpoint is never substituted for a prediction.
+
+Out-of-domain and non-finite predictions are counted and removed from the error
+only with an explicit coverage report.  A model is never credited with a lower
+error because it silently dropped hard points.
+"""
+from __future__ import annotations
+
+import time
+from dataclasses import dataclass
+from typing import Any, Mapping, Sequence
+
+import numpy as np
+
+try:  # pragma: no cover
+    import torch
+except ImportError:  # pragma: no cover
+    torch = None  # type: ignore[assignment]
+
+from .data import CaseData
+from .losses import LossError, data_coordinates, pde_loss
+from .mapping import build_geometry
+from .models import (
+    AirNet,
+    ContactNet,
+    JWLClosure,
+    ModelError,
+    Scales,
+    air_fields_with_derivatives,
+)
+from .sampling import CaseBatch
+
+
+@dataclass(frozen=True)
+class EvaluationSettings:
+    min_air_field_coverage: float = 0.95
+    min_contact_evaluable_coverage: float = 0.95
+    chunk_size: int = 8192
+    score: str = "mean_air_plus_contact_violation"
+
+    def __post_init__(self) -> None:
+        for name in ("min_air_field_coverage", "min_contact_evaluable_coverage"):
+            value = float(getattr(self, name))
+            if not (0.0 <= value <= 1.0):
+                raise LossError(f"{name} must lie in [0, 1]")
+        if int(self.chunk_size) < 1:
+            raise LossError("chunk_size must be at least 1")
+        if self.score not in ("mean_air_plus_contact_violation",):
+            raise LossError(f"unknown selection score {self.score!r}")
+
+    @classmethod
+    def from_mapping(cls, payload: Mapping[str, Any] | None) -> "EvaluationSettings":
+        payload = dict(payload or {})
+        return cls(
+            min_air_field_coverage=float(
+                payload.get("min_air_field_coverage", 0.95)
+            ),
+            min_contact_evaluable_coverage=float(
+                payload.get("min_contact_evaluable_coverage", 0.95)
+            ),
+            chunk_size=int(payload.get("chunk_size", 8192)),
+            score=str(
+                payload.get(
+                    "score", "mean_air_plus_contact_violation"
+                )
+            ),
+        )
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "score": self.score,
+            "min_air_field_coverage": self.min_air_field_coverage,
+            "min_contact_evaluable_coverage": self.min_contact_evaluable_coverage,
+            "chunk_size": self.chunk_size,
+            "rule": (
+                "best.pt is saved only when every field coverage meets the gate "
+                "and the contact evaluable coverage meets its gate; score = mean "
+                "of the three normalized air RMSEs + the R_sep-normalized "
+                "contact-interval violation RMSE.  No test data enters selection."
+            ),
+        }
+
+
+def _detach_contact(fields):
+    return type(fields)(
+        radius=fields.radius.detach(),
+        speed=fields.speed.detach(),
+        sigmoid=fields.sigmoid.detach(),
+        raw=fields.raw.detach(),
+        pressure=fields.pressure.detach(),
+        relative_volume=fields.relative_volume.detach(),
+    )
+
+
+def _air_fields_at(
+    contact_net: ContactNet,
+    air_net: AirNet,
+    case: CaseData,
+    batch: CaseBatch,
+    *,
+    chunk_size: int,
+) -> dict[str, Any]:
+    if torch is None:  # pragma: no cover
+        raise LossError("PyTorch is required")
+    if batch.t_data.numel() == 0:
+        empty = np.zeros(0, dtype=np.float64)
+        return {
+            "inside": np.zeros(0, dtype=bool),
+            "prediction": {"rho": empty, "u": empty, "p": empty},
+            "target": {"rho": empty, "u": empty, "p": empty},
+            "valid": {
+                "rho": np.zeros(0, bool), "u": np.zeros(0, bool),
+                "p": np.zeros(0, bool),
+            },
+            "rows": np.zeros(0, dtype=np.int64),
+        }
+    t_all = batch.t_data.detach().reshape(-1)
+    radius_all = batch.radius_data.detach().reshape(-1)
+    n = int(t_all.numel())
+    inside_all = np.zeros(n, dtype=bool)
+    prediction = {
+        name: np.full(n, np.nan, dtype=np.float64)
+        for name in ("rho", "u", "p")
+    }
+    with torch.enable_grad():
+        for start in range(0, n, int(chunk_size)):
+            stop = min(start + int(chunk_size), n)
+            t = t_all[start:stop].clone()
+            radius = radius_all[start:stop].clone()
+            r0 = torch.full_like(t, float(case.charge_radius_m))
+            rs, ds = case.shock_tensors(t)
+            try:
+                contact = contact_net(
+                    t.reshape(-1, 1), r0.reshape(-1, 1),
+                    rs.reshape(-1, 1), ds.reshape(-1, 1),
+                    _closure_for(case), time_input=case.time_input,
+                    create_graph=False,
+                )
+            except ModelError:
+                # No valid (R_c, R_s) domain for this chunk.  Its rows stay
+                # out-of-domain and are counted in the coverage report; they
+                # are not clamped and not silently turned into errors.
+                continue
+            contact = _detach_contact(contact)
+            zeta, inside, _outside = data_coordinates(
+                radius=radius, t=t, contact=contact, case=case
+            )
+            inside_all[start:stop] = (
+                inside.reshape(-1).detach().cpu().numpy().astype(bool)
+            )
+            with torch.no_grad():
+                try:
+                    fields = air_net(
+                        zeta.detach().reshape(-1, 1), t.reshape(-1, 1),
+                        r0.reshape(-1, 1), _scales_for(case),
+                        time_input=case.time_input,
+                    )
+                except ModelError:
+                    continue
+                prediction["rho"][start:stop] = (
+                    fields.density.reshape(-1).cpu().numpy()
+                )
+                prediction["u"][start:stop] = (
+                    fields.velocity.reshape(-1).cpu().numpy()
+                )
+                prediction["p"][start:stop] = (
+                    fields.pressure.reshape(-1).cpu().numpy()
+                )
+    rows = (
+        np.asarray(batch.data_row_index, dtype=np.int64)
+        if getattr(batch, "data_row_index", None) is not None
+        else np.arange(n, dtype=np.int64)
+    )
+    target = {
+        "rho": batch.rho_data.detach().cpu().numpy().reshape(-1),
+        "u": batch.u_data.detach().cpu().numpy().reshape(-1),
+        "p": batch.p_data.detach().cpu().numpy().reshape(-1),
+    }
+    valid = {
+        "rho": batch.valid_rho.detach().cpu().numpy().reshape(-1).astype(bool),
+        "u": batch.valid_u.detach().cpu().numpy().reshape(-1).astype(bool),
+        "p": batch.valid_p.detach().cpu().numpy().reshape(-1).astype(bool),
+    }
+    return {
+        "inside": inside_all,
+        "prediction": prediction,
+        "target": target,
+        "valid": valid,
+        "rows": rows,
+    }
+
+
+def _closure_for(case: CaseData) -> JWLClosure:
+    from .models import closure_from_precursor
+
+    return closure_from_precursor(
+        case.precursor, like=torch.zeros(1, dtype=torch.float64)
+    )
+
+
+def _scales_for(case: CaseData) -> Scales:
+    from .models import scales_from_precursor
+
+    return scales_from_precursor(
+        case.precursor, like=torch.zeros(1, dtype=torch.float64)
+    )
+
+
+def _contact_errors(
+    contact_net: ContactNet,
+    case: CaseData,
+    batch: CaseBatch,
+) -> dict[str, Any]:
+    n = int(batch.t_contact.numel())
+    if n == 0:
+        return {
+            "requested": 0,
+            "evaluable": 0,
+            "inside_interval": 0,
+            "coverage": None,
+            "evaluable_coverage": None,
+            "violation_mean": None,
+            "violation_rmse": None,
+            "violation_max": None,
+            "cells_rmse": None,
+            "data": None,
+        }
+    try:
+        with torch.enable_grad():
+            t = batch.t_contact.detach().reshape(-1).clone()
+            r0 = torch.full_like(t, float(case.charge_radius_m))
+            rs, ds = case.shock_tensors(t)
+            fields = contact_net(
+                t.reshape(-1, 1), r0.reshape(-1, 1),
+                rs.reshape(-1, 1), ds.reshape(-1, 1),
+                _closure_for(case), time_input=case.time_input,
+                create_graph=False,
+            )
+    except ModelError as error:
+        return {
+            "requested": n,
+            "evaluable": 0,
+            "inside_interval": 0,
+            "coverage": None,
+            "evaluable_coverage": 0.0,
+            "violation_mean": None,
+            "violation_rmse": None,
+            "violation_max": None,
+            "cells_rmse": None,
+            "error": f"{type(error).__name__}: {error}",
+            "data": None,
+        }
+    radius = fields.radius.detach().reshape(-1)
+    finite = torch.isfinite(radius)
+    low = batch.low_contact.detach().reshape(-1)
+    up = batch.up_contact.detach().reshape(-1)
+    distance = (
+        torch.clamp(low - radius, min=0.0)
+        + torch.clamp(radius - up, min=0.0)
+    )
+    scale = float(case.length_scale)
+    violation = (distance / scale).detach().cpu().numpy()
+    finite_np = finite.cpu().numpy().astype(bool)
+    values = violation[finite_np]
+    inside = finite_np & (distance.detach().cpu().numpy() == 0.0)
+    width = (up - low).detach().cpu().numpy()
+    positive = width[width > 0.0]
+    cell = float(np.median(positive)) if positive.size else float(
+        case.charge_radius_m
+    ) / 500.0
+    cells = distance.detach().cpu().numpy() / max(cell, 1.0e-30)
+    return {
+        "requested": n,
+        "evaluable": int(finite_np.sum()),
+        "inside_interval": int(inside.sum()),
+        "coverage": float(inside.sum() / n) if n else None,
+        "evaluable_coverage": float(finite_np.sum() / n) if n else None,
+        "violation_mean": float(np.mean(values)) if values.size else None,
+        "violation_rmse": (
+            float(np.sqrt(np.mean(values * values))) if values.size else None
+        ),
+        "violation_max": float(np.max(values)) if values.size else None,
+        "cells_rmse": (
+            float(np.sqrt(np.mean(cells[finite_np] ** 2)))
+            if finite_np.any() else None
+        ),
+        "data": {
+            "row_index": (
+                np.asarray(batch.contact_row_index, dtype=np.int64)
+                if getattr(batch, "contact_row_index", None) is not None
+                else np.arange(n, dtype=np.int64)
+            ),
+            "violation": violation,
+            "evaluable": finite_np,
+            "inside": inside,
+        },
+    }
+
+
+def evaluate_batch(
+    case: CaseData,
+    batch: CaseBatch,
+    contact_net: ContactNet,
+    air_net: AirNet,
+    *,
+    settings: EvaluationSettings | None = None,
+    include_pde: bool = False,
+    pde_points: int = 2048,
+    diagnostic_seed: int = 0,
+) -> dict[str, Any]:
+    settings = settings or EvaluationSettings()
+    started = time.perf_counter()
+    air = _air_fields_at(
+        contact_net, air_net, case, batch, chunk_size=settings.chunk_size
+    )
+    contact = _contact_errors(contact_net, case, batch)
+    n = int(air["inside"].size)
+    fields: dict[str, Any] = {}
+    errors: dict[str, np.ndarray] = {}
+    total_reference = 0
+    total_evaluable = 0
+    for name, scale in (
+        ("rho", float(case.rho_scale)),
+        ("u", float(case.u_scale)),
+        ("p", float(case.p_scale)),
+    ):
+        pred = air["prediction"][name]
+        target = air["target"][name]
+        valid = air["valid"][name]
+        finite = np.isfinite(pred)
+        evaluable = valid & air["inside"] & finite
+        out_of_domain = valid & ~air["inside"]
+        non_finite = valid & air["inside"] & ~finite
+        difference = pred - target
+        normalised = difference / scale
+        error = np.full(n, np.nan, dtype=np.float64)
+        error[evaluable] = normalised[evaluable]
+        count = int(np.count_nonzero(evaluable))
+        reference = int(np.count_nonzero(valid))
+        total_reference += reference
+        total_evaluable += count
+        if count:
+            squared = normalised[evaluable] ** 2
+            absolute = np.abs(normalised[evaluable])
+            rmse = float(np.sqrt(np.mean(squared)))
+            mae = float(np.mean(absolute))
+            maximum = float(np.max(absolute))
+        else:
+            rmse = mae = maximum = None
+        fields[name] = {
+            "requested": n,
+            "reference_valid": reference,
+            "in_domain": int(np.count_nonzero(valid & air["inside"])),
+            "evaluable": count,
+            "out_of_domain": int(np.count_nonzero(out_of_domain)),
+            "non_finite_prediction": int(np.count_nonzero(non_finite)),
+            "coverage": (count / reference) if reference else None,
+            "rmse": rmse,
+            "mae": mae,
+            "max_abs": maximum,
+        }
+        errors[name] = error
+    coverage = (total_evaluable / total_reference) if total_reference else None
+    air_report = {
+        "requested": n,
+        "reference_valid": total_reference,
+        "evaluable": total_evaluable,
+        "coverage": coverage,
+        "out_of_domain_total": int(np.count_nonzero(~air["inside"])),
+        "non_finite_total": int(sum(
+            values["non_finite_prediction"] for values in fields.values()
+        )),
+        "fields": fields,
+    }
+    metrics = {
+        "rho_rmse": fields["rho"]["rmse"],
+        "u_rmse": fields["u"]["rmse"],
+        "p_rmse": fields["p"]["rmse"],
+        "rho_mae": fields["rho"]["mae"],
+        "u_mae": fields["u"]["mae"],
+        "p_mae": fields["p"]["mae"],
+    }
+    if contact["evaluable"]:
+        metrics.update({
+            "contact_violation_mean": contact["violation_mean"],
+            "contact_violation_rmse": contact["violation_rmse"],
+            "contact_violation_max": contact["violation_max"],
+            "contact_violation_coverage": contact["coverage"],
+            "contact_evaluable_coverage": contact["evaluable_coverage"],
+        })
+    elapsed = time.perf_counter() - started
+    report = {
+        "schema_version": 1,
+        "case_id": case.case_id,
+        "air": air_report,
+        "contact": {key: value for key, value in contact.items() if key != "data"},
+        "metrics": metrics,
+        "timing": {
+            "wall_time_s": elapsed,
+            "air_points": n,
+            "contact_points": int(batch.t_contact.numel()),
+            "chunk_size": int(settings.chunk_size),
+            "scope": "fixed manifest evaluation rows only; no training/test leakage",
+        },
+        "coverage_note": (
+            "coverage = evaluable / reference-valid rows.  Out-of-domain and "
+            "non-finite predictions are counted, never clamped or silently dropped."
+        ),
+        "contact_note": (
+            "the contact reference is the measured interval [low, up]; no "
+            "midpoint truth is constructed.  Predicted R_c uses the model's own "
+            "contact network at the label time."
+        ),
+    }
+    report["selection"] = selection_from_report(report, settings)
+    if include_pde:
+        report["pde_diagnostic"] = pde_diagnostic(
+            case, contact_net, air_net, points=pde_points,
+            seed=diagnostic_seed,
+        )
+    report["_per_row"] = {
+        "row_index": air["rows"],
+        "inside": air["inside"],
+        "rho_valid": air["valid"]["rho"],
+        "u_valid": air["valid"]["u"],
+        "p_valid": air["valid"]["p"],
+        "rho_error": errors["rho"],
+        "u_error": errors["u"],
+        "p_error": errors["p"],
+        **(
+            {}
+            if contact["data"] is None
+            else {
+                "contact_row_index": contact["data"]["row_index"],
+                "contact_violation": contact["data"]["violation"],
+                "contact_evaluable": contact["data"]["evaluable"],
+                "contact_inside": contact["data"]["inside"],
+            }
+        ),
+    }
+    return report
+
+
+def selection_from_report(
+    report: Mapping[str, Any], settings: EvaluationSettings,
+) -> dict[str, Any]:
+    gate_reasons: list[str] = []
+    fields = report.get("air", {}).get("fields", {})
+    available_rmse: list[float] = []
+    for name in ("rho", "u", "p"):
+        entry = fields.get(name, {})
+        reference = int(entry.get("reference_valid", 0))
+        coverage = entry.get("coverage")
+        if reference > 0:
+            if coverage is None or float(coverage) < settings.min_air_field_coverage:
+                gate_reasons.append(
+                    f"{name} coverage {coverage!r} < "
+                    f"{settings.min_air_field_coverage}"
+                )
+            if entry.get("rmse") is not None:
+                available_rmse.append(float(entry["rmse"]))
+    contact = report.get("contact", {})
+    requested = int(contact.get("requested", 0))
+    if requested > 0:
+        coverage = contact.get("evaluable_coverage")
+        if coverage is None or float(coverage) < settings.min_contact_evaluable_coverage:
+            gate_reasons.append(
+                f"contact evaluable coverage {coverage!r} < "
+                f"{settings.min_contact_evaluable_coverage}"
+            )
+    if not available_rmse:
+        gate_reasons.append("no air field has any evaluable point")
+    raw_score = None
+    if available_rmse:
+        raw_score = float(np.mean(available_rmse))
+        if contact.get("violation_rmse") is not None:
+            raw_score += float(contact["violation_rmse"])
+    qualified = not gate_reasons and raw_score is not None
+    return {
+        "qualified": bool(qualified),
+        "score": float(raw_score) if qualified else None,
+        "raw_score": raw_score,
+        "gate_reasons": gate_reasons,
+        "gate": {
+            "min_air_field_coverage": settings.min_air_field_coverage,
+            "min_contact_evaluable_coverage": (
+                settings.min_contact_evaluable_coverage
+            ),
+        },
+        "note": (
+            "a run below the coverage gate is not eligible for best.pt; last.pt "
+            "is never relabelled as a validation-best model"
+        ),
+    }
+
+
+def aggregate_reports(
+    reports: Sequence[Mapping[str, Any]], settings: EvaluationSettings,
+) -> dict[str, Any]:
+    if not reports:
+        return {
+            "evaluable": False,
+            "qualified": False,
+            "score": None,
+            "reason": "no validation case produced a report",
+            "cases": [],
+        }
+    scores = [
+        report.get("selection", {}).get("score") for report in reports
+    ]
+    qualified = all(
+        bool(report.get("selection", {}).get("qualified")) for report in reports
+    )
+    reasons = [
+        f"{report.get('case_id')}: {reason}"
+        for report in reports
+        for reason in report.get("selection", {}).get("gate_reasons", [])
+    ]
+    available = [float(value) for value in scores if value is not None]
+    return {
+        "evaluable": bool(available),
+        "qualified": bool(qualified and available),
+        "score": float(np.mean(available)) if qualified and available else None,
+        "raw_score": float(np.mean(available)) if available else None,
+        "reason": None if qualified and available else (
+            "; ".join(reasons) if reasons else "no evaluable validation point"
+        ),
+        "gate": settings.as_dict(),
+        "cases": list(reports),
+    }
+
+
+def pde_diagnostic(
+    case: CaseData,
+    contact_net: ContactNet,
+    air_net: AirNet,
+    *,
+    points: int = 2048,
+    seed: int = 0,
+    zeta_floor: float = 1.0e-4,
+) -> dict[str, Any]:
+    """Supplementary residual diagnostic on an independent fixed collocation."""
+    if torch is None:  # pragma: no cover
+        raise LossError("PyTorch is required")
+    generator = torch.Generator().manual_seed(int(seed))
+    count = int(points)
+    t = float(case.t0) + (float(case.t_end) - float(case.t0)) * torch.rand(
+        count, dtype=torch.float64, generator=generator
+    )
+    zeta = float(zeta_floor) + (1.0 - 2.0 * float(zeta_floor)) * torch.rand(
+        count, dtype=torch.float64, generator=generator
+    )
+    r0 = torch.full_like(t, float(case.charge_radius_m))
+    base = {
+        "supplementary": True,
+        "not_a_substitute_for_held_out_error": True,
+        "points": count,
+        "seed": int(seed),
+        "time_range_s": [float(case.t0), float(case.t_end)],
+        "zeta_range": [float(zeta_floor), 1.0 - float(zeta_floor)],
+    }
+    try:
+        with torch.enable_grad():
+            rs, ds = case.shock_tensors(t)
+            contact = contact_net(
+                t.reshape(-1, 1), r0.reshape(-1, 1),
+                rs.reshape(-1, 1), ds.reshape(-1, 1),
+                _closure_for(case), time_input=case.time_input,
+                create_graph=False,
+            )
+            contact = _detach_contact(contact)
+            geometry = build_geometry(
+                contact.radius, contact.speed, rs, ds, zeta.reshape(-1, 1)
+            )
+            fields, derivatives = air_fields_with_derivatives(
+                air_net, zeta, t, r0, _scales_for(case),
+                create_graph=False, time_input=case.time_input,
+            )
+            result = pde_loss(
+                fields=fields, derivatives=derivatives, geometry=geometry,
+                case=case,
+            )
+    except (RuntimeError, ValueError) as error:
+        return {
+            **base,
+            "available": False,
+            "normalised": None,
+            "reason": f"{type(error).__name__}: {error}",
+            "note": (
+                "the supplementary residual is unavailable at this checkpoint; "
+                "the held-out error report above is unaffected"
+            ),
+        }
+    return {
+        **base,
+        "available": True,
+        "normalised": {
+            "mass": result.parts.get("pde_mass_normalised"),
+            "momentum": result.parts.get("pde_momentum_normalised"),
+            "energy": result.parts.get("pde_energy_normalised"),
+        },
+        "note": (
+            "independent fixed collocation using the existing mapped residual; "
+            "reported only as supplementary diagnostics"
+        ),
+    }
+
+
+def per_row_payload(report: Mapping[str, Any]) -> dict[str, np.ndarray]:
+    payload = report.get("_per_row")
+    if not isinstance(payload, Mapping):
+        return {}
+    return {
+        key: np.asarray(value)
+        for key, value in payload.items()
+    }
+
+
+__all__ = [
+    "EvaluationSettings",
+    "aggregate_reports",
+    "evaluate_batch",
+    "pde_diagnostic",
+    "per_row_payload",
+    "selection_from_report",
+]

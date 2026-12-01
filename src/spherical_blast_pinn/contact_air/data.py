@@ -142,6 +142,10 @@ class AirObservationStore:
     valid_pressure: np.ndarray
     frame_index: np.ndarray
     diagnostics: dict[str, Any] = field(default_factory=dict)
+    #: Original row index in the parent (cache-level) store.  ``subset`` keeps
+    #: this mapping so a restricted training pool never reports a subset-local
+    #: row as the stable observation identity.
+    origin_index: np.ndarray | None = None
     # Frame index built once at load: observations are stored frame by frame,
     # so a frame owns a contiguous row range.  The fallback path keeps the
     # original scan for arrays whose time/frame order is not monotone.
@@ -153,6 +157,15 @@ class AirObservationStore:
 
     def __post_init__(self) -> None:
         frame = np.asarray(self.frame_index)
+        if self.origin_index is None:
+            self.origin_index = np.arange(frame.size, dtype=np.int64)
+        else:
+            origin = np.asarray(self.origin_index, dtype=np.int64).reshape(-1)
+            if origin.size != frame.size:
+                raise CaseDataError(
+                    "origin_index must have one entry per observation row"
+                )
+            self.origin_index = origin
         time = np.asarray(self.time)
         self._time_sorted = bool(
             time.size < 2 or np.all(np.diff(time) >= 0.0)
@@ -183,6 +196,8 @@ class AirObservationStore:
             "t": empty, "radius": empty, "rho": empty, "u": empty, "p": empty,
             "valid_rho": empty_bool, "valid_u": empty_bool,
             "valid_p": empty_bool, "count": 0,
+            "row_index": np.zeros(0, dtype=np.int64),
+            "origin_index": np.zeros(0, dtype=np.int64),
         }
 
     def _draw(self, selected: np.ndarray) -> dict[str, Any]:
@@ -196,6 +211,10 @@ class AirObservationStore:
             "valid_u": _tensor(self.valid_velocity[selected]).bool(),
             "valid_p": _tensor(self.valid_pressure[selected]).bool(),
             "count": int(selected.size),
+            "row_index": np.asarray(selected, dtype=np.int64),
+            "origin_index": np.asarray(
+                self.origin_index[selected], dtype=np.int64
+            ),
         }
 
     def sample(
@@ -321,6 +340,7 @@ class AirObservationStore:
             valid_pressure=self.valid_pressure[mask],
             frame_index=self.frame_index[mask],
             diagnostics=dict(self.diagnostics),
+            origin_index=np.asarray(self.origin_index[mask], dtype=np.int64),
         )
 
 
@@ -521,6 +541,10 @@ class CaseData:
             reference_source=(
                 None if self.contact.reference_source is None
                 else self.contact.reference_source[contact_mask]
+            ),
+            origin_index=(
+                None if self.contact.origin_index is None
+                else np.asarray(self.contact.origin_index[contact_mask], dtype=np.int64)
             ),
         )
         selected_times = self.contact.times[indices]

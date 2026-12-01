@@ -1,0 +1,27 @@
+# Continuous missing-observation reconstruction on the same R50 split.
+#
+# A fixed internal normalized-time interval tau in [0.4, 0.6] loses ALL air-field
+# training observations.  The interval is fixed before any run and is never
+# adjusted from results.  The removed rows are a dedicated gap-test set and do
+# not enter training or model selection.  Validation and test rows from the
+# main split remain valid and mutually exclusive.
+#
+# What remains available inside the gap:
+#   - the measured shock trajectory Rs(t), dRs/dt;
+#   - the contact labels used for training;
+#   - the initial and boundary conditions;
+#   - the PDE, interface and right-boundary targets.
+# Therefore the report must call this "continuous missing air-observation
+# reconstruction", not blind extrapolation or all-information removal.
+#
+# First version: compare the three modes on this one gap manifest using all
+# candidate training labels OUTSIDE the gap.  The three air budgets are NOT
+# stacked on top of the gap experiment.
+inherits: r50_controlled.yaml
+
+contact_air:
+  experiments:
+    output_root: outputs/contact_air_experiments_gap
+    gap:
+      enabled: true
+      tau_range: [0.4, 0.6]

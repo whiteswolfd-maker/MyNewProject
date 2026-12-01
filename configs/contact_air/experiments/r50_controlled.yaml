@@ -1,0 +1,129 @@
+# Controlled physics-vs-data experiment on the existing R50 full-frame data.
+#
+# Task (must be stated in every report):
+#   same-condition reconstruction of the air field and contact interval GIVEN
+#   the measured shock trajectory Rs(t) and dRs/dt.
+# Rs and Ds are common external inputs, not model predictions.  They are not
+# evidence of autonomous shock prediction.
+#
+# Scope:
+#   - R50 only; no 50->100 mm transfer in this round.
+#   - R100 is reserved for a separate later retraining experiment.
+#   - No new simulation case and no change to physics, materials, EOS or decks.
+#   - Only the air-field training-label budget changes in the main matrix.
+#     Contact labels, the given trajectory, initial/boundary conditions and the
+#     network architecture are identical across modes and budgets.
+#
+# The three modes share this file.  The mode is a CLI choice, not a second
+# model:
+#   supervised : air data + air IC + right boundary + contact IC + contact data
+#   no_pde     : the same plus the interface term, minus the two PDE terms
+#   full       : the existing complete physical model
+#
+# This configuration is a NEW output root and never overwrites the historical
+# single-radius or full-frame runs.
+inherits: ../base.yaml
+
+contact_air:
+  precursor:
+    material_source: "G:/50-500/50/R50_d3plot_v4.k"
+    material_source_verified: true
+
+  contact_interval:
+    # The current d3plot caches were built with this event-search window.
+    event_search_window_s: 5.0e-5
+
+  cases:
+    - case_id: r50_full
+      role: train
+      charge_radius_m: 0.050
+      cache: outputs/fullframes/cache/r50_full.npz
+      synthetic: false
+      # Optional provenance path; the cache also records its own standard
+      # source path and digest.  This is only used by audit/check-split.
+      standard: outputs/fullframes/standard/r50_full.npz
+
+  networks:
+    # The repository's canonical model (base.yaml): ContactNet 5x50 with
+    # R_c = R_s*sigmoid(raw), AirNet 10x32.  The time input follows the current
+    # full-frame convention (similarity window, divisor 64).  All three modes
+    # use exactly these networks.
+    time_input: similarity
+    similarity_input_divisor: 64.0
+    contact:
+      width: 50
+      depth: 5
+    air:
+      width: 32
+      depth: 10
+
+  sampling:
+    # Totals per loop; one training case in this round.
+    n_pde: 512
+    n_ic: 128
+    n_right: 128
+    n_data: 128
+    n_contact: 128
+
+  training:
+    # Pre-fixed budget and selection schedule.  Do not tune per mode.
+    loops: 4000
+    learning_rate: 1.0e-4
+    n_schedule: 2000
+    log_every: 50
+    checkpoint_every: 100
+    validate_every: 100
+    # Overridden per run by the experiment runner; the identity records the
+    # actual training-sampling seed.
+    seed: 20261211
+    gradient_clip: 0.0
+    training_mode: alternating
+    contact_data_weight: 1.0
+    contact_normalization: separation_radius
+    contact_loss_shape: quadratic
+    contact_loss_beta: 1.0
+    pressure_data_loss: linear
+
+  validation:
+    # There is no second, late-frame holdout in experiment mode.  Validation
+    # rows come from the fixed split manifest; applying the old tail holdout
+    # would silently change the held-out set.
+    holdout_fraction: 0.0
+    data_points: 0
+    contact_points: 0
+
+  experiments:
+    schema_version: 1
+    split_seed: 20261201
+    subset_seed: 20261202
+    validation_seed: 20261203
+    test_seed: 20261204
+    diagnostic_seed: 20261205
+    block_frames: 10
+    n_strata: 3
+    fractions:
+      train: 0.70
+      validation: 0.15
+      test: 0.15
+    budgets: [0.01, 0.10, 1.00]
+    modes: [supervised, no_pde, full]
+    # Fixed split and label subsets; only these seeds vary across the matrix.
+    train_seeds: [20261211, 20261212, 20261213]
+    init_seed_offset: 0
+    sampling_seed_offset: 100000
+    validation_max_points_per_case: 8192
+    test_max_points_per_case: 16384
+    min_candidate_frames: 30
+    selection:
+      score: mean_air_plus_contact_violation
+      min_air_field_coverage: 0.95
+      min_contact_evaluable_coverage: 0.95
+      chunk_size: 8192
+    output_root: outputs/contact_air_experiments
+    pilot:
+      modes: [supervised, full]
+      budget: 0.10
+      seed: 20261211
+    gap:
+      enabled: false
+      tau_range: [0.4, 0.6]

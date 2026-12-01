@@ -562,9 +562,16 @@ src/spherical_blast_pinn/
     sampling.py    帧优先采样、标签时刻、右边界资格
     trainer.py     两个持久 Adam 的交替训练、隔离检查、检查点
     cli.py         precheck/build-cache/train/predict/evaluate
+    experiments.py      版本化 split manifest、固定标签池、审计、身份、矩阵
+    experiment_eval.py  固定验证/测试/gap 评价、覆盖率、选模门槛、补充 PDE 诊断
+    experiment_trainer.py  受控模式训练器扩展（复用 AlternatingTrainer）
+    experiment_cli.py   受控实验命令，注册在同一个 CLI
     testing.py     小型工程夹具默认值
   cli/contact_air.py   唯一 CLI 的转发入口
+configs/contact_air/experiments/  受控实验配置（R50/R50-gap/R100/smoke）
+docs/contact_air_experiment_guide.md  中文实验运行说明
 scripts/make_synthetic_standard_1d.py   合成标准一维夹具生成器
+scripts/run_contact_air_experiment_pipeline.py  薄编排（只调用 CLI）
 tests/             当前方案测试与端到端流水线
 ```
 
@@ -577,7 +584,11 @@ tests/             当前方案测试与端到端流水线
 检查点恢复与不匹配拒绝、删除内部参考数组后的预测、任意半径按 role 隔离，以及
 标准 `.npz → build-cache → train → resume → predict → evaluate` 新进程全链路，
 以及帧索引采样与旧扫描路径的同种子逐值一致、同步训练损失/参数一致、接触梯度
-零方向处理。
+零方向处理。受控实验另覆盖：划分互斥与时间分层的块覆盖、三档预算嵌套与精确
+数量、固定池外不可抽样、同种子不同模式初始化/监督批次一致、禁用项不构建计算
+图、初值/界面不被 PDE 关闭误删、两优化器阶段隔离、训练不调用测试评价、标签
+过滤不缩短求解域、域外/非有限预测显式计数、不匹配检查点拒绝、分段续训与连续
+训练一致、日志/验证不改变训练 RNG、gap 只移除内部空气标签。
 
 测试数量不是完成标准；以实际工作树、实际解释器和实际命令的输出为准。
 
@@ -588,3 +599,61 @@ tests/             当前方案测试与端到端流水线
 - `p_c(t0)`（JWL）与 `p_a_sep` 的差值按实际大小报告，不强行相等。
 - 若理论 `R_c0 >= R_s_data(t0)`，硬几何无法容纳初始接触位置，明确报错。
 - 这些差异不会被“加入虚构轨迹点”或“静默改理论参数”消除。
+
+## 12. 神经网络对照实验（supervised / no_pde / full）
+
+本轮新增的受控实验回答：
+
+> **给定测得激波轨迹的同工况流场与接触面重建中，物理约束能否改善有限空气场
+> 观测下的流场重建？**
+
+`R_s(t)` 和 `dR_s/dt` 是共同给定的外部输入，不是模型预测；结果只能按“已知轨迹
+条件下”解释。主实验只改变空气场训练标签预算，接触标签、共同条件、网络结构和
+参数规模保持不变。完整运行说明见
+[docs/contact_air_experiment_guide.md](docs/contact_air_experiment_guide.md)。
+
+模式（同一个 `AlternatingTrainer`、两个持久 Adam、阶段梯度隔离）：
+
+| 模式 | PDE | 界面相容 | 初值/右边界 | 空气/接触数据 |
+|---|---|---|---|---|
+| `supervised` | 不计算 | 不计算 | 反传 | 反传 |
+| `no_pde` | 不计算 | 反传 | 反传 | 反传 |
+| `full` | 反传 | 反传 | 反传 | 反传 |
+
+`supervised` 仍保留几何参数化、`zeta` 映射和输出变换等结构先验，不是无物理信息
+的黑箱。禁用项不构建计算图，不乘零执行昂贵导数。
+
+固定划分与标签池：
+
+- split manifest：`outputs/contact_air_experiments/split/split_manifest.npz`
+  （JSON 摘要同名 `.json`），版本化、含代码/数据/配置指纹、稳定帧/观测/接触 ID；
+- R50：983 个候选帧，99 个连续帧块，训练/验证/测试 69/15/15 块
+  （683/150/150 帧）；三档空气标签 17,522 / 175,194 / 1,751,618 条，嵌套；
+- 固定验证评价点 8,192、测试评价点 16,384；训练/验证/测试互斥；
+- 标签限制不重算 `t_end`，不改变给定 `R_s` 或 PDE 采样范围；不使用
+  `subset_frames` 构造训练池；
+- `configs/contact_air/experiments/r100_controlled.yaml` 是后续 R100 独立复现
+  入口，不进入 R50 主矩阵；gap 配置为 `r50_gap.yaml`。
+
+新增命令（都注册在同一个 `python -m spherical_blast_pinn.cli.contact_air`）：
+
+```text
+audit-data          只读审计现有缓存/标准源/单位/有效帧/激波/接触
+build-split         生成版本化 split manifest 与三档标签池
+check-split         核对 manifest 与当前数据/配置/代码
+plan-experiments    生成 pilot/正式矩阵，支持 --dry-run
+run-experiment      执行单个受控实验（支持 --resume）
+run-pilot           执行 supervised/full × 10% pilot
+run-matrix          按计划顺序批量执行（--batch 1|2|all）
+evaluate-split      固定验证/测试/gap 评价
+summarize-experiments  汇总完成/失败/缺失、逐种子与配对差值
+```
+
+正式矩阵为 3 模式 × 3 预算 × 3 训练种子 = 27 次；`plan-experiments` 先给 pilot
+2 次，`batch 1` 为 A/C 18 次，`batch 2` 为 B 9 次。测试只在选模规则固定后单独
+评价；训练循环不读取测试性能。验证低于预先声明的覆盖率门槛时不生成
+`best.pt`，不会把 `last.pt` 冒充验证最优。
+
+`configs/contact_air/experiments/r50_smoke.yaml` 是小网络 2-loop 工程检查，不是
+精度结果。`scripts/run_contact_air_experiment_pipeline.py` 只是按顺序调用上述
+CLI 的薄编排，不实现物理、划分或训练。
