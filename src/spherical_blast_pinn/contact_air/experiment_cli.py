@@ -121,6 +121,43 @@ def _write_json(path: Path | str, payload: Mapping[str, Any]) -> Path:
     return target
 
 
+def _atomic_write_json(path: Path | str, payload: Mapping[str, Any]) -> Path:
+    """Write JSON through a same-directory temporary file and atomic replace."""
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    temporary = target.with_name(
+        f".{target.name}.{os.getpid()}.{time.time_ns()}.tmp"
+    )
+    try:
+        temporary.write_text(
+            json.dumps(payload, indent=2, default=_json_default),
+            encoding="utf-8",
+        )
+        os.replace(temporary, target)
+    finally:
+        if temporary.exists():
+            temporary.unlink()
+    return target
+
+
+def _atomic_savez(path: Path | str, arrays: Mapping[str, Any]) -> Path:
+    """Write an NPZ atomically; callers bind its SHA only after this returns."""
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    # np.savez_compressed appends ".npz" unless the temporary path already
+    # ends with it; keep the final atomic replace name exact.
+    temporary = target.with_name(
+        f".{target.name}.{os.getpid()}.{time.time_ns()}.tmp.npz"
+    )
+    try:
+        np.savez_compressed(temporary, **dict(arrays))
+        os.replace(temporary, target)
+    finally:
+        if temporary.exists():
+            temporary.unlink()
+    return target
+
+
 def _read_json(path: Path | str) -> Any:
     return json.loads(Path(path).read_text(encoding="utf-8"))
 
@@ -1006,6 +1043,8 @@ def _spec_command(
 
 CHECKPOINT_FORMAT = "spherical_blast_pinn.contact_air_checkpoint"
 CHECKPOINT_VERSION = 5
+PER_ROW_FORMAT = "spherical_blast_pinn.fixed_split_per_row"
+PER_ROW_VERSION = 1
 
 
 def _inspect_checkpoint(
@@ -2267,10 +2306,75 @@ def command_evaluate_split(args) -> int:
     output = (
         Path(args.output) if args.output else run_dir / default_name
     )
-    _write_json(output, report)
     sidecar = output.with_name(output.stem + "_per_row.npz")
     if row_payload:
-        np.savez_compressed(sidecar, **row_payload)
+        per_row_metadata = {
+            "format": PER_ROW_FORMAT,
+            "version": PER_ROW_VERSION,
+            "experiment_id": core.get("experiment_id"),
+            "case_id": case.case_id,
+            "split": str(args.split),
+            "evaluation_protocol": protocol,
+            "evaluation_rule_version": EVALUATION_RULE_VERSION,
+            "evaluation_identity_sha256": evaluation_identity_sha256,
+            "checkpoint_sha256": checkpoint_sha256,
+            "checkpoint_loop": checkpoint_info["loop"],
+            "target_loops": planned_loops,
+            "manifest_digest": manifest.metadata.get("manifest_digest"),
+            "split_identity_sha256": sha256_text(
+                canonical_json(split_identity)
+            ),
+            "air_rows_sha256": split_identity["air_rows_sha256"],
+            "contact_rows_sha256": split_identity["contact_rows_sha256"],
+            "air_rows_count": int(batch.t_data.numel()),
+            "contact_rows_count": int(batch.t_contact.numel()),
+            "row_index_sha256": array_digest(row_payload["row_index"]),
+            "contact_row_index_sha256": (
+                array_digest(row_payload["contact_row_index"])
+                if "contact_row_index" in row_payload else None
+            ),
+        }
+        _atomic_savez(
+            sidecar,
+            {
+                **row_payload,
+                "metadata": np.asarray(
+                    canonical_json(per_row_metadata), dtype=str
+                ),
+            },
+        )
+        per_row_sha256 = file_sha256(sidecar)
+        report["per_row_file"] = {
+            "schema_format": PER_ROW_FORMAT,
+            "schema_version": PER_ROW_VERSION,
+            "available": True,
+            "path": str(sidecar.resolve()),
+            "sha256": per_row_sha256,
+            "size_bytes": int(sidecar.stat().st_size),
+            "experiment_id": core.get("experiment_id"),
+            "split": str(args.split),
+            "evaluation_protocol": protocol,
+            "evaluation_rule_version": EVALUATION_RULE_VERSION,
+            "evaluation_identity_sha256": evaluation_identity_sha256,
+            "checkpoint_sha256": checkpoint_sha256,
+            "split_identity_sha256": per_row_metadata[
+                "split_identity_sha256"
+            ],
+            "air_rows_count": per_row_metadata["air_rows_count"],
+            "contact_rows_count": per_row_metadata["contact_rows_count"],
+            "row_index_sha256": per_row_metadata["row_index_sha256"],
+            "contact_row_index_sha256": per_row_metadata[
+                "contact_row_index_sha256"
+            ],
+        }
+    else:
+        report["per_row_file"] = {
+            "schema_format": PER_ROW_FORMAT,
+            "schema_version": PER_ROW_VERSION,
+            "available": False,
+            "reason": "evaluation produced no per-row arrays",
+        }
+    _atomic_write_json(output, report)
     print(json.dumps(report, indent=2, default=_json_default))
     print(f"written: {output}")
     if row_payload:
@@ -2698,21 +2802,358 @@ def _supplementary_common_subset(
     }
 
 
+def _fixed_budget_evaluation_dir(
+    root: Path | None, split: str,
+) -> Path | None:
+    if root is None:
+        return None
+    if root.name in ("validation", "test") and root.name != split:
+        raise ExperimentCommandError(
+            f"evaluation directory {root} is named for {root.name!r}, not "
+            f"requested split {split!r}"
+        )
+    if root.name == split:
+        return root
+    return root / split
+
+
 def _fixed_budget_report_path(
     run_dir: Path, identifier: str, evaluation_dir: Path | None,
+    split: str,
 ) -> Path:
-    if evaluation_dir is not None:
-        return evaluation_dir / f"{identifier}.json"
-    return run_dir / "validation_fixed_budget.json"
+    base = _fixed_budget_evaluation_dir(evaluation_dir, split)
+    if base is not None:
+        return base / f"{identifier}.json"
+    return run_dir / f"{split}_fixed_budget.json"
 
 
 def _fixed_budget_per_row_path(report_path: Path) -> Path:
     return report_path.with_name(report_path.stem + "_per_row.npz")
 
 
+def _per_row_bound_path(
+    report_path: Path, binding: Mapping[str, Any],
+) -> Path:
+    raw = binding.get("path")
+    if raw in (None, ""):
+        return _fixed_budget_per_row_path(report_path)
+    path = Path(str(raw))
+    if not path.is_absolute():
+        path = report_path.parent / path
+    return path
+
+
+def _verify_per_row_file(
+    report: Mapping[str, Any],
+    report_path: Path,
+    *,
+    split: str,
+    expected_air_rows: np.ndarray,
+    expected_contact_rows: np.ndarray,
+    split_identity: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Verify the per-row sidecar is bound to this exact report.
+
+    A missing binding/file is an incompleteness, while a mismatched path,
+    hash, identity, row set or field count is a content-integrity failure.
+    The function never repairs, deduplicates, truncates or filters unknown rows.
+    """
+    expected_air_rows = np.asarray(expected_air_rows, dtype=np.int64)
+    expected_contact_rows = np.asarray(expected_contact_rows, dtype=np.int64)
+    expected_path = _fixed_budget_per_row_path(report_path).resolve()
+    result: dict[str, Any] = {
+        "valid": False,
+        "status": "missing_binding",
+        "path": str(expected_path),
+        "problems": [],
+        "arrays": None,
+        "metadata": None,
+    }
+    binding = report.get("per_row_file")
+    if not isinstance(binding, Mapping):
+        result["problems"].append(
+            "legacy report has no per_row_file binding; regenerate the "
+            "evaluation report before using its per-row metrics"
+        )
+        return result
+    if binding.get("available") is not True:
+        result["status"] = "missing_file"
+        result["problems"].append(
+            "report says per-row arrays are unavailable: "
+            f"{binding.get('reason')!r}"
+        )
+        return result
+    if binding.get("schema_format") != PER_ROW_FORMAT:
+        result["problems"].append(
+            "per_row_file binding has the wrong schema_format"
+        )
+    if int(binding.get("schema_version", -1)) != PER_ROW_VERSION:
+        result["problems"].append(
+            "per_row_file binding has the wrong schema_version"
+        )
+    for key in (
+        "path", "sha256", "experiment_id", "split", "evaluation_protocol",
+        "evaluation_rule_version", "evaluation_identity_sha256",
+        "checkpoint_sha256", "split_identity_sha256", "air_rows_count",
+        "contact_rows_count", "row_index_sha256",
+    ):
+        if binding.get(key) in (None, ""):
+            result["problems"].append(
+                f"per_row_file binding is missing {key!r}"
+            )
+    if result["problems"]:
+        result["status"] = "invalid"
+        return result
+    path = _per_row_bound_path(report_path, binding).resolve()
+    result["path"] = str(path)
+    if path != expected_path:
+        result["problems"].append(
+            f"per-row path {path} is not the sidecar for report {report_path}"
+        )
+    if not path.is_file():
+        result["status"] = "missing_file"
+        result["problems"].append(f"per-row file {path} is missing")
+        return result
+    actual_sha = file_sha256(path)
+    result["sha256"] = actual_sha
+    if actual_sha != binding.get("sha256"):
+        result["problems"].append(
+            "per-row file SHA-256 changed since the report was written "
+            f"(recorded {binding.get('sha256')}, current {actual_sha})"
+        )
+    if int(binding.get("size_bytes", -1)) != int(path.stat().st_size):
+        result["problems"].append(
+            "per-row file size does not match the report binding"
+        )
+    try:
+        with np.load(path, allow_pickle=False) as archive:
+            names = set(archive.files)
+            if "metadata" not in names:
+                result["problems"].append("per-row file has no metadata member")
+                result["status"] = "invalid"
+                return result
+            raw_metadata = archive["metadata"]
+            metadata = json.loads(str(np.asarray(raw_metadata).reshape(-1)[0]))
+            arrays = {
+                name: np.asarray(archive[name])
+                for name in names if name != "metadata"
+            }
+    except (OSError, ValueError, json.JSONDecodeError) as error:
+        result["problems"].append(
+            f"per-row file cannot be read: {type(error).__name__}: {error}"
+        )
+        result["status"] = "invalid"
+        return result
+    result["metadata"] = metadata
+    if any(np.asarray(value).dtype == object for value in arrays.values()):
+        result["problems"].append("per-row file contains object arrays")
+        result["status"] = "invalid"
+        return result
+    expected_metadata = {
+        "format": PER_ROW_FORMAT,
+        "version": PER_ROW_VERSION,
+        "experiment_id": report.get("experiment_id"),
+        "case_id": report.get("case_id"),
+        "split": split,
+        "evaluation_protocol": report.get("evaluation_protocol"),
+        "evaluation_rule_version": report.get("evaluation_rule_version"),
+        "evaluation_identity_sha256": report.get(
+            "evaluation_identity_sha256"
+        ),
+        "checkpoint_sha256": report.get("checkpoint_sha256"),
+        "checkpoint_loop": report.get("checkpoint_loop"),
+        "target_loops": report.get("target_loops"),
+        "split_identity_sha256": sha256_text(
+            canonical_json(split_identity)
+        ),
+        "air_rows_sha256": split_identity.get("air_rows_sha256"),
+        "contact_rows_sha256": split_identity.get("contact_rows_sha256"),
+        "air_rows_count": int(expected_air_rows.size),
+        "contact_rows_count": int(expected_contact_rows.size),
+    }
+    for key, value in expected_metadata.items():
+        if metadata.get(key) != value:
+            result["problems"].append(
+                f"per-row metadata {key}={metadata.get(key)!r} != {value!r}"
+            )
+    binding_checks = {
+        "experiment_id": report.get("experiment_id"),
+        "split": split,
+        "evaluation_protocol": report.get("evaluation_protocol"),
+        "evaluation_rule_version": report.get("evaluation_rule_version"),
+        "evaluation_identity_sha256": report.get(
+            "evaluation_identity_sha256"
+        ),
+        "checkpoint_sha256": report.get("checkpoint_sha256"),
+        "split_identity_sha256": expected_metadata["split_identity_sha256"],
+        "air_rows_count": int(expected_air_rows.size),
+        "contact_rows_count": int(expected_contact_rows.size),
+    }
+    for key, value in binding_checks.items():
+        if binding.get(key) != value:
+            result["problems"].append(
+                f"per_row_file {key}={binding.get(key)!r} != {value!r}"
+            )
+    required = (
+        "row_index", "inside", "rho_valid", "u_valid", "p_valid",
+        "rho_error", "u_error", "p_error",
+    )
+    for name in required:
+        if name not in arrays:
+            result["problems"].append(f"per-row file lacks {name!r}")
+    if result["problems"]:
+        result["status"] = "invalid"
+        return result
+    row_index_raw = np.asarray(arrays["row_index"])
+    if row_index_raw.ndim != 1:
+        result["problems"].append("row_index is not one-dimensional")
+    row_index = row_index_raw.reshape(-1)
+    if row_index.dtype.kind not in ("i", "u"):
+        result["problems"].append("row_index is not an integer array")
+    if row_index.size != expected_air_rows.size:
+        result["problems"].append(
+            f"row_index length {row_index.size} != fixed rows "
+            f"{expected_air_rows.size}"
+        )
+    if np.unique(row_index).size != row_index.size:
+        result["problems"].append("row_index contains duplicate entries")
+    if row_index.size == expected_air_rows.size and not np.array_equal(
+        row_index, expected_air_rows
+    ):
+        result["problems"].append(
+            "row_index does not exactly match the fixed evaluation rows"
+        )
+    if binding.get("row_index_sha256") != array_digest(row_index):
+        result["problems"].append(
+            "per-row binding row_index_sha256 does not match the file"
+        )
+    for name in ("inside", "rho_valid", "u_valid", "p_valid"):
+        value = np.asarray(arrays[name]).reshape(-1)
+        if value.size != row_index.size:
+            result["problems"].append(
+                f"{name} length {value.size} != row_index {row_index.size}"
+            )
+    fields = (report.get("air", {}) or {}).get("fields", {}) or {}
+    for field in ("rho", "u", "p"):
+        error = np.asarray(arrays[f"{field}_error"]).reshape(-1)
+        valid = np.asarray(arrays[f"{field}_valid"]).reshape(-1)
+        if error.size != row_index.size:
+            result["problems"].append(
+                f"{field}_error length {error.size} != row_index {row_index.size}"
+            )
+            continue
+        entry = fields.get(field, {}) or {}
+        reference = int(entry.get("reference_valid", -1))
+        evaluable = int(entry.get("evaluable", -1))
+        if int(np.count_nonzero(valid)) != reference:
+            result["problems"].append(
+                f"{field}_valid count {int(np.count_nonzero(valid))} != "
+                f"report reference_valid {reference}"
+            )
+        if int(np.count_nonzero(np.isfinite(error))) != evaluable:
+            result["problems"].append(
+                f"{field}_error finite count "
+                f"{int(np.count_nonzero(np.isfinite(error)))} != report "
+                f"evaluable {evaluable}"
+            )
+    contact_report = report.get("contact", {}) or {}
+    if expected_contact_rows.size:
+        for name in (
+            "contact_row_index", "contact_violation", "contact_evaluable",
+            "contact_inside",
+        ):
+            if name not in arrays:
+                result["problems"].append(f"per-row file lacks {name!r}")
+        if not result["problems"]:
+            contact_rows_raw = np.asarray(arrays["contact_row_index"])
+            if contact_rows_raw.ndim != 1:
+                result["problems"].append(
+                    "contact_row_index is not one-dimensional"
+                )
+            contact_rows = contact_rows_raw.reshape(-1)
+            if contact_rows.dtype.kind not in ("i", "u"):
+                result["problems"].append(
+                    "contact_row_index is not an integer array"
+                )
+            if contact_rows.size != expected_contact_rows.size:
+                result["problems"].append(
+                    f"contact_row_index length {contact_rows.size} != fixed "
+                    f"contact rows {expected_contact_rows.size}"
+                )
+            if np.unique(contact_rows).size != contact_rows.size:
+                result["problems"].append(
+                    "contact_row_index contains duplicate entries"
+                )
+            if contact_rows.size == expected_contact_rows.size and not (
+                np.array_equal(contact_rows, expected_contact_rows)
+            ):
+                result["problems"].append(
+                    "contact_row_index does not exactly match the fixed "
+                    "contact frames"
+                )
+            if binding.get("contact_row_index_sha256") != array_digest(
+                contact_rows
+            ):
+                result["problems"].append(
+                    "per-row binding contact_row_index_sha256 does not match "
+                    "the file"
+                )
+            evaluable = np.asarray(
+                arrays["contact_evaluable"]
+            ).reshape(-1)
+            inside = np.asarray(arrays["contact_inside"]).reshape(-1)
+            violation = np.asarray(
+                arrays["contact_violation"]
+            ).reshape(-1)
+            for name, value in (
+                ("contact_evaluable", evaluable),
+                ("contact_inside", inside),
+                ("contact_violation", violation),
+            ):
+                if value.size != contact_rows.size:
+                    result["problems"].append(
+                        f"{name} length {value.size} != contact rows "
+                        f"{contact_rows.size}"
+                    )
+            if int(np.count_nonzero(evaluable)) != int(
+                contact_report.get("evaluable", -1)
+            ):
+                result["problems"].append(
+                    "contact_evaluable count does not match the report"
+                )
+            if int(np.count_nonzero(inside)) != int(
+                contact_report.get("inside_interval", -1)
+            ):
+                result["problems"].append(
+                    "contact_inside count does not match the report"
+                )
+            if int(np.count_nonzero(np.isfinite(violation))) != int(
+                contact_report.get("evaluable", -1)
+            ):
+                result["problems"].append(
+                    "contact_violation finite count does not match the report"
+                )
+    else:
+        contact_rows = np.asarray(
+            arrays.get("contact_row_index", np.zeros(0))
+        ).reshape(-1)
+        if contact_rows.size:
+            result["problems"].append(
+                "per-row file contains contact rows but the fixed split has none"
+            )
+    if result["problems"]:
+        result["status"] = "invalid"
+        return result
+    result["valid"] = True
+    result["status"] = "valid"
+    result["arrays"] = arrays
+    return result
+
+
 def _fixed_budget_common_subset(
     runs: Sequence[Mapping[str, Any]],
     evaluation_dir: Path,
+    per_row_cache: Mapping[str, Mapping[str, Any]],
 ) -> dict[str, Any]:
     """Intersection of evaluable air rows for same budget/seed/models.
 
@@ -2732,33 +3173,27 @@ def _fixed_budget_common_subset(
             continue
         missing_per_row = [
             str(item["experiment_id"]) for item in items
-            if not Path(str(item.get("per_row_path") or "")).is_file()
+            if not item.get("per_row_valid")
+            or str(item["experiment_id"]) not in per_row_cache
         ]
         if missing_per_row:
             output.setdefault(budget, {})[str(seed)] = {
                 "available": False,
-                "reason": "per-row file missing for: " + ", ".join(missing_per_row),
+                "reason": (
+                    "validated per-row arrays are unavailable for: "
+                    + ", ".join(missing_per_row)
+                ),
                 "supplementary": True,
                 "not_a_replacement_for_the_fixed_set": True,
             }
             continue
-        archive_items = []
-        try:
-            for item in items:
-                path = Path(str(item["per_row_path"]))
-                with np.load(path, allow_pickle=False) as archive:
-                    archive_items.append((
-                        item,
-                        {name: np.asarray(archive[name]) for name in archive.files},
-                    ))
-        except (OSError, ValueError) as error:
-            output.setdefault(budget, {})[str(seed)] = {
-                "available": False,
-                "reason": f"per-row arrays cannot be read: {error}",
-                "supplementary": True,
-                "not_a_replacement_for_the_fixed_set": True,
-            }
-            continue
+        archive_items = [
+            (
+                item,
+                dict(per_row_cache[str(item["experiment_id"])]["arrays"]),
+            )
+            for item in items
+        ]
         fields_report: dict[str, Any] = {}
         for field in ("rho", "u", "p"):
             common: set[int] | None = None
@@ -2975,10 +3410,13 @@ def _summarize_fixed_budget(args) -> int:
         expected = plan.get("batch_2", [])
     if not expected:
         raise ExperimentCommandError("the plan contains no expected experiments")
-    if getattr(args, "require_test", False):
+    split = str(getattr(args, "split", "validation") or "validation")
+    if split not in ("validation", "test"):
+        raise ExperimentCommandError(f"unsupported fixed_budget split {split!r}")
+    require_test = bool(getattr(args, "require_test", False))
+    if require_test and split != "test":
         raise ExperimentCommandError(
-            "--require-test is not part of the fixed_budget validation protocol; "
-            "test evaluation is a separate later step"
+            "--require-test only has a formal meaning with --split test"
         )
     manifest_path = Path(str(plan.get("manifest_path", "")))
     if not manifest_path.is_absolute():
@@ -3001,17 +3439,24 @@ def _summarize_fixed_budget(args) -> int:
         evaluation_dir = _repo_root() / evaluation_dir
     case_id = plan.get("case_id")
     expected_rows = expected_contact = None
+    expected_air_rows = expected_contact_rows = None
     split_identity: Mapping[str, Any] | None = None
+    rows_name = (
+        "air_test_eval_rows" if split == "test" else "air_validation_eval_rows"
+    )
+    contact_name = "contact_test" if split == "test" else "contact_validation"
     if manifest is not None and not manifest_problems:
         try:
-            expected_rows = int(manifest.case_array(
-                case_id, "air_validation_eval_rows"
-            ).size)
-            expected_contact = int(manifest.case_array(
-                case_id, "contact_validation"
-            ).size)
+            expected_air_rows = np.asarray(
+                manifest.case_array(case_id, rows_name), dtype=np.int64
+            )
+            expected_contact_rows = np.asarray(
+                manifest.case_array(case_id, contact_name), dtype=np.int64
+            )
+            expected_rows = int(expected_air_rows.size)
+            expected_contact = int(expected_contact_rows.size)
             split_identity = _split_identity(
-                manifest, str(case_id), "validation"
+                manifest, str(case_id), split
             )
         except ExperimentError as error:
             manifest_problems.append(str(error))
@@ -3030,6 +3475,9 @@ def _summarize_fixed_budget(args) -> int:
     report_missing: list[str] = []
     integrity_failures: list[dict[str, Any]] = []
     completion_failures: list[dict[str, Any]] = []
+    per_row_missing: list[dict[str, Any]] = []
+    per_row_integrity_failures: list[dict[str, Any]] = []
+    per_row_cache: dict[str, Mapping[str, Any]] = {}
     for spec in expected:
         identifier = str(spec["experiment_id"])
         run_dir = Path(str(spec["output_dir"]))
@@ -3040,7 +3488,7 @@ def _summarize_fixed_budget(args) -> int:
         status = _read_json(status_path) if status_path.is_file() else None
         identity = _read_json(identity_path) if identity_path.is_file() else None
         report_path = _fixed_budget_report_path(
-            run_dir, identifier, evaluation_dir
+            run_dir, identifier, evaluation_dir, split
         )
         report = _read_json(report_path) if report_path.is_file() else None
         per_row_path = _fixed_budget_per_row_path(report_path)
@@ -3092,12 +3540,16 @@ def _summarize_fixed_budget(args) -> int:
         report_problems: list[str] = []
         if report is None:
             report_missing.append(identifier)
-            report_problems.append("fixed_budget validation report is missing")
+            report_problems.append(
+                f"fixed_budget {split} report is missing"
+            )
         elif identity is None:
             report_problems.append(
                 "report present but experiment identity is missing"
             )
-        elif split_identity is None:
+        elif split_identity is None or expected_air_rows is None or (
+            expected_contact_rows is None
+        ):
             report_problems.append(
                 "report present but split identity could not be verified"
             )
@@ -3105,7 +3557,7 @@ def _summarize_fixed_budget(args) -> int:
             report_problems.extend(
                 _verify_report_identity(
                     report, spec=spec, plan=plan, identity=identity,
-                    run_dir=run_dir, split="validation",
+                    run_dir=run_dir, split=split,
                     expected_rows=expected_rows,
                     expected_contact_rows=expected_contact,
                     require_selected=False,
@@ -3123,9 +3575,48 @@ def _summarize_fixed_budget(args) -> int:
             integrity_failures.append({
                 "experiment_id": identifier,
                 "problems": report_problems,
+                "source": "report",
             })
             if identifier not in failed:
                 failed.append(identifier)
+        per_row_result: dict[str, Any] = {
+            "valid": False,
+            "status": "not_checked",
+            "path": None,
+            "sha256": None,
+            "problems": [],
+        }
+        if report_valid and report is not None and expected_air_rows is not None:
+            per_row_result = _verify_per_row_file(
+                report, report_path,
+                split=split,
+                expected_air_rows=expected_air_rows,
+                expected_contact_rows=expected_contact_rows,
+                split_identity=split_identity,
+            )
+            if per_row_result["valid"]:
+                per_row_cache[identifier] = per_row_result
+            elif per_row_result["status"] in (
+                "missing_binding", "missing_file"
+            ):
+                per_row_missing.append({
+                    "experiment_id": identifier,
+                    "status": per_row_result["status"],
+                    "problems": list(per_row_result["problems"]),
+                })
+            else:
+                per_row_integrity_failures.append({
+                    "experiment_id": identifier,
+                    "problems": list(per_row_result["problems"]),
+                })
+                integrity_failures.append({
+                    "experiment_id": identifier,
+                    "problems": [
+                        f"per_row: {problem}"
+                        for problem in per_row_result["problems"]
+                    ],
+                    "source": "per_row",
+                })
         metrics = _flatten_report(report) if report is not None else {}
         air = (report or {}).get("air", {}) or {}
         contact = (report or {}).get("contact", {}) or {}
@@ -3148,6 +3639,11 @@ def _summarize_fixed_budget(args) -> int:
             "report_present": report is not None,
             "report_valid": report_valid,
             "report_problems": report_problems,
+            "per_row_status": per_row_result["status"],
+            "per_row_valid": bool(per_row_result["valid"]),
+            "per_row_path": per_row_result.get("path"),
+            "per_row_sha256": per_row_result.get("sha256"),
+            "per_row_problems": list(per_row_result["problems"]),
             "evaluation_protocol": (report or {}).get("evaluation_protocol"),
             "evaluation_rule_version": (report or {}).get(
                 "evaluation_rule_version"
@@ -3216,6 +3712,17 @@ def _summarize_fixed_budget(args) -> int:
             "n_expected": len(members),
             "n_report_present": sum(1 for run in members if run["report_present"]),
             "n_report_valid": len(valid),
+            "n_per_row_valid": sum(
+                1 for run in members if run["per_row_valid"]
+            ),
+            "n_per_row_missing": sum(
+                1 for run in members
+                if run["per_row_status"] in ("missing_binding", "missing_file")
+            ),
+            "n_per_row_integrity_failures": sum(
+                1 for run in members
+                if run["per_row_status"] == "invalid"
+            ),
             "n_partial_coverage": sum(
                 1 for run in valid
                 if not run["metrics"].get("coverage_complete")
@@ -3264,6 +3771,8 @@ def _summarize_fixed_budget(args) -> int:
                     "status": run["status"],
                     "report_present": run["report_present"],
                     "report_valid": run["report_valid"],
+                    "per_row_status": run["per_row_status"],
+                    "per_row_valid": run["per_row_valid"],
                     "selected_by_validation": run["selected_by_validation"],
                     "checkpoint_loop": run["checkpoint_loop"],
                     "target_loops": run["target_loops"],
@@ -3324,31 +3833,53 @@ def _summarize_fixed_budget(args) -> int:
             "valid": present,
             "missing": missing_values,
         }
-    evaluation_dir_for_output = (
-        evaluation_dir if evaluation_dir is not None
-        else Path(str(plan.get("output_root", ".")))
-    )
-    if not evaluation_dir_for_output.is_absolute():
-        evaluation_dir_for_output = _repo_root() / evaluation_dir_for_output
-    output = (
-        Path(args.output) if getattr(args, "output", None) else
-        evaluation_dir_for_output / "fixed_budget_summary.json"
-    )
-    if not output.is_absolute():
-        output = _repo_root() / output
+    if evaluation_dir is not None:
+        evaluation_dir_for_output = _fixed_budget_evaluation_dir(
+            evaluation_dir, split
+        )
+    else:
+        evaluation_dir_for_output = Path(str(plan.get("output_root", ".")))
+        if not evaluation_dir_for_output.is_absolute():
+            evaluation_dir_for_output = (
+                _repo_root() / evaluation_dir_for_output
+            )
+    assert evaluation_dir_for_output is not None
+    if getattr(args, "output", None):
+        output = Path(args.output)
+        if not output.is_absolute():
+            output = _repo_root() / output
+        if split not in output.stem:
+            raise ExperimentCommandError(
+                "--output filename for fixed_budget must include the split "
+                f"({split!r}) so validation and test summaries cannot overwrite"
+            )
+    else:
+        output = (
+            evaluation_dir_for_output
+            / f"fixed_budget_{split}_summary.json"
+        )
     output.parent.mkdir(parents=True, exist_ok=True)
     common_subset = _fixed_budget_common_subset(
-        runs, output.parent
+        runs, output.parent, per_row_cache
     ) if runs else {
         "supplementary": True,
         "not_a_replacement_for_the_fixed_evaluation_set": True,
         "budgets": {},
     }
+    formal_complete = not bool(
+        failed or missing or report_missing or completion_failures
+        or integrity_failures or per_row_missing
+        or per_row_integrity_failures or manifest_problems
+    )
     payload = {
         "schema_version": 1,
         "created_utc": _now(),
         "evaluation_protocol": EVALUATION_PROTOCOL_FIXED_BUDGET,
         "evaluation_rule_version": EVALUATION_RULE_VERSION,
+        "split": split,
+        "formal_complete": formal_complete,
+        "exploratory": not formal_complete,
+        "require_test": require_test,
         "plan": str(args.plan),
         "case_id": case_id,
         "manifest_digest": plan.get("manifest_digest"),
@@ -3357,10 +3888,13 @@ def _summarize_fixed_budget(args) -> int:
         "expected": len(expected),
         "report_present": sum(1 for run in runs if run["report_present"]),
         "report_valid": sum(1 for run in runs if run["report_valid"]),
+        "per_row_valid": sum(1 for run in runs if run["per_row_valid"]),
         "completed": sum(1 for run in runs if run["status"] == "completed"),
         "failed": failed,
         "missing": missing,
         "report_missing": report_missing,
+        "per_row_missing": per_row_missing,
+        "per_row_integrity_failures": per_row_integrity_failures,
         "integrity_failures": integrity_failures,
         "completion_failures": completion_failures,
         "missing_seeds": missing_seeds,
@@ -3376,11 +3910,14 @@ def _summarize_fixed_budget(args) -> int:
             "their means/std are descriptive and are not a ranking across "
             "different support sets.  Partial coverage is not a missing run and "
             "does not make the checkpoint unqualified.  Common-evaluable-subset "
-            "results are supplementary only."
+            "results are supplementary only.  A missing per-row binding/file is "
+            "reported separately from a content-integrity failure; neither is "
+            "silently converted into a common-subset metric."
         ),
         "selection_policy": (
             "checkpoint_role=last, selected_by_validation=false; no best.pt is "
-            "required and no test label is read."
+            "required and no test label is read.  The fixed split rows and "
+            "contact frames are those of --split."
         ),
         "note": (
             "No preset conclusion is encoded.  Seed variation is training "
@@ -3389,24 +3926,32 @@ def _summarize_fixed_budget(args) -> int:
             "replace it."
         ),
     }
-    _write_json(output, payload)
+    _atomic_write_json(output, payload)
     print(json.dumps({
         "protocol": EVALUATION_PROTOCOL_FIXED_BUDGET,
+        "split": split,
+        "formal_complete": payload["formal_complete"],
+        "exploratory": payload["exploratory"],
         "expected": payload["expected"],
         "report_present": payload["report_present"],
         "report_valid": payload["report_valid"],
+        "per_row_valid": payload["per_row_valid"],
         "completed": payload["completed"],
         "failed": failed,
         "missing": missing,
         "report_missing": report_missing,
+        "per_row_missing": len(per_row_missing),
+        "per_row_integrity_failures": len(per_row_integrity_failures),
         "missing_seeds": missing_seeds,
         "incomplete_pairs": len(incomplete_pairs),
         "output": str(output),
     }, indent=2, default=_json_default))
     if integrity_failures or completion_failures or manifest_problems:
         return 1
-    if (failed or missing or report_missing) and not getattr(
-        args, "allow_incomplete", False
+    if require_test and not formal_complete:
+        return 1
+    if (failed or missing or report_missing or per_row_missing) and not (
+        getattr(args, "allow_incomplete", False)
     ):
         return 1
     return 0
@@ -3417,6 +3962,11 @@ def command_summarize_experiments(args) -> int:
         EVALUATION_PROTOCOL_FIXED_BUDGET
     ):
         return _summarize_fixed_budget(args)
+    if str(getattr(args, "split", "validation")) != "validation":
+        raise ExperimentCommandError(
+            "--split is only supported with --protocol fixed_budget; the "
+            "validation_selected summary keeps its historical mixed-split schema"
+        )
     plan = _read_json(args.plan)
     expected = plan.get("official", [])
     if args.batch == "pilot":
@@ -4024,11 +4574,21 @@ def register(subparsers: Any) -> None:
         ),
     )
     summary.add_argument(
+        "--split",
+        choices=("validation", "test"),
+        default="validation",
+        help=(
+            "fixed_budget split to summarize; validation and test use "
+            "different fixed rows, report names and identities"
+        ),
+    )
+    summary.add_argument(
         "--evaluation-dir",
         default=None,
         help=(
-            "fixed_budget report directory containing "
-            "<experiment_id>.json and sidecars; default is each run directory"
+            "fixed_budget evaluation root; reports are read from its "
+            "<split>/ subdirectory unless the directory itself is already "
+            "named validation/test.  Default is each run directory"
         ),
     )
     summary.add_argument("--require-test", action="store_true")

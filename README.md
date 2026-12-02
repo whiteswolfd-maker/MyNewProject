@@ -647,7 +647,7 @@ run-pilot           执行 supervised/full × 10% pilot
 run-matrix          按计划顺序批量执行（--batch 1|2|all）
 evaluate-split      固定验证/测试/gap 评价（--protocol validation_selected|fixed_budget）
 summarize-experiments  汇总完成/失败/缺失、逐种子与配对差值
-                    （--protocol fixed_budget 时用 --evaluation-dir）
+                    （fixed_budget 用 --split validation|test 和 --evaluation-dir）
 ```
 
 正式矩阵为 3 模式 × 3 预算 × 3 训练种子 = 27 次；`plan-experiments` 先给 pilot
@@ -663,12 +663,24 @@ summarize-experiments  汇总完成/失败/缺失、逐种子与配对差值
 `selected_by_validation=false`。它必须显式指定，不是 `--allow-unselected` 的
 别名。两种协议的报告不得混用；旧协议仍保留原完整覆盖门槛。
 
+`scripts/audit_fixed_budget_reuse.py --plan <formal_plan>` 只读审计会把运行内部
+自洽与候选配置/正式计划一致性分开；缺少计划、展开配置或实际 cache/manifest
+字节时标为 `cannot_verify`，非 reusable 返回非零。
+
+逐行 NPZ 现在保存 schema、实验/split/协议/评价身份、检查点哈希和固定行身份；
+JSON 报告在 NPZ 写完后绑定其路径和 SHA-256。汇总核验文件哈希、所属身份、
+行号唯一性、数组长度和字段计数；逐行文件被替换、跨实验/跨 split 或内容不
+一致时拒绝共同子集并为完整性错误非零退出，`--allow-incomplete` 不能压制。
+旧报告没有绑定字段时不会被自动信任，需要重新生成评价报告。
+
 汇总核对每份报告的 experiment_id、manifest、split、checkpoint、选模状态、
 固定评价点数量，并重新计算 `checkpoint_sha256`、核对检查点内部 loop/身份/
-目标轮数；任一不匹配即拒绝。`fixed_budget` 汇总保留所有预期运行和部分覆盖
-结果，同时报告精度、覆盖率、域外/非有限/求值失败数、训练耗时和逐种子原始
-结果；空气条件误差的支持集随模型变化，不做跨支持集排名，共同可评价子集只
-作补充。`run-matrix` 以计划中的 `target_loops` 为正式轮数基准，核对身份文件、
+目标轮数；任一不匹配即拒绝。`fixed_budget` 汇总必须显式选择
+`--split validation|test`，保留所有预期运行和部分覆盖结果，同时报告精度、
+覆盖率、域外/非有限/求值失败数、训练耗时和逐种子原始结果；空气条件误差的
+支持集随模型变化，不做跨支持集排名，共同可评价子集只作补充。测试正式完整性
+使用 `--split test --require-test`，缺失测试报告或逐行绑定时不能返回成功。
+`run-matrix` 以计划中的 `target_loops` 为正式轮数基准，核对身份文件、
 可加载检查点、metadata 与检查点内部目标/完成轮数，不会把空目录、
 `--max-loops` 短试跑或损坏检查点当作成功跳过。本次新增评价/汇总逻辑改变了
 `src/` 代码指纹；历史检查点仍可评价，但正式训练矩阵前必须用当前代码重建

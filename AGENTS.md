@@ -253,6 +253,19 @@ CLI，不新增第二套物理模型、训练器或参数解析。命令：
   `summarize-experiments --protocol fixed_budget` 必须显式指定。fixed_budget
   报告保存评价协议/规则版本、checkpoint role/SHA/loop/target、训练与划分身份、
   配置指纹来源、覆盖率及域外/非有限/求值失败计数；汇总重算检查点内容。
+  逐行文件必须保存 schema、experiment/split/协议/评价身份/检查点/固定行身份，
+  JSON 报告必须在 NPZ 写完后记录其路径和实际 SHA-256；汇总核验文件哈希、
+  所属身份、固定行号唯一性与数组/字段计数。逐行文件被替换、跨实验/跨 split
+  或内容不一致时拒绝共同子集并返回非零，`--allow-incomplete` 不得压制；
+  缺失文件与内容错误分开记录，旧报告无绑定时要求重新评价。
+  固定预算汇总必须显式选择 `--split validation|test`，测试正式完整性使用
+  `--split test --require-test`；验证/测试报告、逐行文件和汇总输出不得互相覆盖。
+- `scripts/audit_fixed_budget_reuse.py` 是只读复用审计：必须分开记录运行内部
+  自洽与候选配置/正式计划一致性；候选设置由现有 `_training_section`、
+  `_train_config`、`training_signature`、`build_identity` 重建，并核对实际
+  cache/manifest 字节。缺计划/展开配置/cache/优化器证据标 `cannot_verify`，
+  不得把“未发现不一致”当作可复用；非 reusable 必须非零退出。`output_dir` 等
+  非训练字段不同不判失败，不能改写旧身份或自动重训。
 - 测试只在训练和选模规则固定后单独评价；训练循环不得读取测试集。只有完全
   覆盖的验证/测试/gap 结果进入旧协议组均值、标准差和配对差值；部分覆盖结果
   单独列出，禁止与完整覆盖结果直接排名；共同可评价子集只能标为补充。

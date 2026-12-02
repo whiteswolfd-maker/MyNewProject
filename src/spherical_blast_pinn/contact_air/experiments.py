@@ -112,7 +112,8 @@ def code_fingerprint(root: Path | str) -> dict[str, Any]:
     try:
         probe = subprocess.run(
             ["git", "-C", str(repo), "rev-parse", "--is-inside-work-tree"],
-            capture_output=True, text=True, timeout=10,
+            capture_output=True, text=True, encoding="utf-8",
+            errors="replace", timeout=10,
         )
     except (OSError, subprocess.SubprocessError):
         probe = None
@@ -120,7 +121,8 @@ def code_fingerprint(root: Path | str) -> dict[str, Any]:
         def git(*args: str) -> str:
             result = subprocess.run(
                 ["git", "-C", str(repo), *args],
-                capture_output=True, text=True, timeout=30,
+                capture_output=True, text=True, encoding="utf-8",
+                errors="replace", timeout=30,
             )
             if result.returncode != 0:
                 raise ExperimentError(
