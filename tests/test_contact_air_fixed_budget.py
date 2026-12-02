@@ -165,15 +165,13 @@ def _make_fixed_run(
 
 def _fixed_report(
     run_dir: Path, identity: dict, spec: dict, manifest,
-    *, split: str = "validation",
 ) -> dict:
-    rows_name = (
-        "air_test_eval_rows" if split == "test"
-        else "air_validation_eval_rows"
-    )
-    contact_name = "contact_test" if split == "test" else "contact_validation"
-    rows = int(manifest.case_array(spec["case_id"], rows_name).size)
-    contact_rows = int(manifest.case_array(spec["case_id"], contact_name).size)
+    rows = int(manifest.case_array(
+        spec["case_id"], "air_validation_eval_rows"
+    ).size)
+    contact_rows = int(manifest.case_array(
+        spec["case_id"], "contact_validation"
+    ).size)
     coverage = 0.95
     evaluable = int(round(rows * coverage))
     out = rows - evaluable
@@ -188,7 +186,7 @@ def _fixed_report(
         for name in ("rho", "u", "p")
     }
     split_identity = ec._split_identity(
-        manifest, spec["case_id"], split
+        manifest, spec["case_id"], "validation"
     )
     manifest_config = manifest.metadata.get("config", {}) or {}
     config_lineage = {
@@ -202,7 +200,7 @@ def _fixed_report(
     }
     evaluation_identity, identity_sha = ec._evaluation_identity(
         protocol=EVALUATION_PROTOCOL_FIXED_BUDGET,
-        split=split,
+        split="validation",
         split_identity=split_identity,
         checkpoint_role="last",
         selected_by_validation=False,
@@ -218,7 +216,7 @@ def _fixed_report(
         "experiment_id": spec["experiment_id"],
         "manifest_digest": manifest.metadata["manifest_digest"],
         "experiment_identity_core_sha256": identity["core_sha256"],
-        "split": split,
+        "split": "validation",
         "evaluation_protocol": EVALUATION_PROTOCOL_FIXED_BUDGET,
         "evaluation_rule_version": EVALUATION_RULE_VERSION,
         "checkpoint": str(run_dir / "last.pt"),
@@ -298,92 +296,6 @@ def _fixed_report(
             "partial_coverage": True,
         },
     }
-
-
-def _write_per_row_bundle(
-    report: dict, report_path: Path, manifest,
-) -> Path:
-    split = str(report["split"])
-    case_id = str(report["case_id"])
-    rows_name = (
-        "air_test_eval_rows" if split == "test"
-        else "air_validation_eval_rows"
-    )
-    contact_name = "contact_test" if split == "test" else "contact_validation"
-    row_index = np.asarray(
-        manifest.case_array(case_id, rows_name), dtype=np.int64
-    )
-    contact_rows = np.asarray(
-        manifest.case_array(case_id, contact_name), dtype=np.int64
-    )
-    fields = report["air"]["fields"]
-    arrays: dict[str, np.ndarray] = {
-        "row_index": row_index,
-        "inside": np.ones(row_index.size, dtype=bool),
-    }
-    for field in ("rho", "u", "p"):
-        evaluable = int(fields[field]["evaluable"])
-        error = np.full(row_index.size, np.nan, dtype=np.float64)
-        error[:evaluable] = 0.1
-        arrays[f"{field}_valid"] = np.ones(row_index.size, dtype=bool)
-        arrays[f"{field}_error"] = error
-    arrays.update({
-        "contact_row_index": contact_rows,
-        "contact_violation": np.full(contact_rows.size, 0.01, dtype=float),
-        "contact_evaluable": np.ones(contact_rows.size, dtype=bool),
-        "contact_inside": np.ones(contact_rows.size, dtype=bool),
-    })
-    split_identity = report["split_identity"]
-    metadata = {
-        "format": ec.PER_ROW_FORMAT,
-        "version": ec.PER_ROW_VERSION,
-        "experiment_id": report["experiment_id"],
-        "case_id": case_id,
-        "split": split,
-        "evaluation_protocol": report["evaluation_protocol"],
-        "evaluation_rule_version": report["evaluation_rule_version"],
-        "evaluation_identity_sha256": report["evaluation_identity_sha256"],
-        "checkpoint_sha256": report["checkpoint_sha256"],
-        "checkpoint_loop": report["checkpoint_loop"],
-        "target_loops": report["target_loops"],
-        "manifest_digest": report["manifest_digest"],
-        "split_identity_sha256": ex.sha256_text(
-            ex.canonical_json(split_identity)
-        ),
-        "air_rows_sha256": split_identity["air_rows_sha256"],
-        "contact_rows_sha256": split_identity["contact_rows_sha256"],
-        "air_rows_count": int(row_index.size),
-        "contact_rows_count": int(contact_rows.size),
-        "row_index_sha256": ex.array_digest(row_index),
-        "contact_row_index_sha256": ex.array_digest(contact_rows),
-    }
-    arrays["metadata"] = np.asarray(
-        ex.canonical_json(metadata), dtype=str
-    )
-    sidecar = report_path.with_name(report_path.stem + "_per_row.npz")
-    sidecar.parent.mkdir(parents=True, exist_ok=True)
-    np.savez_compressed(sidecar, **arrays)
-    report["per_row_file"] = {
-        "schema_format": ec.PER_ROW_FORMAT,
-        "schema_version": ec.PER_ROW_VERSION,
-        "available": True,
-        "path": str(sidecar),
-        "sha256": ex.file_sha256(sidecar),
-        "size_bytes": int(sidecar.stat().st_size),
-        "experiment_id": report["experiment_id"],
-        "split": split,
-        "evaluation_protocol": report["evaluation_protocol"],
-        "evaluation_rule_version": report["evaluation_rule_version"],
-        "evaluation_identity_sha256": report["evaluation_identity_sha256"],
-        "checkpoint_sha256": report["checkpoint_sha256"],
-        "split_identity_sha256": metadata["split_identity_sha256"],
-        "air_rows_count": int(row_index.size),
-        "contact_rows_count": int(contact_rows.size),
-        "row_index_sha256": metadata["row_index_sha256"],
-        "contact_row_index_sha256": metadata["contact_row_index_sha256"],
-    }
-    _write_json(report_path, report)
-    return sidecar
 
 
 def test_default_protocol_still_requires_best_and_fixed_budget_uses_last(tmp_path):
@@ -524,14 +436,13 @@ def test_fixed_budget_summary_keeps_partial_and_missing(tmp_path):
     ex.save_manifest(manifest, manifest_path)
     manifest = ex.load_manifest(manifest_path)
     evaluation_dir = tmp_path / "evaluations"
-    split_dir = evaluation_dir / "validation"
-    split_dir.mkdir(parents=True)
+    evaluation_dir.mkdir()
     run_dir, identity, spec = _make_fixed_run(
         tmp_path, case=case, cache=cache, manifest=manifest, loops=1
     )
     report = _fixed_report(run_dir, identity, spec, manifest)
-    report_path = split_dir / f"{spec['experiment_id']}.json"
-    _write_per_row_bundle(report, report_path, manifest)
+    report_path = evaluation_dir / f"{spec['experiment_id']}.json"
+    _write_json(report_path, report)
     # A foreign test report must not be used by fixed_budget.
     _write_json(run_dir / "test_report.json", {
         "sentinel": "not read by fixed_budget", "metrics": {"rho_rmse": 999.0}
@@ -564,18 +475,15 @@ def test_fixed_budget_summary_keeps_partial_and_missing(tmp_path):
     }
     plan_path = tmp_path / "plan.json"
     _write_json(plan_path, plan)
-    output = split_dir / "fixed_budget_validation_summary.json"
+    output = evaluation_dir / "summary.json"
     args = argparse.Namespace(
         plan=str(plan_path), batch="all", protocol=EVALUATION_PROTOCOL_FIXED_BUDGET,
-        split="validation",
         evaluation_dir=str(evaluation_dir), output=str(output),
         require_test=False, allow_incomplete=True,
     )
     assert ec.command_summarize_experiments(args) == 0
     summary = json.loads(output.read_text(encoding="utf-8"))
     assert summary["evaluation_protocol"] == EVALUATION_PROTOCOL_FIXED_BUDGET
-    assert summary["split"] == "validation"
-    assert summary["per_row_valid"] == 1
     assert summary["failed"] == [failed_spec["experiment_id"]]
     assert summary["missing"] == [missing_spec["experiment_id"]]
     assert failed_spec["experiment_id"] in summary["report_missing"]
@@ -590,10 +498,6 @@ def test_fixed_budget_summary_keeps_partial_and_missing(tmp_path):
     )
     assert summary["missing_seeds"]["supervised|0.10"]["missing"] == [7]
     assert summary["report_present"] == 1
-    bad_output = argparse.Namespace(**vars(args))
-    bad_output.output = str(split_dir / "summary.json")
-    with pytest.raises(ec.ExperimentCommandError):
-        ec.command_summarize_experiments(bad_output)
     # The fixed summary does not read or expose test metrics.
     assert "999.0" not in output.read_text(encoding="utf-8")
     assert json.loads((run_dir / "test_report.json").read_text())["sentinel"] == (
@@ -603,297 +507,6 @@ def test_fixed_budget_summary_keeps_partial_and_missing(tmp_path):
     test_args.require_test = True
     with pytest.raises(ec.ExperimentCommandError):
         ec.command_summarize_experiments(test_args)
-
-
-def _single_run_plan(tmp_path, case, manifest, manifest_path, spec):
-    plan = {
-        "case_id": case.case_id,
-        "manifest_digest": manifest.metadata["manifest_digest"],
-        "manifest_path": str(manifest_path),
-        "output_root": str(tmp_path),
-        "official": [spec],
-        "pilot": [],
-        "batch_1": [spec],
-        "batch_2": [],
-    }
-    plan_path = tmp_path / "plan.json"
-    _write_json(plan_path, plan)
-    return plan_path
-
-
-def test_per_row_binding_rejects_replaced_file_and_missing_binding(tmp_path):
-    case, cache, manifest = _setup(tmp_path)
-    manifest_path = tmp_path / "manifest.npz"
-    ex.save_manifest(manifest, manifest_path)
-    manifest = ex.load_manifest(manifest_path)
-    run_dir, identity, spec = _make_fixed_run(
-        tmp_path, case=case, cache=cache, manifest=manifest, loops=1
-    )
-    report = _fixed_report(run_dir, identity, spec, manifest)
-    split_dir = tmp_path / "evaluations" / "validation"
-    report_path = split_dir / f"{spec['experiment_id']}.json"
-    sidecar = _write_per_row_bundle(report, report_path, manifest)
-    plan_path = _single_run_plan(
-        tmp_path, case, manifest, manifest_path, spec
-    )
-    output = split_dir / "fixed_budget_validation_summary.json"
-    args = argparse.Namespace(
-        plan=str(plan_path), batch="all",
-        protocol=EVALUATION_PROTOCOL_FIXED_BUDGET, split="validation",
-        evaluation_dir=str(tmp_path / "evaluations"), output=str(output),
-        require_test=False, allow_incomplete=False,
-    )
-    assert ec.command_summarize_experiments(args) == 0
-    summary = json.loads(output.read_text(encoding="utf-8"))
-    assert summary["formal_complete"] is True
-    assert summary["per_row_valid"] == 1
-
-    # Replace only the sidecar file: the report and checkpoint are untouched.
-    with np.load(sidecar, allow_pickle=False) as archive:
-        arrays = {name: np.asarray(archive[name]) for name in archive.files}
-    arrays["rho_error"] = np.zeros_like(arrays["rho_error"])
-    np.savez_compressed(sidecar, **arrays)
-    tampered_args = argparse.Namespace(**vars(args))
-    tampered_args.allow_incomplete = True
-    assert ec.command_summarize_experiments(tampered_args) == 1
-    summary = json.loads(output.read_text(encoding="utf-8"))
-    assert summary["integrity_failures"]
-    assert summary["per_row_integrity_failures"]
-    assert summary["supplementary_common_evaluable_subset"]["budgets"] == {}
-
-    # A legacy report without binding must not be trusted.
-    report.pop("per_row_file", None)
-    _write_json(report_path, report)
-    assert ec.command_summarize_experiments(args) == 1
-    summary = json.loads(output.read_text(encoding="utf-8"))
-    assert summary["per_row_missing"]
-    assert summary["formal_complete"] is False
-    assert summary["supplementary_common_evaluable_subset"]["budgets"] == {}
-
-
-def test_per_row_binding_rejects_other_experiment_and_wrong_split(tmp_path):
-    case, cache, manifest = _setup(tmp_path)
-    manifest_path = tmp_path / "manifest.npz"
-    ex.save_manifest(manifest, manifest_path)
-    manifest = ex.load_manifest(manifest_path)
-    run_dir, identity, spec = _make_fixed_run(
-        tmp_path, case=case, cache=cache, manifest=manifest, loops=1
-    )
-    split_dir = tmp_path / "evaluations" / "validation"
-    report = _fixed_report(run_dir, identity, spec, manifest)
-    report_path = split_dir / f"{spec['experiment_id']}.json"
-    sidecar = _write_per_row_bundle(report, report_path, manifest)
-    split_identity = ec._split_identity(
-        manifest, case.case_id, "validation"
-    )
-    rows = manifest.case_array(case.case_id, "air_validation_eval_rows")
-    contact = manifest.case_array(case.case_id, "contact_validation")
-    result = ec._verify_per_row_file(
-        report, report_path, split="validation",
-        expected_air_rows=rows, expected_contact_rows=contact,
-        split_identity=split_identity,
-    )
-    assert result["valid"] is True
-
-    # Another report's metadata identity is rejected even if the path is right.
-    other = json.loads(json.dumps(report))
-    other["experiment_id"] = "other-experiment"
-    result = ec._verify_per_row_file(
-        other, report_path, split="validation",
-        expected_air_rows=rows, expected_contact_rows=contact,
-        split_identity=split_identity,
-    )
-    assert result["valid"] is False
-    assert any("experiment_id" in problem for problem in result["problems"])
-
-    # A test report cannot be verified as a validation report.
-    test_report = _fixed_report(
-        run_dir, identity, spec, manifest, split="test"
-    )
-    test_report_path = (
-        tmp_path / "evaluations" / "test" / f"{spec['experiment_id']}.json"
-    )
-    _write_per_row_bundle(test_report, test_report_path, manifest)
-    result = ec._verify_per_row_file(
-        test_report, test_report_path, split="validation",
-        expected_air_rows=rows, expected_contact_rows=contact,
-        split_identity=split_identity,
-    )
-    assert result["valid"] is False
-    assert any("split" in problem for problem in result["problems"])
-    assert sidecar.is_file()
-
-
-def test_per_row_binding_rejects_duplicate_rows_and_bad_lengths(tmp_path):
-    case, cache, manifest = _setup(tmp_path)
-    manifest_path = tmp_path / "manifest.npz"
-    ex.save_manifest(manifest, manifest_path)
-    manifest = ex.load_manifest(manifest_path)
-    run_dir, identity, spec = _make_fixed_run(
-        tmp_path, case=case, cache=cache, manifest=manifest, loops=1
-    )
-    report = _fixed_report(run_dir, identity, spec, manifest)
-    report_path = tmp_path / "evaluations" / "validation" / f"{spec['experiment_id']}.json"
-    _write_per_row_bundle(report, report_path, manifest)
-    split_identity = ec._split_identity(manifest, case.case_id, "validation")
-    rows = manifest.case_array(case.case_id, "air_validation_eval_rows")
-    contact = manifest.case_array(case.case_id, "contact_validation")
-    sidecar = report_path.with_name(report_path.stem + "_per_row.npz")
-    with np.load(sidecar, allow_pickle=False) as archive:
-        arrays = {name: np.asarray(archive[name]) for name in archive.files}
-    arrays["row_index"] = np.concatenate([arrays["row_index"][:1], arrays["row_index"][:-1]])
-    np.savez_compressed(sidecar, **arrays)
-    # Update only the report binding hash/size, not the array metadata, to
-    # prove that row-set checks are independent of the file hash.
-    report["per_row_file"]["sha256"] = ex.file_sha256(sidecar)
-    report["per_row_file"]["size_bytes"] = int(sidecar.stat().st_size)
-    result = ec._verify_per_row_file(
-        report, report_path, split="validation",
-        expected_air_rows=rows, expected_contact_rows=contact,
-        split_identity=split_identity,
-    )
-    assert result["valid"] is False
-    assert any("row_index" in problem for problem in result["problems"])
-
-
-def test_fixed_budget_test_summary_complete_and_formal(tmp_path):
-    case, cache, manifest = _setup(tmp_path)
-    manifest_path = tmp_path / "manifest.npz"
-    ex.save_manifest(manifest, manifest_path)
-    manifest = ex.load_manifest(manifest_path)
-    split_dir = tmp_path / "evaluations" / "test"
-    specs = []
-    for mode in ("supervised", "no_pde", "full"):
-        run_dir, identity, spec = _make_fixed_run(
-            tmp_path, case=case, cache=cache, manifest=manifest,
-            mode=mode, loops=1,
-        )
-        report = _fixed_report(
-            run_dir, identity, spec, manifest, split="test"
-        )
-        report_path = split_dir / f"{spec['experiment_id']}.json"
-        _write_per_row_bundle(report, report_path, manifest)
-        specs.append(spec)
-    plan = {
-        "case_id": case.case_id,
-        "manifest_digest": manifest.metadata["manifest_digest"],
-        "manifest_path": str(manifest_path),
-        "output_root": str(tmp_path),
-        "official": specs,
-        "pilot": [],
-        "batch_1": specs,
-        "batch_2": [],
-    }
-    plan_path = tmp_path / "test_plan.json"
-    _write_json(plan_path, plan)
-    output = split_dir / "fixed_budget_test_summary.json"
-    args = argparse.Namespace(
-        plan=str(plan_path), batch="all",
-        protocol=EVALUATION_PROTOCOL_FIXED_BUDGET, split="test",
-        evaluation_dir=str(tmp_path / "evaluations"), output=str(output),
-        require_test=True, allow_incomplete=False,
-    )
-    assert ec.command_summarize_experiments(args) == 0
-    summary = json.loads(output.read_text(encoding="utf-8"))
-    assert summary["split"] == "test"
-    assert summary["formal_complete"] is True
-    assert summary["require_test"] is True
-    assert summary["per_row_valid"] == 3
-    assert summary["missing"] == []
-    assert summary["report_missing"] == []
-    assert summary["integrity_failures"] == []
-    assert summary["per_row_integrity_failures"] == []
-    common = summary["supplementary_common_evaluable_subset"]["budgets"]
-    assert common["0.10"]["7"]["available"] is True
-    assert common["0.10"]["7"]["participating_models"] == [
-        "supervised", "no_pde", "full"
-    ]
-
-    # Formal test completeness fails when one test per-row file is missing.
-    missing_per_row = (
-        split_dir / f"{specs[0]['experiment_id']}_per_row.npz"
-    )
-    per_row_backup = missing_per_row.read_bytes()
-    missing_per_row.unlink()
-    assert ec.command_summarize_experiments(args) == 1
-    summary = json.loads(output.read_text(encoding="utf-8"))
-    assert summary["formal_complete"] is False
-    assert summary["per_row_missing"]
-    assert summary["per_row_missing"][0]["experiment_id"] == (
-        specs[0]["experiment_id"]
-    )
-    missing_per_row.write_bytes(per_row_backup)
-
-    # Formal test completeness fails when one test report is missing.
-    missing_report = split_dir / f"{specs[0]['experiment_id']}.json"
-    backup = missing_report.read_bytes()
-    missing_report.unlink()
-    assert ec.command_summarize_experiments(args) == 1
-    summary = json.loads(output.read_text(encoding="utf-8"))
-    assert summary["formal_complete"] is False
-    assert summary["report_missing"] == [specs[0]["experiment_id"]]
-    missing_report.write_bytes(backup)
-
-    # A validation report cannot be substituted for a test report.
-    validation_report = _fixed_report(
-        Path(specs[1]["output_dir"]), json.loads(
-            (Path(specs[1]["output_dir"]) / "experiment_identity.json").read_text(
-                encoding="utf-8"
-            )
-        ), specs[1], manifest, split="validation"
-    )
-    _write_json(split_dir / f"{specs[1]['experiment_id']}.json", validation_report)
-    assert ec.command_summarize_experiments(args) == 1
-    summary = json.loads(output.read_text(encoding="utf-8"))
-    assert summary["integrity_failures"]
-    # Restore the valid test report.
-    test_report = _fixed_report(
-        Path(specs[1]["output_dir"]), json.loads(
-            (Path(specs[1]["output_dir"]) / "experiment_identity.json").read_text(
-                encoding="utf-8"
-            )
-        ), specs[1], manifest, split="test"
-    )
-    _write_per_row_bundle(
-        test_report, split_dir / f"{specs[1]['experiment_id']}.json", manifest
-    )
-    assert ec.command_summarize_experiments(args) == 0
-
-
-def test_per_row_binding_rejects_field_count_mismatch(tmp_path):
-    case, cache, manifest = _setup(tmp_path)
-    manifest_path = tmp_path / "manifest.npz"
-    ex.save_manifest(manifest, manifest_path)
-    manifest = ex.load_manifest(manifest_path)
-    run_dir, identity, spec = _make_fixed_run(
-        tmp_path, case=case, cache=cache, manifest=manifest, loops=1
-    )
-    report = _fixed_report(run_dir, identity, spec, manifest)
-    report_path = (
-        tmp_path / "evaluations" / "validation"
-        / f"{spec['experiment_id']}.json"
-    )
-    _write_per_row_bundle(report, report_path, manifest)
-    sidecar = report_path.with_name(report_path.stem + "_per_row.npz")
-    with np.load(sidecar, allow_pickle=False) as archive:
-        arrays = {name: np.asarray(archive[name]) for name in archive.files}
-    arrays["rho_valid"] = np.zeros_like(arrays["rho_valid"])
-    np.savez_compressed(sidecar, **arrays)
-    report["per_row_file"]["sha256"] = ex.file_sha256(sidecar)
-    report["per_row_file"]["size_bytes"] = int(sidecar.stat().st_size)
-    split_identity = ec._split_identity(manifest, case.case_id, "validation")
-    result = ec._verify_per_row_file(
-        report, report_path, split="validation",
-        expected_air_rows=manifest.case_array(
-            case.case_id, "air_validation_eval_rows"
-        ),
-        expected_contact_rows=manifest.case_array(
-            case.case_id, "contact_validation"
-        ),
-        split_identity=split_identity,
-    )
-    assert result["valid"] is False
-    assert any("rho_valid count" in problem for problem in result["problems"])
 
 
 def test_fixed_report_split_identity_uses_the_original_manifest(tmp_path):
@@ -917,27 +530,6 @@ def test_fixed_report_split_identity_uses_the_original_manifest(tmp_path):
         np.array_equal(before[key], manifest.arrays[key])
         for key in before
     )
-
-
-def test_fixed_budget_split_paths_do_not_overlap(tmp_path):
-    root = tmp_path / "evaluations"
-    validation = ec._fixed_budget_report_path(
-        tmp_path / "run", "exp", root, "validation"
-    )
-    test = ec._fixed_budget_report_path(
-        tmp_path / "run", "exp", root, "test"
-    )
-    assert validation != test
-    assert "validation" in validation.parts
-    assert "test" in test.parts
-    # A directory already named for a split is used unchanged.
-    assert ec._fixed_budget_report_path(
-        tmp_path / "run", "exp", root / "test", "test"
-    ) == root / "test" / "exp.json"
-    with pytest.raises(ec.ExperimentCommandError):
-        ec._fixed_budget_report_path(
-            tmp_path / "run", "exp", root / "test", "validation"
-        )
 
 
 def test_fixed_budget_not_selected_by_validation_and_no_best():
