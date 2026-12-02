@@ -126,7 +126,7 @@ def _atomic_write_json(path: Path | str, payload: Mapping[str, Any]) -> Path:
     target = Path(path)
     target.parent.mkdir(parents=True, exist_ok=True)
     temporary = target.with_name(
-        f".{target.name}.{os.getpid()}.{time.time_ns()}.tmp"
+        f".tmp-{os.getpid()}-{time.time_ns()}.json"
     )
     try:
         temporary.write_text(
@@ -144,10 +144,10 @@ def _atomic_savez(path: Path | str, arrays: Mapping[str, Any]) -> Path:
     """Write an NPZ atomically; callers bind its SHA only after this returns."""
     target = Path(path)
     target.parent.mkdir(parents=True, exist_ok=True)
-    # np.savez_compressed appends ".npz" unless the temporary path already
-    # ends with it; keep the final atomic replace name exact.
+    # Keep the temporary basename short: Windows path-length limits can be
+    # exceeded by the full experiment id plus a long suffix.
     temporary = target.with_name(
-        f".{target.name}.{os.getpid()}.{time.time_ns()}.tmp.npz"
+        f".tmp-{os.getpid()}-{time.time_ns()}.npz"
     )
     try:
         np.savez_compressed(temporary, **dict(arrays))
@@ -3431,6 +3431,66 @@ def _summarize_fixed_budget(args) -> int:
         manifest_problems.append(
             "plan manifest_digest does not match the manifest file"
         )
+    parent_digest = plan.get("parent_manifest_digest")
+    parent_manifest = None
+    parent_manifest_path = plan.get("parent_manifest_path")
+    if parent_digest:
+        parent_path = (
+            _repo_root() / str(parent_manifest_path)
+            if parent_manifest_path and not Path(str(parent_manifest_path)).is_absolute()
+            else Path(str(parent_manifest_path or ""))
+        )
+        if not parent_path.is_file():
+            manifest_problems.append(
+                f"parent split manifest {parent_path} is missing"
+            )
+        else:
+            try:
+                parent_manifest = load_manifest(parent_path)
+            except ExperimentError as error:
+                manifest_problems.append(
+                    f"parent split manifest cannot be loaded: {error}"
+                )
+            if parent_manifest is not None:
+                if parent_manifest.metadata.get("manifest_digest") != parent_digest:
+                    manifest_problems.append(
+                        "plan parent_manifest_digest does not match the parent "
+                        "manifest file"
+                    )
+                if manifest is not None:
+                    parent_block = (
+                        manifest.metadata.get("parent", {}) or {}
+                    )
+                    if parent_block.get("manifest_digest") != parent_digest:
+                        manifest_problems.append(
+                            "candidate manifest parent provenance does not match "
+                            "the plan parent digest"
+                        )
+                    recorded_arrays = parent_block.get("arrays_sha256", {}) or {}
+                    for key in sorted(set(recorded_arrays) | set(
+                        parent_manifest.arrays
+                    )):
+                        if key not in recorded_arrays:
+                            manifest_problems.append(
+                                f"candidate parent provenance lacks array {key!r}"
+                            )
+                            continue
+                        if key not in parent_manifest.arrays:
+                            manifest_problems.append(
+                                f"parent manifest lacks array {key!r}"
+                            )
+                            continue
+                        if recorded_arrays[key] != array_digest(
+                            parent_manifest.arrays[key]
+                        ):
+                            manifest_problems.append(
+                                f"candidate parent array {key!r} digest does not "
+                                "match the parent manifest"
+                            )
+                    if parent_block.get("arrays_unchanged") is not True:
+                        manifest_problems.append(
+                            "candidate manifest does not declare parent arrays unchanged"
+                        )
     evaluation_dir = (
         None if getattr(args, "evaluation_dir", None) is None
         else Path(str(args.evaluation_dir))
@@ -3438,28 +3498,10 @@ def _summarize_fixed_budget(args) -> int:
     if evaluation_dir is not None and not evaluation_dir.is_absolute():
         evaluation_dir = _repo_root() / evaluation_dir
     case_id = plan.get("case_id")
-    expected_rows = expected_contact = None
-    expected_air_rows = expected_contact_rows = None
-    split_identity: Mapping[str, Any] | None = None
     rows_name = (
         "air_test_eval_rows" if split == "test" else "air_validation_eval_rows"
     )
     contact_name = "contact_test" if split == "test" else "contact_validation"
-    if manifest is not None and not manifest_problems:
-        try:
-            expected_air_rows = np.asarray(
-                manifest.case_array(case_id, rows_name), dtype=np.int64
-            )
-            expected_contact_rows = np.asarray(
-                manifest.case_array(case_id, contact_name), dtype=np.int64
-            )
-            expected_rows = int(expected_air_rows.size)
-            expected_contact = int(expected_contact_rows.size)
-            split_identity = _split_identity(
-                manifest, str(case_id), split
-            )
-        except ExperimentError as error:
-            manifest_problems.append(str(error))
     missing_plan_targets = [
         str(spec.get("experiment_id")) for spec in expected
         if int(spec.get("target_loops", 0) or 0) <= 0
@@ -3492,6 +3534,40 @@ def _summarize_fixed_budget(args) -> int:
         )
         report = _read_json(report_path) if report_path.is_file() else None
         per_row_path = _fixed_budget_per_row_path(report_path)
+        spec_eval_digest = str(
+            spec.get("evaluation_manifest_digest", plan.get("manifest_digest"))
+        )
+        spec_training_digest = str(
+            spec.get("training_manifest_digest", plan.get("manifest_digest"))
+        )
+        spec_manifest = None
+        spec_manifest_problem = None
+        if spec_eval_digest == str(plan.get("manifest_digest")):
+            spec_manifest = manifest
+        elif parent_digest and spec_eval_digest == str(parent_digest):
+            spec_manifest = parent_manifest
+        else:
+            spec_manifest_problem = (
+                f"evaluation manifest digest {spec_eval_digest!r} is neither the "
+                "candidate manifest nor its declared parent"
+            )
+        spec_split_identity = None
+        spec_rows = spec_contact = None
+        if spec_manifest is not None:
+            try:
+                spec_rows = np.asarray(
+                    spec_manifest.case_array(case_id, rows_name), dtype=np.int64
+                )
+                spec_contact = np.asarray(
+                    spec_manifest.case_array(case_id, contact_name),
+                    dtype=np.int64,
+                )
+                spec_split_identity = _split_identity(
+                    spec_manifest, str(case_id), split
+                )
+            except ExperimentError as error:
+                spec_manifest_problem = str(error)
+        report_plan = {**plan, "manifest_digest": spec_eval_digest}
         state = "missing"
         health: dict[str, Any] = {}
         identity_problem = None
@@ -3504,7 +3580,7 @@ def _summarize_fixed_budget(args) -> int:
                 "mode": spec.get("mode"),
                 "budget_key": spec.get("budget_key"),
                 "train_seed": spec.get("train_seed"),
-                "manifest_digest": plan.get("manifest_digest"),
+                "manifest_digest": spec_training_digest,
             }
             for key, expected_value in expected_fields.items():
                 if core.get(key) != expected_value:
@@ -3547,8 +3623,13 @@ def _summarize_fixed_budget(args) -> int:
             report_problems.append(
                 "report present but experiment identity is missing"
             )
-        elif split_identity is None or expected_air_rows is None or (
-            expected_contact_rows is None
+        elif spec_manifest_problem is not None:
+            report_problems.append(
+                "report present but split manifest lineage could not be "
+                f"verified: {spec_manifest_problem}"
+            )
+        elif spec_split_identity is None or spec_rows is None or (
+            spec_contact is None
         ):
             report_problems.append(
                 "report present but split identity could not be verified"
@@ -3556,18 +3637,18 @@ def _summarize_fixed_budget(args) -> int:
         else:
             report_problems.extend(
                 _verify_report_identity(
-                    report, spec=spec, plan=plan, identity=identity,
+                    report, spec=spec, plan=report_plan, identity=identity,
                     run_dir=run_dir, split=split,
-                    expected_rows=expected_rows,
-                    expected_contact_rows=expected_contact,
+                    expected_rows=int(spec_rows.size),
+                    expected_contact_rows=int(spec_contact.size),
                     require_selected=False,
                     expected_protocol=EVALUATION_PROTOCOL_FIXED_BUDGET,
                 )
             )
             report_problems.extend(
                 _fixed_budget_report_problems(
-                    report, spec=spec, plan=plan, identity=identity,
-                    run_dir=run_dir, split_identity=split_identity,
+                    report, spec=spec, plan=report_plan, identity=identity,
+                    run_dir=run_dir, split_identity=spec_split_identity,
                 )
             )
         report_valid = bool(report is not None and not report_problems)
@@ -3586,13 +3667,13 @@ def _summarize_fixed_budget(args) -> int:
             "sha256": None,
             "problems": [],
         }
-        if report_valid and report is not None and expected_air_rows is not None:
+        if report_valid and report is not None and spec_rows is not None:
             per_row_result = _verify_per_row_file(
                 report, report_path,
                 split=split,
-                expected_air_rows=expected_air_rows,
-                expected_contact_rows=expected_contact_rows,
-                split_identity=split_identity,
+                expected_air_rows=spec_rows,
+                expected_contact_rows=spec_contact,
+                split_identity=spec_split_identity,
             )
             if per_row_result["valid"]:
                 per_row_cache[identifier] = per_row_result
@@ -3635,7 +3716,11 @@ def _summarize_fixed_budget(args) -> int:
             "identity_problem": identity_problem,
             "completion_problems": list(health.get("problems", [])),
             "report_path": str(report_path) if report_path.is_file() else None,
-            "per_row_path": str(per_row_path) if per_row_path.is_file() else None,
+            "expected_per_row_path": (
+                str(per_row_path) if per_row_path.is_file() else None
+            ),
+            "evaluation_manifest_digest": spec_eval_digest,
+            "training_manifest_digest": spec_training_digest,
             "report_present": report is not None,
             "report_valid": report_valid,
             "report_problems": report_problems,
