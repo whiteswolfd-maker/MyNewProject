@@ -26,6 +26,10 @@ import torch
 from ..config import Config, load_config
 from .data import CaseData
 from .experiment_eval import (
+    EVALUATION_PROTOCOL_FIXED_BUDGET,
+    EVALUATION_PROTOCOL_SELECTED,
+    EVALUATION_PROTOCOLS,
+    EVALUATION_RULE_VERSION,
     EvaluationSettings,
     evaluate_batch,
     per_row_payload,
@@ -36,10 +40,12 @@ from .experiments import (
     LabelAccessTracker,
     SplitManifest,
     SplitSettings,
+    array_digest,
     audit_case,
     build_identity,
     build_manifest,
     build_matrix,
+    canonical_json,
     check_manifest,
     code_fingerprint,
     experiment_id,
@@ -50,6 +56,7 @@ from .experiments import (
     make_fixed_batch,
     parameter_fingerprint,
     save_manifest,
+    sha256_text,
     training_case,
     training_signature,
     validation_case,
@@ -1423,14 +1430,44 @@ def command_run_matrix(args) -> int:
 # ---------------------------------------------------------------------------
 def _checkpoint_path(
     run_dir: Path, value: str, *, allow_unselected: bool,
-) -> tuple[Path, bool]:
+    protocol: str = EVALUATION_PROTOCOL_SELECTED,
+) -> tuple[Path, bool, str]:
+    """Resolve a checkpoint for an explicitly named evaluation protocol.
+
+    ``validation_selected`` is the historical behaviour: ``auto`` means
+    ``best.pt`` and an unselected checkpoint requires the diagnostic
+    ``--allow-unselected`` escape hatch.  ``fixed_budget`` is a different
+    protocol, not a bypass: it always uses ``last.pt`` at the declared training
+    budget and never calls that checkpoint validation-selected.
+    """
+    if protocol not in EVALUATION_PROTOCOLS:
+        raise ExperimentCommandError(f"unknown evaluation protocol {protocol!r}")
+    if protocol == EVALUATION_PROTOCOL_FIXED_BUDGET:
+        if allow_unselected:
+            raise ExperimentCommandError(
+                "--allow-unselected is the legacy diagnostic escape hatch and "
+                "cannot be combined with --protocol fixed_budget"
+            )
+        if value not in ("auto", "last.pt"):
+            raise ExperimentCommandError(
+                "fixed_budget evaluation always uses the completed run's "
+                f"last.pt, got {value!r}"
+            )
+        path = run_dir / "last.pt"
+        if not path.is_file():
+            raise ExperimentCommandError(
+                f"{path} does not exist; fixed_budget needs a completed "
+                "checkpoint at the planned training budget"
+            )
+        return path, False, "last"
     if value == "auto":
         best = run_dir / "best.pt"
         if best.is_file():
-            return best, True
+            return best, True, "best"
         raise ExperimentCommandError(
             f"{run_dir}: no validation-qualified best.pt exists.  Refusing to "
             "call last.pt a validation-selected model; pass "
+            "--protocol fixed_budget for the fixed-budget protocol, or "
             "--checkpoint last.pt --allow-unselected for an explicitly "
             "unselected diagnostic evaluation."
         )
@@ -1443,9 +1480,557 @@ def _checkpoint_path(
     if not selected and not allow_unselected:
         raise ExperimentCommandError(
             f"{path} is not a validation-selected best.pt; pass "
-            "--allow-unselected to evaluate it explicitly"
+            "--allow-unselected to evaluate it explicitly, or use "
+            "--protocol fixed_budget for the fixed-budget protocol"
         )
-    return path, selected
+    return path, selected, "best" if selected else "diagnostic_last"
+
+
+def _split_identity(
+    manifest: SplitManifest, case_id: str, split: str,
+) -> dict[str, Any]:
+    """Stable identity of the fixed evaluation rows used by one split."""
+    if split == "validation":
+        rows_name = "air_validation_eval_rows"
+        contact_name = "contact_validation"
+    elif split == "test":
+        rows_name = "air_test_eval_rows"
+        contact_name = "contact_test"
+    elif split == "gap":
+        rows_name = "gap_test_rows"
+        contact_name = None
+    else:
+        raise ExperimentCommandError(f"unknown split {split!r}")
+    rows = manifest.case_array(case_id, rows_name)
+    contact = (
+        np.zeros(0, dtype=np.int64)
+        if contact_name is None
+        else manifest.case_array(case_id, contact_name)
+    )
+    entry = manifest.case_entry(case_id)
+    result = {
+        "manifest_digest": manifest.metadata.get("manifest_digest"),
+        "manifest_config_sha256": (
+            manifest.metadata.get("config", {}) or {}
+        ).get("sha256"),
+        "case_id": case_id,
+        "split": split,
+        "split_settings": manifest.metadata.get("settings"),
+        "air_rows_name": rows_name,
+        "air_rows_count": int(rows.size),
+        "air_rows_sha256": array_digest(np.asarray(rows, dtype=np.int64)),
+        "contact_rows_name": contact_name,
+        "contact_rows_count": int(contact.size),
+        "contact_rows_sha256": array_digest(
+            np.asarray(contact, dtype=np.int64)
+        ),
+        "frame_ids_sha256": array_digest(
+            manifest.case_array(case_id, "frame_ids")
+        ),
+        "contact_ids_sha256": array_digest(
+            manifest.case_array(case_id, "contact_ids")
+        ),
+        "frame_times_sha256": array_digest(
+            manifest.case_array(case_id, "frame_times_model_s")
+        ),
+        "data_cache_sha256": entry.get("cache_sha256"),
+        "shock_trajectory_sha256": entry.get("shock_trajectory_sha256"),
+    }
+    return result
+
+
+def _evaluation_identity(
+    *,
+    protocol: str,
+    split: str,
+    split_identity: Mapping[str, Any],
+    checkpoint_role: str,
+    selected_by_validation: bool,
+    target_loops: int,
+) -> tuple[dict[str, Any], str]:
+    if protocol == EVALUATION_PROTOCOL_FIXED_BUDGET:
+        selection_rule = (
+            "last.pt at the declared target_loops; not selected by validation"
+        )
+    elif selected_by_validation:
+        selection_rule = (
+            "best.pt selected by validation score under the full-coverage gate"
+        )
+    else:
+        selection_rule = (
+            "explicitly unselected diagnostic checkpoint; not validation-selected"
+        )
+    payload = {
+        "schema_version": 1,
+        "protocol": protocol,
+        "rule_version": EVALUATION_RULE_VERSION,
+        "split": split,
+        "split_identity": dict(split_identity),
+        "checkpoint_role": checkpoint_role,
+        "selected_by_validation": bool(selected_by_validation),
+        "target_loops": int(target_loops),
+        "selection_rule": selection_rule,
+        "coverage_definition": (
+            "coverage = evaluable / reference_valid for each air field; "
+            "contact evaluable_coverage = finite predictions / requested "
+            "frames.  Out-of-domain, non-finite and evaluation-failure rows "
+            "remain in the denominator and are counted separately."
+        ),
+        "metric_definitions": {
+            "air": (
+                "fixed-scale normalized rho/u/p RMSE and MAE conditional on "
+                "the evaluable subset"
+            ),
+            "contact": (
+                "interval violation distance to [low, up]; no midpoint truth; "
+                "normalized and millimetre values; MAE/RMSE/P95/max"
+            ),
+        },
+    }
+    return payload, sha256_text(canonical_json(payload))
+
+
+def _training_identity_snapshot(
+    identity: Mapping[str, Any], checkpoint_info: Mapping[str, Any],
+) -> dict[str, Any]:
+    core = identity.get("core", {}) or {}
+    checkpoint_payload = checkpoint_info.get("payload", {}) or {}
+    checkpoint_config = checkpoint_payload.get("config", {}) or {}
+    signature = core.get("training_signature", {}) or {}
+    train_config = signature.get("train_config", {}) or {}
+    selected_checkpoint_config = {
+        key: checkpoint_config.get(key)
+        for key in (
+            "n_pde", "n_ic", "n_right", "n_data", "n_contact", "loops",
+            "learning_rate", "n_schedule", "seed", "gradient_clip",
+            "contact_data_weight", "contact_normalization",
+            "contact_loss_shape", "contact_loss_beta", "training_mode",
+        )
+    }
+    return {
+        "experiment_id": core.get("experiment_id"),
+        "case_id": core.get("case_id"),
+        "mode": core.get("mode"),
+        "budget_fraction": core.get("budget_fraction"),
+        "budget_key": core.get("budget_key"),
+        "train_seed": core.get("train_seed"),
+        "init_seed": core.get("init_seed"),
+        "train_sampling_seed": core.get("train_sampling_seed"),
+        "target_loops": core.get("loops"),
+        "manifest_digest": core.get("manifest_digest"),
+        "cache_sha256": core.get("cache_sha256"),
+        "experiment_identity_core_sha256": identity.get("core_sha256"),
+        "checkpoint_experiment_core_sha256": checkpoint_info.get(
+            "experiment_core_sha256"
+        ),
+        "training_signature_sha256": sha256_text(canonical_json(signature)),
+        "checkpoint_config_sha256": sha256_text(
+            canonical_json(checkpoint_config)
+        ),
+        "checkpoint_config": selected_checkpoint_config,
+        "identity_config_sha256": identity.get("config_sha256"),
+        "identity_config_path": identity.get("config_path"),
+        "identity_code_sha256": sha256_text(
+            canonical_json(identity.get("code", {}))
+        ),
+        "checkpoint_loop": checkpoint_info.get("loop"),
+        "checkpoint_target_loops": checkpoint_info.get("target_loops"),
+        "train_config_from_identity": {
+            key: train_config.get(key)
+            for key in (
+                "loops", "seed", "contact_data_weight",
+                "contact_normalization", "contact_loss_shape",
+                "training_mode",
+            )
+        },
+    }
+
+
+def _fixed_budget_run_checks(
+    run_dir: Path, identity: Mapping[str, Any],
+) -> tuple[dict[str, Any], list[str]]:
+    """Verify that fixed_budget really used a completed planned checkpoint.
+
+    Coverage is deliberately not checked here: partial air coverage is a
+    prediction/evaluation fact, not evidence that training stopped early.
+    """
+    problems: list[str] = []
+    core = identity.get("core", {}) or {}
+    target = core.get("loops")
+    if not isinstance(target, (int, np.integer)) or int(target) <= 0:
+        return {}, ["experiment identity has no positive target loops"]
+    target = int(target)
+    status_path = run_dir / "run_status.json"
+    metadata_path = run_dir / "run_metadata.json"
+    last_path = run_dir / "last.pt"
+    status = _read_json(status_path) if status_path.is_file() else None
+    metadata = _read_json(metadata_path) if metadata_path.is_file() else None
+    if status is None:
+        problems.append("run_status.json is missing")
+    else:
+        if status.get("state") != "completed":
+            problems.append(
+                f"run_status state is {status.get('state')!r}, not 'completed'"
+            )
+        if status.get("experiment_id") != core.get("experiment_id"):
+            problems.append("run_status experiment_id does not match identity")
+        for key in ("target_loop", "loops_completed"):
+            value = status.get(key)
+            if value is not None and int(value) != target:
+                problems.append(
+                    f"run_status {key} {value!r} != target {target}"
+                )
+    loops_completed = None
+    if metadata is None:
+        problems.append("run_metadata.json is missing")
+    else:
+        metadata_identity = metadata.get("identity")
+        if isinstance(metadata_identity, Mapping):
+            if metadata_identity.get("core_sha256") != identity.get("core_sha256"):
+                problems.append(
+                    "run_metadata identity core hash does not match "
+                    "experiment_identity.json"
+                )
+            metadata_core = metadata_identity.get("core", {}) or {}
+            if metadata_core.get("experiment_id") != core.get("experiment_id"):
+                problems.append(
+                    "run_metadata identity experiment_id does not match"
+                )
+        else:
+            problems.append("run_metadata has no identity block")
+        loops_completed_raw = metadata.get("loops_completed")
+        target_raw = metadata.get("target_loop")
+        if loops_completed_raw is None or target_raw is None:
+            problems.append("run_metadata has no loops_completed/target_loop")
+        else:
+            loops_completed = int(loops_completed_raw)
+            if int(target_raw) != target:
+                problems.append(
+                    f"run_metadata target_loop {target_raw!r} != {target}"
+                )
+            if loops_completed != target:
+                problems.append(
+                    f"training stopped at loop {loops_completed}, target {target}"
+                )
+    info, inspect_problems = _inspect_checkpoint(last_path)
+    problems.extend(inspect_problems)
+    if info is not None and not inspect_problems:
+        if info["loop"] != target:
+            problems.append(
+                f"last.pt internal loop {info['loop']!r} != target {target}"
+            )
+        if info["target_loops"] != target:
+            problems.append(
+                "last.pt internal target loops "
+                f"{info['target_loops']!r} != target {target}"
+            )
+        if loops_completed is not None and info["loop"] != loops_completed:
+            problems.append(
+                f"last.pt internal loop {info['loop']!r} != metadata "
+                f"loops_completed {loops_completed}"
+            )
+        if info["experiment_core_sha256"] != identity.get("core_sha256"):
+            problems.append(
+                "last.pt experiment identity hash does not match "
+                "experiment_identity.json"
+            )
+        if info["experiment_core"].get("experiment_id") != core.get(
+            "experiment_id"
+        ):
+            problems.append(
+                "last.pt experiment identity does not match the run"
+            )
+        if str(core.get("case_id")) not in info["case_ids"]:
+            problems.append("last.pt does not contain the run's case")
+        checkpoint_config = info["payload"].get("config", {}) or {}
+        if checkpoint_config.get("seed") != core.get("train_sampling_seed"):
+            problems.append(
+                "last.pt checkpoint seed does not match the training "
+                "sampling seed in the experiment identity"
+            )
+        train_config = (
+            core.get("training_signature", {}) or {}
+        ).get("train_config", {}) or {}
+        for key in (
+            "n_pde", "n_ic", "n_right", "n_data", "n_contact", "loops",
+            "learning_rate", "n_schedule", "contact_data_weight",
+            "contact_normalization", "contact_loss_shape", "training_mode",
+        ):
+            if key in train_config and checkpoint_config.get(key) != train_config[key]:
+                problems.append(
+                    f"last.pt config {key}={checkpoint_config.get(key)!r} "
+                    f"does not match identity {train_config[key]!r}"
+                )
+    return {
+        "target_loops": target,
+        "loops_completed": loops_completed,
+        "checkpoint_info": info,
+        "status": status,
+        "metadata": metadata,
+        "wall_time_s": (
+            None if metadata is None else metadata.get("wall_time_s")
+        ),
+    }, problems
+
+
+def _report_coverage_problems(report: Mapping[str, Any]) -> list[str]:
+    """Check that coverage counts partition the reference rows exactly."""
+    problems: list[str] = []
+    air = report.get("air", {}) or {}
+    fields = air.get("fields", {}) or {}
+    for name in ("rho", "u", "p"):
+        entry = fields.get(name, {}) or {}
+        reference = int(entry.get("reference_valid", 0) or 0)
+        evaluable = int(entry.get("evaluable", 0) or 0)
+        out = int(entry.get("out_of_domain", 0) or 0)
+        nonfinite = int(entry.get("non_finite_prediction", 0) or 0)
+        failure = int(entry.get("evaluation_failure", 0) or 0)
+        other = int(entry.get("other_failure", 0) or 0)
+        if evaluable + out + nonfinite + failure + other != reference:
+            problems.append(
+                f"{name} coverage counts do not partition reference_valid: "
+                f"{evaluable}+{out}+{nonfinite}+{failure}+{other} != {reference}"
+            )
+        expected = (evaluable / reference) if reference else None
+        recorded = entry.get("coverage")
+        if expected is None:
+            if recorded is not None:
+                problems.append(f"{name} coverage must be null without references")
+        elif recorded is None or not math.isclose(
+            float(recorded), expected, rel_tol=0.0, abs_tol=1.0e-12
+        ):
+            problems.append(
+                f"{name} coverage {recorded!r} != {expected!r}"
+            )
+        if evaluable == 0 and entry.get("rmse") is not None:
+            problems.append(f"{name} RMSE must be null when evaluable is zero")
+        if evaluable == 0 and entry.get("mae") is not None:
+            problems.append(f"{name} MAE must be null when evaluable is zero")
+    contact = report.get("contact", {}) or {}
+    requested = int(contact.get("requested", 0) or 0)
+    evaluable = int(contact.get("evaluable", 0) or 0)
+    nonfinite = int(contact.get("non_finite_prediction", 0) or 0)
+    failure = int(contact.get("evaluation_failure", 0) or 0)
+    if evaluable + nonfinite + failure != requested:
+        problems.append(
+            "contact evaluable/non-finite/failure counts do not partition "
+            f"requested frames: {evaluable}+{nonfinite}+{failure} != {requested}"
+        )
+    below = int(contact.get("below_interval", 0) or 0)
+    inside = int(contact.get("inside_interval", 0) or 0)
+    above = int(contact.get("above_interval", 0) or 0)
+    if below + inside + above != evaluable:
+        problems.append(
+            "contact below/inside/above counts do not partition evaluable "
+            f"frames: {below}+{inside}+{above} != {evaluable}"
+        )
+    if requested:
+        expected_evaluable = evaluable / requested
+        recorded = contact.get("evaluable_coverage")
+        if recorded is None or not math.isclose(
+            float(recorded), expected_evaluable,
+            rel_tol=0.0, abs_tol=1.0e-12,
+        ):
+            problems.append(
+                "contact evaluable_coverage "
+                f"{recorded!r} != {expected_evaluable!r}"
+            )
+        expected_inside = inside / requested
+        recorded_inside = contact.get("coverage")
+        if recorded_inside is None or not math.isclose(
+            float(recorded_inside), expected_inside,
+            rel_tol=0.0, abs_tol=1.0e-12,
+        ):
+            problems.append(
+                f"contact inside coverage {recorded_inside!r} != "
+                f"{expected_inside!r}"
+            )
+    if evaluable == 0:
+        for key in (
+            "violation_mae", "violation_rmse", "violation_p95",
+            "violation_max", "violation_mae_mm", "violation_rmse_mm",
+            "violation_p95_mm", "violation_max_mm",
+        ):
+            if contact.get(key) is not None:
+                problems.append(
+                    f"contact {key} must be null when evaluable is zero"
+                )
+    return problems
+
+
+def _fixed_budget_report_problems(
+    report: Mapping[str, Any],
+    *,
+    spec: Mapping[str, Any],
+    plan: Mapping[str, Any],
+    identity: Mapping[str, Any],
+    run_dir: Path,
+    split_identity: Mapping[str, Any],
+) -> list[str]:
+    problems: list[str] = []
+    if report.get("evaluation_protocol") != EVALUATION_PROTOCOL_FIXED_BUDGET:
+        problems.append(
+            "evaluation_protocol is not "
+            f"{EVALUATION_PROTOCOL_FIXED_BUDGET!r}"
+        )
+    if report.get("checkpoint_role") != "last":
+        problems.append("checkpoint_role is not 'last'")
+    if report.get("selected_by_validation") is not False:
+        problems.append("fixed_budget must record selected_by_validation=false")
+    try:
+        target = int(spec.get("target_loops"))
+    except (TypeError, ValueError):
+        target = 0
+    if target <= 0:
+        problems.append("plan spec has no positive target_loops")
+    if int(report.get("target_loops", -1)) != target:
+        problems.append(
+            f"report target_loops {report.get('target_loops')!r} != plan {target}"
+        )
+    if report.get("evaluation_rule_version") != EVALUATION_RULE_VERSION:
+        problems.append(
+            f"evaluation rule version {report.get('evaluation_rule_version')!r} "
+            f"!= {EVALUATION_RULE_VERSION!r}"
+        )
+    checkpoint = Path(str(report.get("checkpoint", "")))
+    candidates = [checkpoint]
+    if not checkpoint.is_absolute():
+        candidates.extend([run_dir / checkpoint, _repo_root() / checkpoint])
+    expected_checkpoint = (run_dir / "last.pt").resolve()
+    resolved = any(
+        candidate.resolve() == expected_checkpoint
+        for candidate in candidates
+        if candidate.exists() or candidate.is_absolute()
+    )
+    if not resolved:
+        problems.append(
+            f"checkpoint {report.get('checkpoint')!r} is not {expected_checkpoint}"
+        )
+    if not expected_checkpoint.is_file():
+        problems.append(f"expected checkpoint {expected_checkpoint} is missing")
+    recorded_sha = report.get("checkpoint_sha256")
+    if not recorded_sha:
+        problems.append("report has no checkpoint_sha256")
+    current_sha = file_sha256(expected_checkpoint)
+    if recorded_sha and recorded_sha != current_sha:
+        problems.append(
+            "checkpoint content changed since this report was produced "
+            f"(recorded {recorded_sha}, current {current_sha})"
+        )
+    if report.get("checkpoint_loop") != target:
+        problems.append(
+            f"report checkpoint_loop {report.get('checkpoint_loop')!r} != "
+            f"target {target}"
+        )
+    if report.get("checkpoint_internal_loop") != target:
+        problems.append(
+            "report checkpoint_internal_loop "
+            f"{report.get('checkpoint_internal_loop')!r} != target {target}"
+        )
+    if report.get("checkpoint_target_loops") != target:
+        problems.append(
+            "report checkpoint_target_loops "
+            f"{report.get('checkpoint_target_loops')!r} != target {target}"
+        )
+    if report.get("checkpoint_experiment_core_sha256") != identity.get(
+        "core_sha256"
+    ):
+        problems.append("checkpoint experiment identity hash mismatch")
+    recorded_split = report.get("split_identity")
+    if not isinstance(recorded_split, Mapping):
+        problems.append("report has no split_identity")
+    else:
+        if sha256_text(canonical_json(recorded_split)) != sha256_text(
+            canonical_json(split_identity)
+        ):
+            problems.append("report split_identity does not match the manifest")
+    lineage = report.get("config_lineage")
+    if not isinstance(lineage, Mapping):
+        problems.append("report has no config_lineage")
+    else:
+        if lineage.get("manifest_config_sha256") != split_identity.get(
+            "manifest_config_sha256"
+        ):
+            problems.append(
+                "config_lineage manifest fingerprint does not match the manifest"
+            )
+        if lineage.get("training_config_sha256") != identity.get(
+            "config_sha256"
+        ):
+            problems.append(
+                "config_lineage training fingerprint does not match the run "
+                "identity"
+            )
+        recorded_match = lineage.get("fingerprints_match")
+        expected_match = (
+            lineage.get("manifest_config_sha256")
+            == lineage.get("training_config_sha256")
+        )
+        if recorded_match is not None and bool(recorded_match) != bool(
+            expected_match
+        ):
+            problems.append(
+                "config_lineage fingerprints_match is inconsistent"
+            )
+    recorded_eval = report.get("evaluation_identity")
+    recorded_eval_sha = report.get("evaluation_identity_sha256")
+    if not isinstance(recorded_eval, Mapping):
+        problems.append("report has no evaluation_identity")
+    elif recorded_eval_sha != sha256_text(canonical_json(recorded_eval)):
+        problems.append("report evaluation identity hash is inconsistent")
+    else:
+        expected_eval, expected_eval_sha = _evaluation_identity(
+            protocol=EVALUATION_PROTOCOL_FIXED_BUDGET,
+            split=str(report.get("split")),
+            split_identity=split_identity,
+            checkpoint_role="last",
+            selected_by_validation=False,
+            target_loops=target,
+        )
+        if recorded_eval_sha != expected_eval_sha:
+            problems.append(
+                "report evaluation identity does not match this protocol/split"
+            )
+    training = report.get("training_identity")
+    if not isinstance(training, Mapping):
+        problems.append("report has no training_identity")
+    else:
+        core = identity.get("core", {}) or {}
+        if training.get("experiment_identity_core_sha256") != identity.get(
+            "core_sha256"
+        ):
+            problems.append("training identity core hash mismatch")
+        if training.get("target_loops") != target:
+            problems.append("training identity target loops mismatch")
+        for key in (
+            "experiment_id", "case_id", "mode", "budget_key", "train_seed",
+            "manifest_digest", "cache_sha256",
+        ):
+            if training.get(key) != core.get(key):
+                problems.append(
+                    f"training identity {key} does not match the run identity"
+                )
+        if training.get("checkpoint_experiment_core_sha256") != identity.get(
+            "core_sha256"
+        ):
+            problems.append(
+                "training identity checkpoint core hash does not match the run"
+            )
+    problems.extend(_report_coverage_problems(report))
+    # Re-check metadata/checkpoint completion; coverage is not part of this.
+    state, state_problems = _fixed_budget_run_checks(run_dir, identity)
+    problems.extend(f"fixed_budget state: {problem}" for problem in state_problems)
+    checkpoint_info = state.get("checkpoint_info")
+    if checkpoint_info is not None and isinstance(training, Mapping):
+        expected_training = _training_identity_snapshot(identity, checkpoint_info)
+        if sha256_text(canonical_json(training)) != sha256_text(
+            canonical_json(expected_training)
+        ):
+            problems.append(
+                "training_identity does not match the current checkpoint's "
+                "identity/config"
+            )
+    return list(dict.fromkeys(problems))
 
 
 def command_evaluate_split(args) -> int:
@@ -1454,6 +2039,12 @@ def command_evaluate_split(args) -> int:
     settings = _split_settings(section)
     evaluation_settings = _evaluation_settings(section)
     manifest = load_manifest(args.manifest)
+    protocol = str(
+        getattr(args, "protocol", EVALUATION_PROTOCOL_SELECTED)
+        or EVALUATION_PROTOCOL_SELECTED
+    )
+    if protocol not in EVALUATION_PROTOCOLS:
+        raise ExperimentCommandError(f"unknown evaluation protocol {protocol!r}")
     run_dir = Path(args.experiment_dir)
     identity_path = run_dir / "experiment_identity.json"
     if not identity_path.is_file():
@@ -1466,6 +2057,20 @@ def command_evaluate_split(args) -> int:
         raise ExperimentCommandError(
             "the experiment identity was produced from a different split manifest"
         )
+    if protocol == EVALUATION_PROTOCOL_FIXED_BUDGET:
+        if getattr(args, "allow_incomplete", False):
+            raise ExperimentCommandError(
+                "--allow-incomplete is not compatible with fixed_budget; a "
+                "fixed-budget checkpoint must be completed training"
+            )
+        fixed_state, fixed_problems = _fixed_budget_run_checks(run_dir, identity)
+        if fixed_problems:
+            raise ExperimentCommandError(
+                "fixed_budget completeness check failed: "
+                + "; ".join(fixed_problems[:8])
+            )
+    else:
+        fixed_state = {}
     if args.split in ("test", "gap"):
         status_path = run_dir / "run_status.json"
         status = _read_json(status_path) if status_path.is_file() else None
@@ -1491,8 +2096,9 @@ def command_evaluate_split(args) -> int:
             f"sha256 {current_cache_sha!r}, identity {core.get('cache_sha256')!r}"
         )
     batch = fixed_batch_for_split(case, manifest, args.split)
-    checkpoint, selected = _checkpoint_path(
-        run_dir, args.checkpoint, allow_unselected=args.allow_unselected
+    checkpoint, selected, checkpoint_role = _checkpoint_path(
+        run_dir, args.checkpoint, allow_unselected=args.allow_unselected,
+        protocol=protocol,
     )
     contact_net, air_net = _cli()._networks(section)
     payload = _cli()._load_checkpoint(Path(checkpoint), contact_net, air_net)
@@ -1529,11 +2135,51 @@ def command_evaluate_split(args) -> int:
             f"{checkpoint}: internal target loops "
             f"{checkpoint_info['target_loops']!r} != identity {planned_loops}"
         )
+    if protocol == EVALUATION_PROTOCOL_FIXED_BUDGET:
+        if checkpoint_info["loop"] != planned_loops:
+            raise ExperimentCommandError(
+                f"{checkpoint}: fixed_budget checkpoint loop "
+                f"{checkpoint_info['loop']!r} != target {planned_loops}"
+            )
+        metadata_loops = fixed_state.get("loops_completed")
+        if metadata_loops != planned_loops:
+            raise ExperimentCommandError(
+                f"{checkpoint}: metadata loops_completed {metadata_loops!r} != "
+                f"target {planned_loops}"
+            )
     if case.case_id not in checkpoint_info["case_ids"]:
         raise ExperimentCommandError(
             f"{checkpoint}: checkpoint does not contain case {case.case_id!r}"
         )
     checkpoint_sha256 = file_sha256(checkpoint)
+    split_identity = _split_identity(manifest, case.case_id, str(args.split))
+    manifest_config = manifest.metadata.get("config", {}) or {}
+    training_config_sha = identity.get("config_sha256")
+    config_lineage = {
+        "manifest_config_path": manifest_config.get("path"),
+        "manifest_config_sha256": manifest_config.get("sha256"),
+        "training_config_path": identity.get("config_path"),
+        "training_config_sha256": training_config_sha,
+        "fingerprints_match": (
+            manifest_config.get("sha256") == training_config_sha
+        ),
+        "note": (
+            "the evaluation uses the original immutable split manifest.  A "
+            "different training config fingerprint is recorded here, never "
+            "hidden by rewriting the manifest or the training identity."
+        ),
+    }
+    evaluation_identity, evaluation_identity_sha256 = _evaluation_identity(
+        protocol=protocol,
+        split=str(args.split),
+        split_identity=split_identity,
+        checkpoint_role=checkpoint_role,
+        selected_by_validation=bool(selected),
+        target_loops=planned_loops,
+    )
+    training_identity = _training_identity_snapshot(
+        identity, checkpoint_info
+    )
     started = time.perf_counter()
     report = evaluate_batch(
         case, batch, contact_net, air_net,
@@ -1550,7 +2196,10 @@ def command_evaluate_split(args) -> int:
         "experiment_id": core.get("experiment_id"),
         "experiment_identity_core_sha256": identity.get("core_sha256"),
         "manifest_digest": manifest.metadata.get("manifest_digest"),
+        "evaluation_protocol": protocol,
+        "evaluation_rule_version": EVALUATION_RULE_VERSION,
         "checkpoint": str(checkpoint),
+        "checkpoint_role": checkpoint_role,
         "checkpoint_loop": checkpoint_info["loop"],
         "checkpoint_sha256": checkpoint_sha256,
         "checkpoint_internal_loop": checkpoint_info["loop"],
@@ -1559,10 +2208,21 @@ def command_evaluate_split(args) -> int:
             checkpoint_info["experiment_core_sha256"]
         ),
         "selected_by_validation": bool(selected),
+        "target_loops": planned_loops,
+        "training_identity": training_identity,
+        "split_identity": split_identity,
+        "config_lineage": config_lineage,
+        "evaluation_identity": evaluation_identity,
+        "evaluation_identity_sha256": evaluation_identity_sha256,
         "mode": core.get("mode"),
         "budget_fraction": core.get("budget_fraction"),
         "train_seed": core.get("train_seed"),
         "evaluation_wall_time_s": elapsed,
+        "training_wall_time_s": (
+            fixed_state.get("wall_time_s")
+            if protocol == EVALUATION_PROTOCOL_FIXED_BUDGET
+            else None
+        ),
         "evaluation_rows": int(batch.t_data.numel()),
         "contact_rows": int(batch.t_contact.numel()),
         "task_statement": (
@@ -1572,7 +2232,16 @@ def command_evaluate_split(args) -> int:
         ),
         "note": (
             "test/validation rows are fixed by the split manifest; each model "
-            "uses its own predicted contact radius for the coordinate mapping"
+            "uses its own predicted contact radius for the coordinate mapping. "
+            + (
+                "fixed_budget uses the last checkpoint at the declared training "
+                "budget; it is not a validation-selected best model.  Partial "
+                "coverage remains in the fixed reference denominator and is "
+                "reported, never filled with zero error."
+                if protocol == EVALUATION_PROTOCOL_FIXED_BUDGET
+                else "validation_selected uses best.pt under the full-coverage "
+                "gate; historical meaning is unchanged."
+            )
         ),
     })
     if args.split == "gap":
@@ -1589,6 +2258,12 @@ def command_evaluate_split(args) -> int:
         "test": "test_report.json",
         "gap": "gap_report.json",
     }[args.split]
+    if protocol == EVALUATION_PROTOCOL_FIXED_BUDGET:
+        default_name = {
+            "validation": "validation_fixed_budget.json",
+            "test": "test_fixed_budget.json",
+            "gap": "gap_fixed_budget.json",
+        }[args.split]
     output = (
         Path(args.output) if args.output else run_dir / default_name
     )
@@ -1608,8 +2283,11 @@ def command_evaluate_split(args) -> int:
 # ---------------------------------------------------------------------------
 _METRIC_NAMES = (
     "rho_rmse", "u_rmse", "p_rmse", "rho_mae", "u_mae", "p_mae",
-    "contact_violation_mean", "contact_violation_rmse",
+    "contact_violation_mean", "contact_violation_mae",
+    "contact_violation_rmse", "contact_violation_p95",
     "contact_violation_max",
+    "contact_violation_mae_mm", "contact_violation_rmse_mm",
+    "contact_violation_p95_mm", "contact_violation_max_mm",
 )
 _COVERAGE_NAMES = (
     "air_coverage", "rho_coverage", "u_coverage", "p_coverage",
@@ -1629,9 +2307,24 @@ def _verify_report_identity(
     expected_contact_rows: int | None,
     expected_gap_removed: int | None = None,
     require_selected: bool = True,
+    expected_protocol: str = EVALUATION_PROTOCOL_SELECTED,
 ) -> list[str]:
     """Reject a report that does not belong to this exact experiment/split."""
     problems: list[str] = []
+    report_protocol = report.get("evaluation_protocol")
+    if expected_protocol == EVALUATION_PROTOCOL_SELECTED:
+        # Historical reports predate the explicit protocol field; those are
+        # legacy validation-selected reports.  A fixed-budget report must never
+        # be accepted by the old protocol summary.
+        if report_protocol == EVALUATION_PROTOCOL_FIXED_BUDGET:
+            problems.append(
+                "fixed_budget report cannot be used under the "
+                "validation_selected protocol"
+            )
+    elif report_protocol != expected_protocol:
+        problems.append(
+            f"evaluation_protocol {report_protocol!r} != {expected_protocol!r}"
+        )
     if str(report.get("case_id")) != str(spec.get("case_id")):
         problems.append(
             f"case_id {report.get('case_id')!r} != {spec.get('case_id')!r}"
@@ -1795,6 +2488,7 @@ def _verify_report_identity(
 def _flatten_report(report: Mapping[str, Any] | None) -> dict[str, Any]:
     if not isinstance(report, Mapping):
         return {}
+    outer_report = report
     if isinstance(report.get("cases"), list) and report["cases"]:
         # Aggregate validation report from ExperimentTrainer.evaluate.  The
         # controlled matrix has one training case; keep its report and carry
@@ -1823,15 +2517,40 @@ def _flatten_report(report: Mapping[str, Any] | None) -> dict[str, Any]:
     selection = report.get("selection", {}) or {}
     result = {name: metrics.get(name) for name in _METRIC_NAMES}
     result.update({
+        "evaluation_protocol": outer_report.get("evaluation_protocol"),
+        "evaluation_rule_version": outer_report.get("evaluation_rule_version"),
+        "checkpoint_role": outer_report.get("checkpoint_role"),
+        "checkpoint_sha256": outer_report.get("checkpoint_sha256"),
+        "checkpoint_loop": outer_report.get("checkpoint_loop"),
+        "target_loops": outer_report.get("target_loops"),
+        "selected_by_validation": outer_report.get("selected_by_validation"),
+        "training_wall_time_s": outer_report.get("training_wall_time_s"),
         "air_coverage": air.get("coverage"),
         "rho_coverage": fields.get("rho", {}).get("coverage"),
         "u_coverage": fields.get("u", {}).get("coverage"),
         "p_coverage": fields.get("p", {}).get("coverage"),
         "contact_evaluable_coverage": contact.get("evaluable_coverage"),
         "contact_violation_coverage": contact.get("coverage"),
+        "contact_reference_frames": contact.get("reference_frames"),
+        "contact_evaluable_frames": contact.get("evaluable_frames"),
+        "contact_below_interval": contact.get("below_interval"),
+        "contact_inside_interval": contact.get("inside_interval"),
+        "contact_above_interval": contact.get("above_interval"),
         "rho_reference_valid": fields.get("rho", {}).get("reference_valid"),
         "u_reference_valid": fields.get("u", {}).get("reference_valid"),
         "p_reference_valid": fields.get("p", {}).get("reference_valid"),
+        "rho_evaluable": fields.get("rho", {}).get("evaluable"),
+        "u_evaluable": fields.get("u", {}).get("evaluable"),
+        "p_evaluable": fields.get("p", {}).get("evaluable"),
+        "rho_evaluation_failure": fields.get("rho", {}).get(
+            "evaluation_failure"
+        ),
+        "u_evaluation_failure": fields.get("u", {}).get(
+            "evaluation_failure"
+        ),
+        "p_evaluation_failure": fields.get("p", {}).get(
+            "evaluation_failure"
+        ),
         "selection_score": selection.get("score"),
         "qualified": selection.get("qualified"),
         "coverage_complete": selection.get("coverage_complete"),
@@ -1842,6 +2561,12 @@ def _flatten_report(report: Mapping[str, Any] | None) -> dict[str, Any]:
         "requested": air.get("requested"),
         "out_of_domain_total": air.get("out_of_domain_total"),
         "non_finite_total": air.get("non_finite_total"),
+        "evaluation_failure_total": air.get("evaluation_failure_total"),
+        "other_failure_total": air.get("other_failure_total"),
+        "contact_violation_mae_mm": contact.get("violation_mae_mm"),
+        "contact_violation_rmse_mm": contact.get("violation_rmse_mm"),
+        "contact_violation_p95_mm": contact.get("violation_p95_mm"),
+        "contact_violation_max_mm": contact.get("violation_max_mm"),
     })
     return result
 
@@ -1973,7 +2698,725 @@ def _supplementary_common_subset(
     }
 
 
+def _fixed_budget_report_path(
+    run_dir: Path, identifier: str, evaluation_dir: Path | None,
+) -> Path:
+    if evaluation_dir is not None:
+        return evaluation_dir / f"{identifier}.json"
+    return run_dir / "validation_fixed_budget.json"
+
+
+def _fixed_budget_per_row_path(report_path: Path) -> Path:
+    return report_path.with_name(report_path.stem + "_per_row.npz")
+
+
+def _fixed_budget_common_subset(
+    runs: Sequence[Mapping[str, Any]],
+    evaluation_dir: Path,
+) -> dict[str, Any]:
+    """Intersection of evaluable air rows for same budget/seed/models.
+
+    This is supplementary only.  It never replaces the fixed per-split
+    denominator and never implies that the intersection covers the full domain.
+    """
+    grouped: dict[tuple[str, int], list[Mapping[str, Any]]] = {}
+    for run in runs:
+        if not run.get("report_valid"):
+            continue
+        grouped.setdefault(
+            (str(run["budget_key"]), int(run["train_seed"])), []
+        ).append(run)
+    output: dict[str, Any] = {}
+    for (budget, seed), items in sorted(grouped.items()):
+        if len(items) < 2:
+            continue
+        missing_per_row = [
+            str(item["experiment_id"]) for item in items
+            if not Path(str(item.get("per_row_path") or "")).is_file()
+        ]
+        if missing_per_row:
+            output.setdefault(budget, {})[str(seed)] = {
+                "available": False,
+                "reason": "per-row file missing for: " + ", ".join(missing_per_row),
+                "supplementary": True,
+                "not_a_replacement_for_the_fixed_set": True,
+            }
+            continue
+        archive_items = []
+        try:
+            for item in items:
+                path = Path(str(item["per_row_path"]))
+                with np.load(path, allow_pickle=False) as archive:
+                    archive_items.append((
+                        item,
+                        {name: np.asarray(archive[name]) for name in archive.files},
+                    ))
+        except (OSError, ValueError) as error:
+            output.setdefault(budget, {})[str(seed)] = {
+                "available": False,
+                "reason": f"per-row arrays cannot be read: {error}",
+                "supplementary": True,
+                "not_a_replacement_for_the_fixed_set": True,
+            }
+            continue
+        fields_report: dict[str, Any] = {}
+        for field in ("rho", "u", "p"):
+            common: set[int] | None = None
+            valid = True
+            for _item, arrays in archive_items:
+                error = arrays.get(f"{field}_error")
+                row_index = arrays.get("row_index")
+                if error is None or row_index is None:
+                    valid = False
+                    break
+                finite_rows = set(
+                    int(row) for row in np.asarray(row_index)[np.isfinite(error)]
+                )
+                common = finite_rows if common is None else common & finite_rows
+            if not valid:
+                fields_report[field] = {
+                    "n": 0, "rmse": None,
+                    "reason": "per-row arrays incomplete",
+                }
+                continue
+            rows = np.asarray(sorted(common or set()), dtype=np.int64)
+            if rows.size == 0:
+                fields_report[field] = {
+                    "n": 0, "rmse": None,
+                    "reason": "no row is evaluable in every participating model",
+                }
+                continue
+            errors_by_model: dict[str, np.ndarray] = {}
+            excluded_by_model: dict[str, int] = {}
+            evaluable_by_model: dict[str, int] = {}
+            for item, arrays in archive_items:
+                row_index = np.asarray(arrays["row_index"])
+                index = {int(row): i for i, row in enumerate(row_index)}
+                values = np.asarray([
+                    arrays[f"{field}_error"][index[int(row)]] for row in rows
+                ])
+                errors_by_model[str(item["mode"])] = values
+                finite = np.isfinite(arrays[f"{field}_error"])
+                evaluable_by_model[str(item["mode"])] = int(finite.sum())
+                excluded_by_model[str(item["mode"])] = int(
+                    finite.sum() - rows.size
+                )
+            squared = np.concatenate([
+                values * values for values in errors_by_model.values()
+            ])
+            fields_report[field] = {
+                "n": int(rows.size),
+                "rmse": float(np.sqrt(np.mean(squared))),
+                "rmse_note": (
+                    "the pooled rmse mixes only the participating models' "
+                    "errors on the common rows; use rmse_by_model for per-model "
+                    "values and never rank models across different supports"
+                ),
+                "rmse_by_model": {
+                    mode: float(np.sqrt(np.mean(values * values)))
+                    for mode, values in errors_by_model.items()
+                },
+                "evaluable_count_by_model": evaluable_by_model,
+                "excluded_count_by_model": excluded_by_model,
+                "row_index": rows.tolist(),
+                "row_index_sha256": array_digest(rows),
+                "point_id_kind": (
+                    "cache-global observation row from the manifest fixed "
+                    "evaluation array"
+                ),
+            }
+        intersection_rows = next(
+            (
+                entry.get("row_index", []) for entry in fields_report.values()
+                if entry.get("row_index")
+            ),
+            [],
+        )
+        if intersection_rows:
+            sidecar = evaluation_dir / f"common_subset_{budget}_{seed}.npz"
+            payload: dict[str, np.ndarray] = {}
+            for field, entry in fields_report.items():
+                rows_for_field = entry.get("row_index") or []
+                if not rows_for_field:
+                    continue
+                rows_for_field = np.asarray(rows_for_field, dtype=np.int64)
+                payload[f"{field}__row_index"] = rows_for_field
+                for item, arrays in archive_items:
+                    row_index = np.asarray(arrays["row_index"])
+                    index = {int(row): i for i, row in enumerate(row_index)}
+                    payload[f"{item['mode']}__{field}__error"] = np.asarray([
+                        arrays[f"{field}_error"][index[int(row)]]
+                        for row in rows_for_field
+                    ])
+            np.savez_compressed(sidecar, **payload)
+            sidecar_value: str | None = str(sidecar)
+        else:
+            sidecar_value = None
+        output.setdefault(budget, {})[str(seed)] = {
+            "available": True,
+            "participating_models": [str(item["mode"]) for item in items],
+            "participating_experiments": [
+                str(item["experiment_id"]) for item in items
+            ],
+            "support_varies_by_model": True,
+            "model_dependent": True,
+            "not_a_replacement_for_the_fixed_set": True,
+            "does_not_extrapolate_to_all_regions": True,
+            "fields": fields_report,
+            "npz": sidecar_value,
+        }
+    return {
+        "supplementary": True,
+        "not_a_replacement_for_the_fixed_evaluation_set": True,
+        "note": (
+            "same budget and same training seed, intersection across the modes "
+            "actually present in this summary.  The intersection depends on "
+            "which models are compared and on each model's evaluable set; it "
+            "must not be read as a ranking on the complete fixed evaluation set."
+        ),
+        "budgets": output,
+    }
+
+
+def _fixed_budget_contact_pairs(
+    runs: Sequence[Mapping[str, Any]],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    by_key = {
+        (str(run["budget_key"]), int(run["train_seed"]), str(run["mode"])): run
+        for run in runs if run.get("report_valid")
+    }
+    pairs = (("full", "supervised"), ("full", "no_pde"), ("no_pde", "supervised"))
+    differences: list[dict[str, Any]] = []
+    incomplete: list[dict[str, Any]] = []
+    budgets = sorted({str(run["budget_key"]) for run in runs})
+    seeds = sorted({int(run["train_seed"]) for run in runs})
+    for budget in budgets:
+        for seed in seeds:
+            for left, right in pairs:
+                left_run = by_key.get((budget, seed, left))
+                right_run = by_key.get((budget, seed, right))
+                missing = [
+                    mode for mode, run in ((left, left_run), (right, right_run))
+                    if run is None
+                ]
+                if missing:
+                    incomplete.append({
+                        "budget_key": budget,
+                        "train_seed": seed,
+                        "comparison": f"{left} - {right}",
+                        "reason": "missing or invalid fixed_budget report",
+                        "missing_modes": missing,
+                    })
+                    continue
+                left_contact = left_run.get("contact", {}) or {}
+                right_contact = right_run.get("contact", {}) or {}
+                left_coverage = left_contact.get("evaluable_coverage")
+                right_coverage = right_contact.get("evaluable_coverage")
+                left_complete = (
+                    left_contact.get("requested", 0) > 0
+                    and left_coverage is not None
+                    and math.isclose(
+                        float(left_coverage), 1.0, rel_tol=0.0, abs_tol=1.0e-12
+                    )
+                )
+                right_complete = (
+                    right_contact.get("requested", 0) > 0
+                    and right_coverage is not None
+                    and math.isclose(
+                        float(right_coverage), 1.0, rel_tol=0.0, abs_tol=1.0e-12
+                    )
+                )
+                if not (left_complete and right_complete):
+                    incomplete.append({
+                        "budget_key": budget,
+                        "train_seed": seed,
+                        "comparison": f"{left} - {right}",
+                        "reason": "contact is not fully evaluable in both runs",
+                        "left_contact_coverage": left_coverage,
+                        "right_contact_coverage": right_coverage,
+                    })
+                    continue
+                for metric in (
+                    "contact_violation_mae_mm",
+                    "contact_violation_rmse_mm",
+                    "contact_violation_p95_mm",
+                    "contact_violation_max_mm",
+                ):
+                    left_value = left_run.get("metrics", {}).get(metric)
+                    right_value = right_run.get("metrics", {}).get(metric)
+                    if left_value is None or right_value is None:
+                        incomplete.append({
+                            "budget_key": budget,
+                            "train_seed": seed,
+                            "comparison": f"{left} - {right}",
+                            "metric": metric,
+                            "reason": "paired contact metric is missing",
+                        })
+                        continue
+                    differences.append({
+                        "budget_key": budget,
+                        "train_seed": seed,
+                        "comparison": f"{left} - {right}",
+                        "metric": metric,
+                        "value": float(left_value) - float(right_value),
+                        "unit": "mm",
+                    })
+    return differences, incomplete
+
+
+def _summarize_fixed_budget(args) -> int:
+    plan = _read_json(args.plan)
+    expected = plan.get("official", [])
+    if getattr(args, "batch", "all") == "pilot":
+        expected = plan.get("pilot", [])
+    elif getattr(args, "batch", "all") == "1":
+        expected = plan.get("batch_1", [])
+    elif getattr(args, "batch", "all") == "2":
+        expected = plan.get("batch_2", [])
+    if not expected:
+        raise ExperimentCommandError("the plan contains no expected experiments")
+    if getattr(args, "require_test", False):
+        raise ExperimentCommandError(
+            "--require-test is not part of the fixed_budget validation protocol; "
+            "test evaluation is a separate later step"
+        )
+    manifest_path = Path(str(plan.get("manifest_path", "")))
+    if not manifest_path.is_absolute():
+        manifest_path = _repo_root() / manifest_path
+    manifest = load_manifest(manifest_path) if manifest_path.is_file() else None
+    manifest_problems: list[str] = []
+    if manifest is None:
+        manifest_problems.append(
+            f"split manifest {manifest_path} is missing; split identity cannot be verified"
+        )
+    elif manifest.metadata.get("manifest_digest") != plan.get("manifest_digest"):
+        manifest_problems.append(
+            "plan manifest_digest does not match the manifest file"
+        )
+    evaluation_dir = (
+        None if getattr(args, "evaluation_dir", None) is None
+        else Path(str(args.evaluation_dir))
+    )
+    if evaluation_dir is not None and not evaluation_dir.is_absolute():
+        evaluation_dir = _repo_root() / evaluation_dir
+    case_id = plan.get("case_id")
+    expected_rows = expected_contact = None
+    split_identity: Mapping[str, Any] | None = None
+    if manifest is not None and not manifest_problems:
+        try:
+            expected_rows = int(manifest.case_array(
+                case_id, "air_validation_eval_rows"
+            ).size)
+            expected_contact = int(manifest.case_array(
+                case_id, "contact_validation"
+            ).size)
+            split_identity = _split_identity(
+                manifest, str(case_id), "validation"
+            )
+        except ExperimentError as error:
+            manifest_problems.append(str(error))
+    missing_plan_targets = [
+        str(spec.get("experiment_id")) for spec in expected
+        if int(spec.get("target_loops", 0) or 0) <= 0
+    ]
+    if missing_plan_targets:
+        manifest_problems.append(
+            "plan has no positive target_loops for "
+            f"{len(missing_plan_targets)} experiment(s); regenerate the plan"
+        )
+    runs: list[dict[str, Any]] = []
+    missing: list[str] = []
+    failed: list[str] = []
+    report_missing: list[str] = []
+    integrity_failures: list[dict[str, Any]] = []
+    completion_failures: list[dict[str, Any]] = []
+    for spec in expected:
+        identifier = str(spec["experiment_id"])
+        run_dir = Path(str(spec["output_dir"]))
+        if not run_dir.is_absolute():
+            run_dir = _repo_root() / run_dir
+        status_path = run_dir / "run_status.json"
+        identity_path = run_dir / "experiment_identity.json"
+        status = _read_json(status_path) if status_path.is_file() else None
+        identity = _read_json(identity_path) if identity_path.is_file() else None
+        report_path = _fixed_budget_report_path(
+            run_dir, identifier, evaluation_dir
+        )
+        report = _read_json(report_path) if report_path.is_file() else None
+        per_row_path = _fixed_budget_per_row_path(report_path)
+        state = "missing"
+        health: dict[str, Any] = {}
+        identity_problem = None
+        if identity is None:
+            identity_problem = "missing experiment_identity.json"
+        else:
+            core = identity.get("core", {}) or {}
+            expected_fields = {
+                "case_id": spec.get("case_id"),
+                "mode": spec.get("mode"),
+                "budget_key": spec.get("budget_key"),
+                "train_seed": spec.get("train_seed"),
+                "manifest_digest": plan.get("manifest_digest"),
+            }
+            for key, expected_value in expected_fields.items():
+                if core.get(key) != expected_value:
+                    identity_problem = (
+                        f"identity {key}={core.get(key)!r}, plan expects "
+                        f"{expected_value!r}"
+                    )
+                    break
+        if status is None:
+            missing.append(identifier)
+            state = "missing"
+        elif status.get("state") == "failed":
+            failed.append(identifier)
+            state = "failed"
+        elif identity_problem is not None:
+            failed.append(identifier)
+            state = "identity_mismatch"
+        elif status.get("state") == "completed":
+            health = _run_health(run_dir, spec)
+            if health["complete"]:
+                state = "completed"
+            else:
+                state = "completed_incomplete"
+                completion_failures.append({
+                    "experiment_id": identifier,
+                    "problems": list(health["problems"]),
+                })
+                if identifier not in failed:
+                    failed.append(identifier)
+        else:
+            missing.append(identifier)
+            state = str(status.get("state", "unknown"))
+        report_problems: list[str] = []
+        if report is None:
+            report_missing.append(identifier)
+            report_problems.append("fixed_budget validation report is missing")
+        elif identity is None:
+            report_problems.append(
+                "report present but experiment identity is missing"
+            )
+        elif split_identity is None:
+            report_problems.append(
+                "report present but split identity could not be verified"
+            )
+        else:
+            report_problems.extend(
+                _verify_report_identity(
+                    report, spec=spec, plan=plan, identity=identity,
+                    run_dir=run_dir, split="validation",
+                    expected_rows=expected_rows,
+                    expected_contact_rows=expected_contact,
+                    require_selected=False,
+                    expected_protocol=EVALUATION_PROTOCOL_FIXED_BUDGET,
+                )
+            )
+            report_problems.extend(
+                _fixed_budget_report_problems(
+                    report, spec=spec, plan=plan, identity=identity,
+                    run_dir=run_dir, split_identity=split_identity,
+                )
+            )
+        report_valid = bool(report is not None and not report_problems)
+        if report_problems and report is not None:
+            integrity_failures.append({
+                "experiment_id": identifier,
+                "problems": report_problems,
+            })
+            if identifier not in failed:
+                failed.append(identifier)
+        metrics = _flatten_report(report) if report is not None else {}
+        air = (report or {}).get("air", {}) or {}
+        contact = (report or {}).get("contact", {}) or {}
+        metadata = (
+            _read_json(run_dir / "run_metadata.json")
+            if (run_dir / "run_metadata.json").is_file() else {}
+        )
+        runs.append({
+            "experiment_id": identifier,
+            "case_id": spec.get("case_id"),
+            "mode": spec.get("mode"),
+            "budget_key": spec.get("budget_key"),
+            "train_seed": spec.get("train_seed"),
+            "target_loops": spec.get("target_loops"),
+            "status": state,
+            "identity_problem": identity_problem,
+            "completion_problems": list(health.get("problems", [])),
+            "report_path": str(report_path) if report_path.is_file() else None,
+            "per_row_path": str(per_row_path) if per_row_path.is_file() else None,
+            "report_present": report is not None,
+            "report_valid": report_valid,
+            "report_problems": report_problems,
+            "evaluation_protocol": (report or {}).get("evaluation_protocol"),
+            "evaluation_rule_version": (report or {}).get(
+                "evaluation_rule_version"
+            ),
+            "checkpoint_role": (report or {}).get("checkpoint_role"),
+            "checkpoint": (report or {}).get("checkpoint"),
+            "checkpoint_sha256": (report or {}).get("checkpoint_sha256"),
+            "checkpoint_loop": (report or {}).get("checkpoint_loop"),
+            "checkpoint_target_loops": (report or {}).get(
+                "checkpoint_target_loops"
+            ),
+            "selected_by_validation": (report or {}).get(
+                "selected_by_validation"
+            ),
+            "config_lineage": (report or {}).get("config_lineage"),
+            "training_wall_time_s": metadata.get("wall_time_s"),
+            "coverage": {
+                "air": air.get("coverage"),
+                "rho": (air.get("fields", {}).get("rho", {}) or {}).get(
+                    "coverage"
+                ),
+                "u": (air.get("fields", {}).get("u", {}) or {}).get(
+                    "coverage"
+                ),
+                "p": (air.get("fields", {}).get("p", {}) or {}).get(
+                    "coverage"
+                ),
+                "contact_evaluable": contact.get("evaluable_coverage"),
+                "contact_inside": contact.get("coverage"),
+            },
+            "failure_counts": {
+                "air_out_of_domain": air.get("out_of_domain_total"),
+                "air_non_finite": air.get("non_finite_total"),
+                "air_evaluation_failure": air.get("evaluation_failure_total"),
+                "air_other_failure": air.get("other_failure_total"),
+                "contact_non_finite": contact.get("non_finite_prediction"),
+                "contact_evaluation_failure": contact.get(
+                    "evaluation_failure"
+                ),
+            },
+            "metrics": metrics,
+            "contact": contact,
+            "summarizable": bool(
+                state == "completed"
+                and identity_problem is None
+                and report_valid
+            ),
+        })
+    groups: list[dict[str, Any]] = []
+    group_keys = sorted({
+        (str(run["mode"]), str(run["budget_key"])) for run in runs
+    })
+    for mode, budget in group_keys:
+        members = [
+            run for run in runs
+            if run["mode"] == mode and run["budget_key"] == budget
+        ]
+        valid = [run for run in members if run["report_valid"]]
+        metrics_rows = [run["metrics"] for run in valid]
+        contact_rows = [run["metrics"] for run in valid if (
+            run["contact"].get("requested", 0) > 0
+        )]
+        groups.append({
+            "mode": mode,
+            "budget_key": budget,
+            "n_expected": len(members),
+            "n_report_present": sum(1 for run in members if run["report_present"]),
+            "n_report_valid": len(valid),
+            "n_partial_coverage": sum(
+                1 for run in valid
+                if not run["metrics"].get("coverage_complete")
+            ),
+            "n_full_coverage": sum(
+                1 for run in valid
+                if run["metrics"].get("coverage_complete")
+            ),
+            "conditional_metrics": {
+                name: _summary_group(metrics_rows, name)
+                for name in _METRIC_NAMES
+            },
+            "conditional_metrics_note": (
+                "mean/std are conditional on each run's evaluable subset; the "
+                "support set differs by model.  n is the number of participating "
+                "runs, not a common point count."
+            ),
+            "support_counts": [
+                {
+                    "experiment_id": run["experiment_id"],
+                    "train_seed": run["train_seed"],
+                    "rho_evaluable": run["metrics"].get("rho_evaluable"),
+                    "u_evaluable": run["metrics"].get("u_evaluable"),
+                    "p_evaluable": run["metrics"].get("p_evaluable"),
+                    "contact_evaluable": run["metrics"].get(
+                        "contact_evaluable_frames"
+                    ),
+                    "contact_reference": run["metrics"].get(
+                        "contact_reference_frames"
+                    ),
+                }
+                for run in valid
+            ],
+            "contact_metric_support": {
+                "n_runs_with_contact": len(contact_rows),
+                "note": (
+                    "contact rows are the same fixed manifest frames; paired "
+                    "comparisons are emitted only when both runs have full "
+                    "contact evaluability"
+                ),
+            },
+            "training_wall_time_s": _summary_group(members, "training_wall_time_s"),
+            "per_seed": [
+                {
+                    "train_seed": run["train_seed"],
+                    "status": run["status"],
+                    "report_present": run["report_present"],
+                    "report_valid": run["report_valid"],
+                    "selected_by_validation": run["selected_by_validation"],
+                    "checkpoint_loop": run["checkpoint_loop"],
+                    "target_loops": run["target_loops"],
+                    "training_wall_time_s": run["training_wall_time_s"],
+                    "coverage": run["coverage"],
+                    "failure_counts": run["failure_counts"],
+                    "metrics": run["metrics"],
+                }
+                for run in members
+            ],
+        })
+    contact_differences, incomplete_pairs = _fixed_budget_contact_pairs(runs)
+    paired_contact_groups: list[dict[str, Any]] = []
+    for key in sorted({
+        (item["budget_key"], item["metric"], item["comparison"])
+        for item in contact_differences
+    }):
+        budget, metric, comparison = key
+        values = [
+            item["value"] for item in contact_differences
+            if item["budget_key"] == budget and item["metric"] == metric
+            and item["comparison"] == comparison
+        ]
+        paired_contact_groups.append({
+            "budget_key": budget,
+            "metric": metric,
+            "comparison": comparison,
+            "n": len(values),
+            "mean_difference": sum(values) / len(values) if values else None,
+            "std_difference": (
+                math.sqrt(sum(
+                    (value - sum(values) / len(values)) ** 2
+                    for value in values
+                ) / len(values)) if len(values) > 1 else 0.0
+            ),
+            "values": values,
+            "note": (
+                "descriptive paired contact differences on the same fixed "
+                "contact frames; no significance claim"
+            ),
+        })
+    missing_seeds: dict[str, Any] = {}
+    expected_groups: dict[tuple[str, str], list[int]] = {}
+    for spec in expected:
+        expected_groups.setdefault(
+            (str(spec.get("mode")), str(spec.get("budget_key"))), []
+        ).append(int(spec.get("train_seed")))
+    for (mode, budget), seeds in sorted(expected_groups.items()):
+        present = sorted({
+            run["train_seed"] for run in runs
+            if run["mode"] == mode and run["budget_key"] == budget
+            and run["report_valid"]
+        })
+        expected_seeds = sorted(set(seeds))
+        missing_values = [seed for seed in expected_seeds if seed not in present]
+        missing_seeds[f"{mode}|{budget}"] = {
+            "expected": expected_seeds,
+            "valid": present,
+            "missing": missing_values,
+        }
+    evaluation_dir_for_output = (
+        evaluation_dir if evaluation_dir is not None
+        else Path(str(plan.get("output_root", ".")))
+    )
+    if not evaluation_dir_for_output.is_absolute():
+        evaluation_dir_for_output = _repo_root() / evaluation_dir_for_output
+    output = (
+        Path(args.output) if getattr(args, "output", None) else
+        evaluation_dir_for_output / "fixed_budget_summary.json"
+    )
+    if not output.is_absolute():
+        output = _repo_root() / output
+    output.parent.mkdir(parents=True, exist_ok=True)
+    common_subset = _fixed_budget_common_subset(
+        runs, output.parent
+    ) if runs else {
+        "supplementary": True,
+        "not_a_replacement_for_the_fixed_evaluation_set": True,
+        "budgets": {},
+    }
+    payload = {
+        "schema_version": 1,
+        "created_utc": _now(),
+        "evaluation_protocol": EVALUATION_PROTOCOL_FIXED_BUDGET,
+        "evaluation_rule_version": EVALUATION_RULE_VERSION,
+        "plan": str(args.plan),
+        "case_id": case_id,
+        "manifest_digest": plan.get("manifest_digest"),
+        "manifest_path": str(manifest_path),
+        "manifest_problems": manifest_problems,
+        "expected": len(expected),
+        "report_present": sum(1 for run in runs if run["report_present"]),
+        "report_valid": sum(1 for run in runs if run["report_valid"]),
+        "completed": sum(1 for run in runs if run["status"] == "completed"),
+        "failed": failed,
+        "missing": missing,
+        "report_missing": report_missing,
+        "integrity_failures": integrity_failures,
+        "completion_failures": completion_failures,
+        "missing_seeds": missing_seeds,
+        "incomplete_pairs": incomplete_pairs,
+        "runs": runs,
+        "groups": groups,
+        "paired_contact_differences": contact_differences,
+        "paired_contact_groups": paired_contact_groups,
+        "supplementary_common_evaluable_subset": common_subset,
+        "coverage_policy": (
+            "fixed_budget keeps every expected run, including partial-coverage "
+            "runs.  Air errors are conditional on each model's evaluable subset; "
+            "their means/std are descriptive and are not a ranking across "
+            "different support sets.  Partial coverage is not a missing run and "
+            "does not make the checkpoint unqualified.  Common-evaluable-subset "
+            "results are supplementary only."
+        ),
+        "selection_policy": (
+            "checkpoint_role=last, selected_by_validation=false; no best.pt is "
+            "required and no test label is read."
+        ),
+        "note": (
+            "No preset conclusion is encoded.  Seed variation is training "
+            "variation under one fixed split.  The fixed reference set and its "
+            "denominator remain primary; model-dependent intersections do not "
+            "replace it."
+        ),
+    }
+    _write_json(output, payload)
+    print(json.dumps({
+        "protocol": EVALUATION_PROTOCOL_FIXED_BUDGET,
+        "expected": payload["expected"],
+        "report_present": payload["report_present"],
+        "report_valid": payload["report_valid"],
+        "completed": payload["completed"],
+        "failed": failed,
+        "missing": missing,
+        "report_missing": report_missing,
+        "missing_seeds": missing_seeds,
+        "incomplete_pairs": len(incomplete_pairs),
+        "output": str(output),
+    }, indent=2, default=_json_default))
+    if integrity_failures or completion_failures or manifest_problems:
+        return 1
+    if (failed or missing or report_missing) and not getattr(
+        args, "allow_incomplete", False
+    ):
+        return 1
+    return 0
+
+
 def command_summarize_experiments(args) -> int:
+    if getattr(args, "protocol", EVALUATION_PROTOCOL_SELECTED) == (
+        EVALUATION_PROTOCOL_FIXED_BUDGET
+    ):
+        return _summarize_fixed_budget(args)
     plan = _read_json(args.plan)
     expected = plan.get("official", [])
     if args.batch == "pilot":
@@ -2548,6 +3991,15 @@ def register(subparsers: Any) -> None:
     evaluate.add_argument(
         "--split", required=True, choices=("validation", "test", "gap")
     )
+    evaluate.add_argument(
+        "--protocol",
+        choices=EVALUATION_PROTOCOLS,
+        default=EVALUATION_PROTOCOL_SELECTED,
+        help=(
+            "validation_selected (historical best.pt) or fixed_budget "
+            "(completed last.pt at target_loops; not validation-selected)"
+        ),
+    )
     evaluate.add_argument("--checkpoint", default="auto")
     evaluate.add_argument("--allow-unselected", action="store_true")
     evaluate.add_argument("--allow-incomplete", action="store_true")
@@ -2561,6 +4013,24 @@ def register(subparsers: Any) -> None:
         "--batch", choices=("all", "1", "2", "pilot"), default="all"
     )
     summary.add_argument("--output", default=None)
+    summary.add_argument(
+        "--protocol",
+        choices=EVALUATION_PROTOCOLS,
+        default=EVALUATION_PROTOCOL_SELECTED,
+        help=(
+            "validation_selected preserves the historical best.pt summary; "
+            "fixed_budget summarizes completed last.pt reports and retains "
+            "partial-coverage runs"
+        ),
+    )
+    summary.add_argument(
+        "--evaluation-dir",
+        default=None,
+        help=(
+            "fixed_budget report directory containing "
+            "<experiment_id>.json and sidecars; default is each run directory"
+        ),
+    )
     summary.add_argument("--require-test", action="store_true")
     summary.add_argument("--allow-incomplete", action="store_true")
 

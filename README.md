@@ -645,19 +645,34 @@ plan-experiments    生成 pilot/正式矩阵，支持 --dry-run
 run-experiment      执行单个受控实验（支持 --resume）
 run-pilot           执行 supervised/full × 10% pilot
 run-matrix          按计划顺序批量执行（--batch 1|2|all）
-evaluate-split      固定验证/测试/gap 评价
+evaluate-split      固定验证/测试/gap 评价（--protocol validation_selected|fixed_budget）
 summarize-experiments  汇总完成/失败/缺失、逐种子与配对差值
+                    （--protocol fixed_budget 时用 --evaluation-dir）
 ```
 
 正式矩阵为 3 模式 × 3 预算 × 3 训练种子 = 27 次；`plan-experiments` 先给 pilot
 2 次，`batch 1` 为 A/C 18 次，`batch 2` 为 B 9 次。测试只在选模规则固定后单独
-评价；训练循环不读取测试性能。验证和接触可评价必须**完全覆盖**（evaluable ==
-reference-valid）才生成 `best.pt`；部分覆盖结果只作诊断，不进入主比较，也不会
-把 `last.pt` 冒充验证最优。汇总核对每份报告的 experiment_id、manifest、split、
-checkpoint、选模状态、固定评价点数量，并重新计算 `checkpoint_sha256`、核对
-检查点内部 loop/身份/目标轮数；任一不匹配即拒绝。`run-matrix` 以计划中的
-`target_loops` 为正式轮数基准，核对身份文件、可加载检查点、metadata 与检查点
-内部目标/完成轮数，不会把空目录、`--max-loops` 短试跑或损坏检查点当作成功跳过。
+评价；训练循环不读取测试性能。
+
+评价协议有两种，默认仍是旧的 `validation_selected`：验证和接触可评价必须
+**完全覆盖**（evaluable == reference-valid）才生成 `best.pt`；部分覆盖结果只作
+诊断，不进入该协议主比较，也不会把 `last.pt` 冒充验证最优。2026-12-02 用户
+授权新增 `fixed_budget`：使用正式计划 `target_loops` 的 `last.pt`，要求
+`checkpoint.loop == metadata.loops_completed == target_loops`，不要求
+`best.pt`，不因空气覆盖率不足 100% 拒绝评价，并记录
+`selected_by_validation=false`。它必须显式指定，不是 `--allow-unselected` 的
+别名。两种协议的报告不得混用；旧协议仍保留原完整覆盖门槛。
+
+汇总核对每份报告的 experiment_id、manifest、split、checkpoint、选模状态、
+固定评价点数量，并重新计算 `checkpoint_sha256`、核对检查点内部 loop/身份/
+目标轮数；任一不匹配即拒绝。`fixed_budget` 汇总保留所有预期运行和部分覆盖
+结果，同时报告精度、覆盖率、域外/非有限/求值失败数、训练耗时和逐种子原始
+结果；空气条件误差的支持集随模型变化，不做跨支持集排名，共同可评价子集只
+作补充。`run-matrix` 以计划中的 `target_loops` 为正式轮数基准，核对身份文件、
+可加载检查点、metadata 与检查点内部目标/完成轮数，不会把空目录、
+`--max-loops` 短试跑或损坏检查点当作成功跳过。本次新增评价/汇总逻辑改变了
+`src/` 代码指纹；历史检查点仍可评价，但正式训练矩阵前必须用当前代码重建
+manifest，不能把 `--allow-code-change` 当作正式训练许可。
 
 `configs/contact_air/experiments/r50_smoke.yaml` 是小网络 2-loop 工程检查，不是
 精度结果。`scripts/run_contact_air_experiment_pipeline.py` 只是按顺序调用上述

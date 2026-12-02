@@ -185,6 +185,8 @@ outputs/contact_air_experiments_gap/       # R50 连续缺失观测实验
 outputs/contact_air_experiments_r100/      # R100 后续独立复现
 outputs/contact_air_experiments_smoke/     # 小网络工程 smoke
 outputs/contact_air_experiments_gap_smoke/ # gap 工程 smoke
+outputs/contact_air_experiments_cellscale/evaluations/fixed_budget/
+                                            # 固定预算独立评价目录
 ```
 
 每个正式 run：
@@ -366,6 +368,84 @@ JSON 中 `frame_split.block_counts = {train:69, validation:15, test:15}`，
 
 ### 6.8 独立验证/测试评价
 
+#### 6.8.1 两种评价协议（默认行为不变）
+
+2026-12-02 用户明确授权新增固定训练预算评价协议；它不是旧规则的替代品，旧
+协议继续保留。评价协议与训练身份分开记录，新增协议不修改、不重写任何历史
+检查点或训练身份。
+
+| 协议 | 检查点 | 是否按验证误差选最优 | 覆盖率处理 | 报告默认文件 |
+|---|---|---|---|---|
+| `validation_selected`（默认） | `best.pt` | 是；原完全覆盖门槛不变 | 不完全覆盖不生成 `best.pt`，旧主比较仍排除 | 训练期 `validation_report.json`；复查 `validation_reevaluation.json` |
+| `fixed_budget`（新） | 指定训练预算的 `last.pt` | **否**；`selected_by_validation=false` | 不因空气覆盖率不足 100% 拒绝评价；部分覆盖与有效子集误差共同报告 | `validation_fixed_budget.json` / `test_fixed_budget.json` / `gap_fixed_budget.json` |
+
+`fixed_budget` 的完整性要求：
+`checkpoint.loop == metadata.loops_completed == target_loops`，并核对计划目标
+轮数、运行身份目标、检查点内部 `loop`/`config.loops`、case/mode/budget/seed、
+数据与划分身份、检查点实际内容 SHA-256。短试跑、未完成训练、损坏检查点、
+身份不匹配都拒绝；空气覆盖率不足是预测/评价事实，不当作训练未完成。
+`--allow-unselected` 是旧诊断逃生口，不能与 `--protocol fixed_budget` 组合。
+
+报告新增字段包括：`evaluation_protocol`、`evaluation_rule_version`、
+`checkpoint_role`、`checkpoint_sha256`、`checkpoint_loop`、`target_loops`、
+`selected_by_validation`、`training_identity`、`split_identity`、
+`config_lineage`、`evaluation_identity`。汇总会重新计算检查点内容 SHA-256；
+同一路径检查点被替换后旧报告拒绝使用。
+
+空气场分别报告 `reference_valid / evaluable / out_of_domain /
+non_finite_prediction / evaluation_failure / other_failure / coverage`；没有
+可评价点时 RMSE/MAE 为 `null`，不是 0。接触面报告参考帧、可评价帧、
+`evaluable_coverage`、区间内比例、偏内/区间内/偏外数量，以及归一化和毫米
+单位的 MAE/RMSE/P95/最大值；不构造区间中点。
+
+**固定预算报告不是“最佳模型”或“验证最优”。** 其结论表述必须写成
+“在 4000 轮固定训练预算检查点上的验证集评价”。
+
+> fixed_budget 使用指定训练轮数的检查点；
+> 未按验证误差选最优；
+> 部分覆盖与有效区域误差共同报告；
+> 共同可评价子集仅用于补充比较。
+
+使用示例（本任务的候选配置；不读取测试集）：
+
+```powershell
+& $PY -m spherical_blast_pinn.cli.contact_air evaluate-split `
+  --config configs/contact_air/experiments/r50_contact_cellscale.yaml `
+  --manifest outputs/contact_air_experiments/split/split_manifest.npz `
+  --experiment-dir outputs/contact_air_experiments_cellscale/runs/<experiment_id> `
+  --split validation --protocol fixed_budget `
+  --output outputs/contact_air_experiments_cellscale/evaluations/fixed_budget/validation/<experiment_id>.json
+```
+
+汇总固定预算验证报告：
+
+```powershell
+& $PY -m spherical_blast_pinn.cli.contact_air summarize-experiments `
+  --plan outputs/contact_air_experiments_cellscale/evaluations/fixed_budget/evaluation_plan.json `
+  --protocol fixed_budget `
+  --evaluation-dir outputs/contact_air_experiments_cellscale/evaluations/fixed_budget/validation
+```
+
+`fixed_budget` 汇总保留所有预期运行和部分覆盖结果，不把“没有 `best.pt`”
+算缺失；同时输出精度、覆盖率、域外/非有限/求值失败数量、训练耗时和逐种子
+原始结果。空气条件误差的支持集随模型变化，只作描述性均值/标准差，不做跨
+支持集排名。固定接触帧完全可评价时输出配对接触差值；缺失/不完整配对单列。
+共同可评价子集只作补充，依赖当前参与模型，不替代完整固定集合。
+
+本任务的三组已有运行使用原 split manifest，训练配置是
+`r50_contact_cellscale.yaml`；manifest 记录的是原 formal config 指纹。报告中的
+`config_lineage` 明确保存两组指纹及差异，不重写 manifest 或训练身份。若要把
+候选配置纳入可 `check-split` 的正式矩阵，必须另建独立候选 manifest（保留父
+manifest 来源、复用原划分/标签池/评价点并记录当前配置/代码指纹），不能靠
+关闭指纹检查通过。本任务未建立该正式 manifest，也未启动剩余训练矩阵。
+
+本任务修改了 `src/` 中的评价/汇总逻辑，因此原 manifest 记录的代码指纹与当前
+工作树不同；用原 manifest 做只读数据/划分核对时会出现明确的代码指纹警告。
+这不改变任何历史检查点或划分数组，但**正式训练前必须用当前代码重建 manifest**，
+不能把 `--allow-code-change` 当作正式训练许可。
+
+#### 6.8.2 旧协议：验证最优 `best.pt`
+
 测试集（必须等训练与选模完成；默认只接受 `best.pt`）：
 
 ```powershell
@@ -407,10 +487,17 @@ non_finite_prediction / coverage / rmse / mae`，`contact` 的违反量统计和
 
 ### 6.9 汇总完成/失败/缺失
 
+旧 `validation_selected` 协议汇总：
+
 ```powershell
 & $PY -m spherical_blast_pinn.cli.contact_air summarize-experiments `
   --plan outputs/contact_air_experiments/matrix_plan.json --require-test
 ```
+
+固定训练预算评价的汇总使用 `--protocol fixed_budget --evaluation-dir ...`，不需要
+`--require-test`，且不读取测试报告。它输出 `fixed_budget_summary.json`，包含
+`missing_seeds`、`incomplete_pairs`、逐种子结果、覆盖率/失败数与训练耗时；
+`--allow-incomplete` 只控制退出码，不隐藏这些字段。
 
 输出：`outputs/contact_air_experiments/experiment_summary.json`。
 成功标志（全部完成后）：退出码 0；`failed`、`missing`、`integrity_failures`、
@@ -506,21 +593,30 @@ manifest 或计划。正式训练命令与 R50 相同，只是 `--config` 换成
 1. 所有结果都在“给定 `R_s(t)`、`dR_s/dt`”条件下解释；`R_s/D_s` 共同给定。
 2. 分别报告空气训练标签、接触训练标签和外部轨迹数量；1% 仅指空气标签。
 3. 训练/验证/测试由 manifest 固定；测试不参与选模，训练循环不读取测试性能。
-4. 验证覆盖门槛是 **完全覆盖**：三个空气场逐字段 `evaluable == reference_valid`，
-   接触可评价覆盖率也必须是 1.0。部分覆盖的结果不生成 `best.pt`，也不进入
-   默认主比较。没有合格模型时明确报告，不把 `last.pt` 冒充验证最优。
+4. `validation_selected` 协议的验证覆盖门槛是 **完全覆盖**：三个空气场逐字段
+   `evaluable == reference_valid`，接触可评价覆盖率也必须是 1.0。部分覆盖的
+   结果不生成 `best.pt`，也不进入该协议主比较。没有合格模型时明确报告，不把
+   `last.pt` 冒充验证最优。用户授权的 `fixed_budget` 协议不要求 `best.pt`，
+   使用指定训练轮数的 `last.pt`，明确 `selected_by_validation=false`；两者不得
+   混用报告或混称“最佳”。
 5. 主指标为 rho/u/p 固定尺度归一化 RMSE、MAE；接触区间违反量 mean/RMSE/max；
    接触区间覆盖率；评价点覆盖率；训练和推理耗时（分别标注范围）。
 6. 域外点计数后排除，不 clamp 成正常预测；非有限预测单独计数。
-7. 只有完全覆盖的验证/测试/gap 结果进入组均值、标准差和配对差值；部分覆盖
-   结果在 `partial_coverage_runs` 中单独列出，禁止与完整覆盖结果直接排名。
-   共同可评价子集只在 `supplementary_common_evaluable_subset` 中标注为补充。
+7. 旧 `validation_selected` 协议只有完全覆盖的验证/测试/gap 结果进入组均值、
+   标准差和配对差值；部分覆盖结果在 `partial_coverage_runs` 中单独列出，禁止
+   与完整覆盖结果直接排名。`fixed_budget` 协议保留所有预期运行和部分覆盖结果，
+   空气条件误差标注支持集随模型变化，不做跨支持集排名；固定接触帧完全可
+   评价时才做配对接触比较。共同可评价子集只在
+   `supplementary_common_evaluable_subset` 中标注为补充，不替代固定集合。
 8. PDE 残差只在独立固定配点上作为补充诊断，不替代真实留出误差。
 9. 汇总会核对每份报告的 experiment_id、manifest digest、split、checkpoint
-   （测试/gap 必须是 `best.pt` 且 `selected_by_validation=true`）、固定评价点
+   （旧协议的测试/gap 必须是 `best.pt` 且 `selected_by_validation=true`；
+   `fixed_budget` 必须是 `last.pt`、`checkpoint_role=last`、
+   `selected_by_validation=false` 且 loop/target 与计划一致）、固定评价点
    数量和 gap 移除数量；还会重新计算 `checkpoint_sha256`，并核对文件内部
-   loop 与报告 `checkpoint_loop`、内部身份与报告身份、内部目标轮数与计划。
-   任一不匹配（包括同一路径的 `best.pt` 被更新）即拒绝汇总并以非零退出。
+   loop 与报告 `checkpoint_loop`、内部身份与报告身份、内部目标轮数与计划，
+   以及 `training_identity` 与当前检查点配置。任一不匹配（包括同一路径的
+   `best.pt` 或 `last.pt` 被更新）即拒绝汇总并以非零退出。
 10. `run-matrix` 不把只有 `state=completed` 的目录当作完成：要求计划的
    `target_loops`、身份文件、`last.pt`、按规则应有的 `best.pt`、metadata/
    identity/checkpoint 的目标轮数一致，`loops_completed == target_loop`，且
@@ -541,10 +637,15 @@ manifest 或计划。正式训练命令与 R50 相同，只是 `--config` 换成
 - 真实数据上的 R50 smoke：9 个 `supervised/no_pde/full × 1%/10%/100%` 2-loop
   run、固定测试评价、汇总；
 - 真实数据上的 gap smoke：2-loop supervised run 与 gap-test 评价；
-- 全量测试套件（311 passed）与新进程 CLI 链路；新增测试覆盖缺口验证排除、
+- 全量测试套件（当前 319 passed）与新进程 CLI 链路；新增测试覆盖缺口验证排除、
   完全覆盖选模、报告身份/checkpoint/split/固定评价点核验、完成状态健康检查、
   计划 target_loops 与身份/metadata/检查点内部轮数核对、损坏检查点拒绝、
   检查点内容 SHA-256 变化后旧报告拒绝，以及 gap 报告缺失/错配拒绝。
+- 2026-12-02 固定预算评价协议：`validation_selected` 默认行为保持；新增
+  `fixed_budget`，要求检查点 loop == metadata 完成轮数 == 计划 target_loops，
+  不要求 best.pt，保留部分覆盖并报告条件误差/覆盖率/失败数；三组已完成的
+  cellscale 10% × seed 20261211 运行通过只读复用审计并生成验证集固定预算
+  报告（未读取测试集）。
 
 尚未运行（已配置、等待正式执行）：
 

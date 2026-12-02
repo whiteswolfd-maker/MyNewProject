@@ -31,6 +31,7 @@ from spherical_blast_pinn.contact_air.models import (
     AirFields,
     AirNet,
     ContactNet,
+    ModelError,
 )
 from spherical_blast_pinn.contact_air.sampling import (
     SamplingStreams,
@@ -559,6 +560,25 @@ def test_out_of_domain_and_non_finite_predictions_are_reported(tmp_path, monkeyp
         entry["out_of_domain"] > 0
         for entry in report["air"]["fields"].values()
     )
+    contact_report = report["contact"]
+    assert contact_report["requested"] == contact_report["reference_frames"]
+    assert (
+        contact_report["below_interval"]
+        + contact_report["inside_interval"]
+        + contact_report["above_interval"]
+        == contact_report["evaluable"]
+    )
+    assert contact_report["evaluable_coverage"] == pytest.approx(
+        contact_report["evaluable"] / contact_report["requested"]
+    )
+    assert contact_report["violation_mae"] == pytest.approx(
+        contact_report["violation_mean"]
+    )
+    assert (
+        contact_report["violation_mae_mm"]
+        <= contact_report["violation_p95_mm"]
+        <= contact_report["violation_max_mm"]
+    )
 
     def fake_forward(self, zeta, t, r0, scales, *, time_input=None):
         nan = torch.full_like(zeta, float("nan"))
@@ -578,6 +598,66 @@ def test_out_of_domain_and_non_finite_predictions_are_reported(tmp_path, monkeyp
     assert report_nan["air"]["non_finite_total"] > 0
     assert report_nan["air"]["evaluable"] == 0
     assert report_nan["air"]["coverage"] == 0.0
+
+
+def test_model_evaluation_failure_is_counted_separately(tmp_path, monkeypatch):
+    case, cache, settings, manifest, _code = _setup(tmp_path)
+    trainer = _trainer(
+        tmp_path, case=case, cache=cache, settings=settings,
+        manifest=manifest, mode="full",
+    )
+
+    def fail_forward(*_args, **_kwargs):
+        raise ModelError("no valid contact domain in this evaluation chunk")
+
+    monkeypatch.setattr(ContactNet, "forward", fail_forward)
+    batch = ex.fixed_batch_for_split(case, manifest, "validation")
+    report = evaluate_batch(
+        case, batch, trainer.contact_net, trainer.air_net,
+        settings=EvaluationSettings(
+            min_air_field_coverage=0.0,
+            min_contact_evaluable_coverage=0.0,
+        ),
+    )
+    assert report["air"]["out_of_domain_total"] == 0
+    assert report["air"]["evaluation_failure_total"] > 0
+    assert report["air"]["evaluable"] == 0
+    assert all(
+        entry["evaluation_failure"] == entry["reference_valid"]
+        for entry in report["air"]["fields"].values()
+    )
+    assert report["contact"]["evaluation_failure"] == report["contact"]["requested"]
+    assert report["contact"]["evaluable"] == 0
+    assert report["contact"]["violation_mae"] is None
+
+
+def test_contact_metrics_are_null_when_no_frame_is_evaluable(tmp_path):
+    case, cache, settings, manifest, _code = _setup(tmp_path)
+    trainer = _trainer(
+        tmp_path, case=case, cache=cache, settings=settings,
+        manifest=manifest, mode="full",
+    )
+    batch = ex.make_fixed_batch(
+        case,
+        manifest.case_array(case.case_id, "air_validation_eval_rows"),
+        [],
+    )
+    report = evaluate_batch(
+        case, batch, trainer.contact_net, trainer.air_net,
+        settings=EvaluationSettings(
+            min_air_field_coverage=0.0,
+            min_contact_evaluable_coverage=0.0,
+        ),
+    )
+    contact = report["contact"]
+    assert contact["requested"] == 0
+    assert contact["evaluable"] == 0
+    for key in (
+        "violation_mae", "violation_rmse", "violation_p95",
+        "violation_max", "violation_mae_mm", "violation_rmse_mm",
+        "violation_p95_mm", "violation_max_mm",
+    ):
+        assert contact[key] is None
 
 
 # ---------------------------------------------------------------------------

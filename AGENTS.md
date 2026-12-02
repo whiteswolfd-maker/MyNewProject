@@ -238,13 +238,28 @@ CLI，不新增第二套物理模型、训练器或参数解析。命令：
   `step`；梯度全 `None`、非有限、泄漏到非目标网络仍硬失败。不得虚构损失或
   扰动参数制造梯度。
 - 验证/测试点由 manifest 固定，不随模型/种子改变；各模型用自身预测 `R_c`
-  映射坐标，不用参考区间中点；域外/非有限预测计数后排除，不 clamp。
-  `best.pt` 只在**完全覆盖**（每个空气场 `evaluable == reference_valid`，接触
-  可评价覆盖率为 1）且分数改进时保存；部分覆盖只作诊断，不进入主比较。没有
-  合格模型时明确报告，不得把 `last.pt` 当验证最优。
+  映射坐标，不用参考区间中点；域外/非有限/求值失败分别计数，不删分母、不填
+  零、不 clamp。默认 `validation_selected` 协议仍只在**完全覆盖**（每个空气场
+  `evaluable == reference_valid`，接触可评价覆盖率为 1）且分数改进时保存
+  `best.pt`；部分覆盖只作诊断，不进入该协议主比较。没有合格模型时明确报告，
+  不得把 `last.pt` 当验证最优。
+- 2026-12-02 用户明确授权新增 `fixed_budget` 评价协议：使用正式计划
+  `target_loops` 的 `last.pt`，要求
+  `checkpoint.loop == metadata.loops_completed == target_loops`，不要求
+  `best.pt`，不因空气覆盖率不足 100% 拒绝评价，并记录
+  `selected_by_validation=false`。它不是“最佳模型”或“验证最优”，也不是
+  `--allow-unselected` 的别名；旧 `validation_selected` 协议继续保留且是默认。
+  `evaluate-split --protocol fixed_budget` 和
+  `summarize-experiments --protocol fixed_budget` 必须显式指定。fixed_budget
+  报告保存评价协议/规则版本、checkpoint role/SHA/loop/target、训练与划分身份、
+  配置指纹来源、覆盖率及域外/非有限/求值失败计数；汇总重算检查点内容。
 - 测试只在训练和选模规则固定后单独评价；训练循环不得读取测试集。只有完全
-  覆盖的验证/测试/gap 结果进入组均值、标准差和配对差值；部分覆盖结果单独
-  列出，禁止与完整覆盖结果直接排名；共同可评价子集只能标为补充。
+  覆盖的验证/测试/gap 结果进入旧协议组均值、标准差和配对差值；部分覆盖结果
+  单独列出，禁止与完整覆盖结果直接排名；共同可评价子集只能标为补充。
+  fixed_budget 则保留所有预期运行及部分覆盖结果，空气条件误差标注支持集
+  随模型变化且不做跨支持集排名；只有固定接触帧完全可评价时才输出配对接触
+  差值，缺失/不完整配对必须单列。共同可评价交集只作补充，保存交集行号、
+  数量、排除数量和参与模型，不替代固定评价集合。
 - 汇总必须核对每份报告的 experiment_id、manifest digest、split、checkpoint
   （测试/gap 必须是 `best.pt` 且 `selected_by_validation=true`）、固定评价点
   数量和 gap 移除数量；还必须重新计算 `checkpoint_sha256`，核对检查点内部

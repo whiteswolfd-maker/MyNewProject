@@ -36,6 +36,17 @@ from .models import (
 from .sampling import CaseBatch
 
 
+# Evaluation protocol names are deliberately separate from the training
+# identity.  Adding a protocol never changes how a checkpoint was trained.
+EVALUATION_PROTOCOL_SELECTED = "validation_selected"
+EVALUATION_PROTOCOL_FIXED_BUDGET = "fixed_budget"
+EVALUATION_PROTOCOLS = (
+    EVALUATION_PROTOCOL_SELECTED,
+    EVALUATION_PROTOCOL_FIXED_BUDGET,
+)
+EVALUATION_RULE_VERSION = "2"
+
+
 @dataclass(frozen=True)
 class EvaluationSettings:
     min_air_field_coverage: float = 1.0
@@ -120,6 +131,7 @@ def _air_fields_at(
         empty = np.zeros(0, dtype=np.float64)
         return {
             "inside": np.zeros(0, dtype=bool),
+            "failure": np.zeros(0, dtype=bool),
             "prediction": {"rho": empty, "u": empty, "p": empty},
             "target": {"rho": empty, "u": empty, "p": empty},
             "valid": {
@@ -132,6 +144,7 @@ def _air_fields_at(
     radius_all = batch.radius_data.detach().reshape(-1)
     n = int(t_all.numel())
     inside_all = np.zeros(n, dtype=bool)
+    failure_all = np.zeros(n, dtype=bool)
     prediction = {
         name: np.full(n, np.nan, dtype=np.float64)
         for name in ("rho", "u", "p")
@@ -151,9 +164,11 @@ def _air_fields_at(
                     create_graph=False,
                 )
             except ModelError:
-                # No valid (R_c, R_s) domain for this chunk.  Its rows stay
-                # out-of-domain and are counted in the coverage report; they
-                # are not clamped and not silently turned into errors.
+                # No valid (R_c, R_s) domain for this chunk.  The rows are
+                # counted as evaluation failures, separately from genuinely
+                # out-of-domain reference points; they are never clamped or
+                # silently treated as zero error.
+                failure_all[start:stop] = True
                 continue
             contact = _detach_contact(contact)
             zeta, inside, _outside = data_coordinates(
@@ -170,6 +185,7 @@ def _air_fields_at(
                         time_input=case.time_input,
                     )
                 except ModelError:
+                    failure_all[start:stop] = True
                     continue
                 prediction["rho"][start:stop] = (
                     fields.density.reshape(-1).cpu().numpy()
@@ -197,6 +213,7 @@ def _air_fields_at(
     }
     return {
         "inside": inside_all,
+        "failure": failure_all,
         "prediction": prediction,
         "target": target,
         "valid": valid,
@@ -220,6 +237,35 @@ def _scales_for(case: CaseData) -> Scales:
     )
 
 
+def _empty_contact_report() -> dict[str, Any]:
+    return {
+        "reference_frames": 0,
+        "requested": 0,
+        "evaluable": 0,
+        "evaluable_frames": 0,
+        "inside_interval": 0,
+        "below_interval": 0,
+        "above_interval": 0,
+        "non_finite_prediction": 0,
+        "evaluation_failure": 0,
+        "coverage": None,
+        "inside_coverage": None,
+        "evaluable_coverage": None,
+        "violation_mean": None,
+        "violation_mae": None,
+        "violation_rmse": None,
+        "violation_p95": None,
+        "violation_max": None,
+        "violation_mean_mm": None,
+        "violation_mae_mm": None,
+        "violation_rmse_mm": None,
+        "violation_p95_mm": None,
+        "violation_max_mm": None,
+        "cells_rmse": None,
+        "data": None,
+    }
+
+
 def _contact_errors(
     contact_net: ContactNet,
     case: CaseData,
@@ -227,18 +273,7 @@ def _contact_errors(
 ) -> dict[str, Any]:
     n = int(batch.t_contact.numel())
     if n == 0:
-        return {
-            "requested": 0,
-            "evaluable": 0,
-            "inside_interval": 0,
-            "coverage": None,
-            "evaluable_coverage": None,
-            "violation_mean": None,
-            "violation_rmse": None,
-            "violation_max": None,
-            "cells_rmse": None,
-            "data": None,
-        }
+        return _empty_contact_report()
     try:
         with torch.enable_grad():
             t = batch.t_contact.detach().reshape(-1).clone()
@@ -252,17 +287,14 @@ def _contact_errors(
             )
     except ModelError as error:
         return {
+            **_empty_contact_report(),
+            "reference_frames": n,
             "requested": n,
-            "evaluable": 0,
-            "inside_interval": 0,
-            "coverage": None,
+            "evaluation_failure": n,
             "evaluable_coverage": 0.0,
-            "violation_mean": None,
-            "violation_rmse": None,
-            "violation_max": None,
-            "cells_rmse": None,
+            "inside_coverage": 0.0,
+            "coverage": 0.0,
             "error": f"{type(error).__name__}: {error}",
-            "data": None,
         }
     radius = fields.radius.detach().reshape(-1)
     finite = torch.isfinite(radius)
@@ -277,23 +309,60 @@ def _contact_errors(
     finite_np = finite.cpu().numpy().astype(bool)
     values = violation[finite_np]
     inside = finite_np & (distance.detach().cpu().numpy() == 0.0)
+    below = finite_np & (radius.detach().cpu().numpy() < low.detach().cpu().numpy())
+    above = finite_np & (radius.detach().cpu().numpy() > up.detach().cpu().numpy())
+    distance_np = distance.detach().cpu().numpy()
+    inside_mm = np.asarray(distance_np[finite_np] * 1000.0, dtype=np.float64)
     width = (up - low).detach().cpu().numpy()
     positive = width[width > 0.0]
     cell = float(np.median(positive)) if positive.size else float(
         case.charge_radius_m
     ) / 500.0
-    cells = distance.detach().cpu().numpy() / max(cell, 1.0e-30)
+    cells = distance_np / max(cell, 1.0e-30)
     return {
+        "reference_frames": n,
         "requested": n,
         "evaluable": int(finite_np.sum()),
+        "evaluable_frames": int(finite_np.sum()),
         "inside_interval": int(inside.sum()),
+        "below_interval": int(below.sum()),
+        "above_interval": int(above.sum()),
+        "non_finite_prediction": int(n - finite_np.sum()),
+        "evaluation_failure": 0,
+        # Legacy name: fraction of all requested frames that lie inside the
+        # measured interval.  It is not the evaluable coverage.
         "coverage": float(inside.sum() / n) if n else None,
+        "inside_coverage": float(inside.sum() / n) if n else None,
         "evaluable_coverage": float(finite_np.sum() / n) if n else None,
-        "violation_mean": float(np.mean(values)) if values.size else None,
+        "violation_mean": (
+            float(np.mean(values)) if values.size else None
+        ),
+        "violation_mae": (
+            float(np.mean(values)) if values.size else None
+        ),
         "violation_rmse": (
             float(np.sqrt(np.mean(values * values))) if values.size else None
         ),
+        "violation_p95": (
+            float(np.percentile(values, 95.0)) if values.size else None
+        ),
         "violation_max": float(np.max(values)) if values.size else None,
+        "violation_mean_mm": (
+            float(np.mean(inside_mm)) if inside_mm.size else None
+        ),
+        "violation_mae_mm": (
+            float(np.mean(inside_mm)) if inside_mm.size else None
+        ),
+        "violation_rmse_mm": (
+            float(np.sqrt(np.mean(inside_mm * inside_mm)))
+            if inside_mm.size else None
+        ),
+        "violation_p95_mm": (
+            float(np.percentile(inside_mm, 95.0)) if inside_mm.size else None
+        ),
+        "violation_max_mm": (
+            float(np.max(inside_mm)) if inside_mm.size else None
+        ),
         "cells_rmse": (
             float(np.sqrt(np.mean(cells[finite_np] ** 2)))
             if finite_np.any() else None
@@ -307,6 +376,8 @@ def _contact_errors(
             "violation": violation,
             "evaluable": finite_np,
             "inside": inside,
+            "below": below,
+            "above": above,
         },
     }
 
@@ -341,10 +412,12 @@ def evaluate_batch(
         pred = air["prediction"][name]
         target = air["target"][name]
         valid = air["valid"][name]
+        failure = air["failure"]
         finite = np.isfinite(pred)
-        evaluable = valid & air["inside"] & finite
-        out_of_domain = valid & ~air["inside"]
-        non_finite = valid & air["inside"] & ~finite
+        evaluable = valid & air["inside"] & finite & ~failure
+        out_of_domain = valid & ~air["inside"] & ~failure
+        non_finite = valid & air["inside"] & ~finite & ~failure
+        evaluation_failure = valid & failure
         difference = pred - target
         normalised = difference / scale
         error = np.full(n, np.nan, dtype=np.float64)
@@ -364,10 +437,16 @@ def evaluate_batch(
         fields[name] = {
             "requested": n,
             "reference_valid": reference,
-            "in_domain": int(np.count_nonzero(valid & air["inside"])),
+            "in_domain": int(np.count_nonzero(valid & air["inside"] & ~failure)),
             "evaluable": count,
             "out_of_domain": int(np.count_nonzero(out_of_domain)),
             "non_finite_prediction": int(np.count_nonzero(non_finite)),
+            "evaluation_failure": int(np.count_nonzero(evaluation_failure)),
+            "other_failure": int(
+                reference - count - int(np.count_nonzero(out_of_domain))
+                - int(np.count_nonzero(non_finite))
+                - int(np.count_nonzero(evaluation_failure))
+            ),
             "coverage": (count / reference) if reference else None,
             "rmse": rmse,
             "mae": mae,
@@ -380,9 +459,17 @@ def evaluate_batch(
         "reference_valid": total_reference,
         "evaluable": total_evaluable,
         "coverage": coverage,
-        "out_of_domain_total": int(np.count_nonzero(~air["inside"])),
+        "out_of_domain_total": int(sum(
+            values["out_of_domain"] for values in fields.values()
+        )),
         "non_finite_total": int(sum(
             values["non_finite_prediction"] for values in fields.values()
+        )),
+        "evaluation_failure_total": int(sum(
+            values["evaluation_failure"] for values in fields.values()
+        )),
+        "other_failure_total": int(sum(
+            values["other_failure"] for values in fields.values()
         )),
         "fields": fields,
     }
@@ -397,7 +484,9 @@ def evaluate_batch(
     if contact["evaluable"]:
         metrics.update({
             "contact_violation_mean": contact["violation_mean"],
+            "contact_violation_mae": contact["violation_mae"],
             "contact_violation_rmse": contact["violation_rmse"],
+            "contact_violation_p95": contact["violation_p95"],
             "contact_violation_max": contact["violation_max"],
             "contact_violation_coverage": contact["coverage"],
             "contact_evaluable_coverage": contact["evaluable_coverage"],
@@ -423,7 +512,11 @@ def evaluate_batch(
         "contact_note": (
             "the contact reference is the measured interval [low, up]; no "
             "midpoint truth is constructed.  Predicted R_c uses the model's own "
-            "contact network at the label time."
+            "contact network at the label time.  violation_mean/mae are mm-free "
+            "normalized values; *_mm fields are millimetres.  coverage is the "
+            "legacy fraction inside the interval; evaluable_coverage is the "
+            "fraction with a finite prediction.  below/inside/above partition "
+            "the evaluable frames."
         ),
     }
     report["selection"] = selection_from_report(report, settings)
@@ -710,6 +803,10 @@ def per_row_payload(report: Mapping[str, Any]) -> dict[str, np.ndarray]:
 
 
 __all__ = [
+    "EVALUATION_PROTOCOLS",
+    "EVALUATION_PROTOCOL_FIXED_BUDGET",
+    "EVALUATION_PROTOCOL_SELECTED",
+    "EVALUATION_RULE_VERSION",
     "EvaluationSettings",
     "aggregate_reports",
     "evaluate_batch",
