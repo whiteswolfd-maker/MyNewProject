@@ -1,0 +1,26 @@
+# Diagnostic-only contact-objective rebalance.
+#
+# This config keeps the existing R50 split, validation points, architecture,
+# physics, initial target, loops and seed.  It changes only the two diagnosed
+# objective problems:
+#   1. contact interval residuals are measured in 0.1 mm contact cells
+#      (interval_width) rather than in the 106.5 mm separation radius;
+#   2. the base contact-data weight is raised so that, after the inherited
+#      lambda_data 0.3 late factor, the contact-data gradient is not below the
+#      contact-IC gradient.  The initial theoretical Rc0 target is deliberately
+#      NOT changed (known design inconsistency).
+#
+# It is a separate diagnostic output root; it is not a formal matrix config.
+inherits: r50_controlled.yaml
+
+contact_air:
+  training:
+    contact_normalization: interval_width
+    # interval_width increases the same-prediction gradient by ~1e6; this
+    # small base weight keeps the loss O(1e-3) while making late data/IC
+    # gradient ratio ~2.4 (measured at the old last.pt) instead of ~1.1.
+    contact_data_weight: 2.0e-6
+    contact_loss_shape: quadratic
+
+  experiments:
+    output_root: outputs/contact_air_experiments_cellscale
