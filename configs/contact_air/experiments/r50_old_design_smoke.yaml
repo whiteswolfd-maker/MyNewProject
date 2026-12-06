@@ -1,0 +1,13 @@
+# Two-loop engineering smoke for the old-design three-mode path.
+# It is not a result: it only checks that data_only/no_pde/full train, save
+# and report without changing the old architecture/loss/sampling recipe.
+inherits: r50_old_design_matrix.yaml
+
+contact_air:
+  training:
+    loops: 2
+    n_schedule: 2
+
+  experiments:
+    output_root: outputs/contact_air_old_design_smoke
+    train_seeds: [20261211]

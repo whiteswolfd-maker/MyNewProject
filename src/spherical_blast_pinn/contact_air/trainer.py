@@ -73,7 +73,7 @@ class TrainingError(RuntimeError):
 
 #: The three controlled experiment modes.  ``full`` is the existing physical
 #: model and is also the default for every unchanged code path.
-EXPERIMENT_MODES = ("supervised", "no_pde", "full")
+EXPERIMENT_MODES = ("supervised", "no_pde", "full", "data_only")
 
 
 @dataclass(frozen=True)
@@ -98,8 +98,26 @@ class TermPlan:
     contact_data: bool = True
 
     def __post_init__(self) -> None:
-        if self.name not in ("full", "no_pde", "supervised", "custom"):
+        if self.name not in ("full", "no_pde", "supervised", "data_only", "custom"):
             raise TrainingError(f"unknown term plan {self.name!r}")
+        if self.name == "data_only":
+            # The ordinary-network control keeps only the two data terms.
+            # It is intentionally not allowed to compute PDE, interface, IC
+            # or shock-RH losses; otherwise it would not be the old DataNN
+            # ablation.
+            if not self.data or not self.contact_data:
+                raise TrainingError(
+                    "data_only must keep air data and contact data"
+                )
+            if (
+                self.pde or self.interface or self.air_ic or self.right
+                or self.contact_ic
+            ):
+                raise TrainingError(
+                    "data_only must disable PDE, interface, air IC, right "
+                    "boundary and contact IC"
+                )
+            return
         if self.contact_ic is not True or self.contact_data is not True:
             raise TrainingError(
                 "contact initial/data supervision is common to every experiment "
@@ -120,6 +138,11 @@ class TermPlan:
             return cls(name="no_pde", pde=False)
         if value == "supervised":
             return cls(name="supervised", pde=False, interface=False)
+        if value == "data_only":
+            return cls(
+                name="data_only", pde=False, interface=False, air_ic=False,
+                right=False, data=True, contact_ic=False, contact_data=True,
+            )
         raise TrainingError(
             f"experiment mode must be one of {EXPERIMENT_MODES}, got {value!r}"
         )
@@ -508,11 +531,8 @@ class AlternatingTrainer:
         self.term_plan = TermPlan.for_mode("full") if term_plan is None else term_plan
         if not isinstance(self.term_plan, TermPlan):
             raise TrainingError("term_plan must be a TermPlan")
-        if config.training_mode == "joint" and self.term_plan.name != "full":
-            raise TrainingError(
-                "the controlled experiment modes are implemented for the "
-                "alternating trainer only; joint training keeps the full plan"
-            )
+        # Joint training now honours the term plan in _joint_terms; the old
+        # design is joint and needs the data_only/no_pde/full plans.
         self.sampling_streams = sampling_streams
         if sampling_streams is not None and not isinstance(
             sampling_streams, SamplingStreams
@@ -1010,8 +1030,18 @@ class AlternatingTrainer:
         closure = self._closures[case.case_id]
         scales = self._scales[case.case_id]
         zero = TermResult(total=torch.zeros((), dtype=torch.float64))
+        plan = self.term_plan
+        # ``physics_terms='data_only'`` is the legacy full-label DataNN path.
+        # In experiment mode the same behavior is represented by the
+        # ``data_only`` TermPlan.  The joint path must honour both.
+        legacy_data_only = self.config.physics_terms == "data_only"
+        use_pde = False if legacy_data_only else bool(plan.pde)
+        use_interface = False if legacy_data_only else bool(plan.interface)
+        use_right = False if legacy_data_only else bool(plan.right)
+        use_data = True if legacy_data_only else bool(plan.data)
+        use_contact_data = bool(plan.contact_data)
 
-        if batch.t_data.numel():
+        if use_data and batch.t_data.numel():
             r0d, rsd, dsd = self._contact_inputs(case, batch.t_data)
             c_data = self.contact_net(
                 batch.t_data.reshape(-1, 1), r0d, rsd, dsd, closure,
@@ -1024,33 +1054,31 @@ class AlternatingTrainer:
         else:
             data = zero
 
-        if self.config.physics_terms == "data_only":
-            # Controlled ablation: the same AirNet/ContactNet, the same data
-            # coordinates and the same contact supervision, but no PDE,
-            # interface or shock-RH term.  The data weight is fixed at 1.0
-            # because there is no PDE-data schedule to balance.
-            flow = combine_air(
-                pde=zero, ic=zero, interface=zero, right=zero, data=data,
-                lambda_pde=0.0, lambda_data=1.0,
-            )
-        else:
+        pde = zero
+        interface = zero
+        right = zero
+        if use_pde or use_interface or use_right:
             r0, rs, ds = self._contact_inputs(case, batch.t_pde)
-            c_fields = self.contact_net(
-                batch.t_pde.reshape(-1, 1), r0, rs, ds, closure,
-                time_input=case.time_input, create_graph=False,
-            )
-            c_fields = _detach_contact(c_fields)
-            geometry = build_geometry(
-                c_fields.radius, c_fields.speed, rs, ds, batch.zeta_pde.reshape(-1, 1)
-            )
-            fields, derivatives = air_fields_with_derivatives(
-                self.air_net, batch.zeta_pde, batch.t_pde, r0, scales,
-                create_graph=True, time_input=case.time_input,
-            )
-            pde = pde_loss(
-                fields=fields, derivatives=derivatives, geometry=geometry, case=case
-            )
-            if batch.t_pde.numel():
+            c_fields = None
+            if use_pde or use_interface:
+                c_fields = _detach_contact(self.contact_net(
+                    batch.t_pde.reshape(-1, 1), r0, rs, ds, closure,
+                    time_input=case.time_input, create_graph=False,
+                ))
+            if use_pde:
+                geometry = build_geometry(
+                    c_fields.radius, c_fields.speed, rs, ds,
+                    batch.zeta_pde.reshape(-1, 1),
+                )
+                fields, derivatives = air_fields_with_derivatives(
+                    self.air_net, batch.zeta_pde, batch.t_pde, r0, scales,
+                    create_graph=True, time_input=case.time_input,
+                )
+                pde = pde_loss(
+                    fields=fields, derivatives=derivatives,
+                    geometry=geometry, case=case,
+                )
+            if use_interface and batch.t_pde.numel():
                 air0 = self.air_net(
                     torch.zeros_like(batch.t_pde).reshape(-1, 1),
                     batch.t_pde.reshape(-1, 1), r0.reshape(-1, 1), scales,
@@ -1059,15 +1087,20 @@ class AlternatingTrainer:
                 interface = interface_loss(
                     air_at_contact=air0, contact=c_fields, case=case
                 )
-            else:
-                interface = zero
-            right = right_loss(net=self.air_net, batch=batch, case=case, scales=scales)
-            flow = combine_air(
-                pde=pde, ic=zero, interface=interface, right=right, data=data,
-                lambda_pde=lambda_pde, lambda_data=lambda_data,
-            )
+            if use_right:
+                right = right_loss(
+                    net=self.air_net, batch=batch, case=case, scales=scales
+                )
+        flow = combine_air(
+            pde=pde, ic=zero, interface=interface, right=right, data=data,
+            lambda_pde=(0.0 if not use_pde else lambda_pde),
+            lambda_data=(
+                1.0 if (legacy_data_only or plan.name == "data_only")
+                else lambda_data
+            ),
+        )
 
-        if batch.t_contact.numel():
+        if use_contact_data and batch.t_contact.numel():
             r0c, rsc, dsc = self._contact_inputs(case, batch.t_contact)
             c_contact = self.contact_net(
                 batch.t_contact.reshape(-1, 1), r0c, rsc, dsc, closure,
@@ -1102,7 +1135,11 @@ class AlternatingTrainer:
             self.loop, self.config.n_schedule
         )
         effective_pde, effective_data = (
-            (0.0, 1.0) if self.config.physics_terms == "data_only"
+            (0.0, 1.0)
+            if (
+                self.config.physics_terms == "data_only"
+                or self.term_plan.name == "data_only"
+            )
             else (lambda_pde, lambda_data)
         )
         self.opt_contact.zero_grad(set_to_none=True)

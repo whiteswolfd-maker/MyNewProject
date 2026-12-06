@@ -86,6 +86,11 @@ _MODE_DESCRIPTIONS = {
         "full model, with only the two PDE targets removed"
     ),
     "full": "the complete existing physical model",
+    "data_only": (
+        "ordinary-network control: air data and contact data only; no PDE, "
+        "interface, initial-condition or shock-RH loss.  It still uses the "
+        "same architecture and data geometry"
+    ),
 }
 
 
@@ -484,11 +489,14 @@ def command_plan_experiments(args) -> int:
 def _require_alternating(section: Mapping[str, Any]) -> None:
     training = dict(section.get("training", {}) or {})
     mode = str(training.get("training_mode", "alternating"))
-    if mode != "alternating":
+    allow_joint = bool(
+        (dict(section.get("experiments", {}) or {})).get("allow_joint", False)
+    )
+    if mode != "alternating" and not allow_joint:
         raise ExperimentCommandError(
             f"controlled experiments require training_mode='alternating' "
-            f"(current {mode!r}); the joint trainer is a different optimization "
-            "path and is not part of this comparison"
+            f"(current {mode!r}); set experiments.allow_joint=true only for "
+            "the explicit old-design joint branch"
         )
 
 
