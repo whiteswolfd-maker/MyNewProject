@@ -74,19 +74,10 @@ class ExperimentTrainer(AlternatingTrainer):
                 raise TrainingError(
                     f"validation sample {sample.case_id!r} has no case object"
                 )
-            shock_fn = None
-            if self.shock_net is not None:
-                shock_fn = (
-                    lambda t, _case=case: self._shock_fields(
-                        _case, t, detach_parameters=True
-                    )
-                )
             report = evaluate_batch(
                 case, sample.batch, self.contact_net, self.air_net,
                 settings=self.evaluation_settings,
                 include_pde=False,
-                shock_fn=shock_fn,
-                time_input=self._time_input(case),
             )
             # Per-row arrays are for the independent test report; the
             # validation loop only needs aggregates and must stay JSON-clean.
