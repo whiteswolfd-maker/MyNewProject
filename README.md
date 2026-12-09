@@ -677,3 +677,90 @@ manifest，不能把 `--allow-code-change` 当作正式训练许可。
 `configs/contact_air/experiments/r50_smoke.yaml` 是小网络 2-loop 工程检查，不是
 精度结果。`scripts/run_contact_air_experiment_pipeline.py` 只是按顺序调用上述
 CLI 的薄编排，不实现物理、划分或训练。
+
+## 13. 自主激波模式（2026-12）
+
+新增的增量模式把外传激波面变成网络输出，而不是预测时读取的测量轨迹：
+
+```text
+ContactNet: (t, R0) -> R_c            bounded_rs: R_c = R0 + (R_s-R0)*sigmoid(a_c)
+AirNet:     (zeta,t,R0) -> rho,u,p    流场分支
+ShockNet:   (t, R0) -> R_s, D_s       激波分支（独立的两个 MLP：偏移 + Mach）
+```
+
+`ShockNet` 的参数化保证 `R_s > R0`、`D_s > c_inf`、`D_s = dR_s/dt`，
+用固定 Gauss-Legendre 积分和 `M=1+softplus(a)`；初始位置是软约束的
+可学习偏移，不是硬编码的理论值。训练改为三阶段交替：空气 → 接触 →
+激波，三个持久 Adam；激波阶段的四项损失为 IC、位置数据、RH、PDE。
+训练几何始终使用**预测**轨迹；测得的 `R_s` 只作为训练/验证标签和诊断。
+
+新命令：
+
+```text
+train --config configs/contact_air/autonomous_r50.yaml ...
+predict-autonomous  无目标轨迹/空气场/接触标签的预测
+evaluate-autonomous 独立评价（参考缓存可选；不改变预测）
+```
+
+检查点：自主模式 version 6（三网络 + 三优化器 + 激波任务身份），旧的
+version 5 条件模式仍保留；两者不能互相静默加载。训练只从训练子集帧
+抽取激波位置标签，验证/测试标签只在评价时读取。
+
+完整设计、公式、命令和本次 R50 工程结果见
+[docs/autonomous_shock_model_zh.md](docs/autonomous_shock_model_zh.md)。
+该模式目前只做 R50 单算例 smoke，不是正式矩阵、未见工况泛化或精度达标
+声明；旧的受控实验矩阵没有自动切换到自主模式。
+
+### 旧模式 + 独立激波分支（2026-12-08）
+
+按“除激波训练外都用旧模式”的要求，另有解耦变体：
+
+- 空气/接触面完全按旧 `joint` 配方训练（ContactNet 100×6 Chebyshev-30、
+  AirNet 64×10、similarity 固定窗口、charge_radius、cw=1.0、6600 loops），
+  使用测得 `R_s`；
+- ShockNet 在同一旧 70/15/15 划分、同一固定时间窗、同一测得轨迹上**单独**
+  训练（Cheb-30 128×6，位置数据 + 软 IC），不改变旧网络；
+- 推理时把预测 `R_s/D_s` 送入旧 ContactNet/AirNet。
+
+R50 结果：旧模式复现 contact full `1.166 mm`、val `3.177 mm`、test
+`3.990 mm`，air rho/u/p `0.02182/0.00430/0.000741`；独立激波全段
+`0.677 mm`（val `1.239 mm`、test `0.500 mm`）；组合后 contact full
+`1.167 mm`、air rho/u/p `0.02136/0.00408/0.000680`、激波 `0.795 mm`。
+旧接触/空气误差基本不变，激波从“测得输入”变成约 1 mm 的自主预测。
+
+配置 `configs/contact_air/old_mode_plus_shock.yaml`，推理包
+`outputs/old_mode_plus_shock/combined.pt`。这是解耦兼容变体，不是三阶段
+联合训练；`combined.pt` 只用于推理，不用于续训。详见
+[docs/autonomous_shock_model_zh.md](docs/autonomous_shock_model_zh.md) §11。
+
+### 旧模式内统一三损失（2026-12-09 最终方案）
+
+按“旧训练策略 + 三个损失一起训练”的要求，配置
+`configs/contact_air/old_mode_integrated_shock.yaml`：
+
+```text
+一个 loop、一次 backward：
+L = L_air + L_contact + L_shock
+→ opt_air.step() → opt_contact.step() → opt_shock.step()
+```
+
+- `L_air`、`L_contact` 保持旧 joint 的项和权重，但几何使用**预测** `R_s`；
+  这两项里对 `R_s` 做 detach，因此空气/接触损失不会更新 ShockNet——这是
+  旧规则“空气损失不更新 ContactNet”的对称做法。
+- `L_shock` 的 RH/PDE 不 detach AirNet/ContactNet，所以激波损失会反过来
+  训练空气和接触网络；激波项仍由 IC、位置数据、RH、PDE 四部分组成。
+- 测得的 `R_s` 只作为 `L_shock` 的位置标签和验证/评价参考，训练几何使用
+  预测值。
+- 三个优化器都从同一次 backward 更新；step 的书写顺序不影响数学结果。
+
+最终选中的 R50 6600-loop 配置是
+`configs/contact_air/old_mode_integrated_shock_data.yaml`（`n_data=1024`）：
+激波全段 `0.881 mm`（max 4.78 mm，val 1.12 mm），接触面全段平均
+`0.941 mm`（val 2.17 mm、test 2.38 mm，均优于旧模式），空气 rho/u/p
+`0.01742/0.00462/0.000940`，RH `0.0062/0.0101/0.0129`，PDE
+`0.0755/0.0689/0.0087`；`R_s0=0.10967`、`min(R_s-R_c)=10.4 mm`。
+接触和激波都优于基线 `n_data=512` 版本；空气 u 已接近旧组合，p 略差。
+训练几何全部使用预测 `R_s`，测得轨迹只作标签/评价。
+
+设计与结果见
+[docs/autonomous_shock_model_zh.md](docs/autonomous_shock_model_zh.md) §12。

@@ -39,6 +39,7 @@ SAMPLING_STREAM_OFFSETS: dict[str, int] = {
     "right": 103,
     "data": 104,
     "contact": 105,
+    "shock": 106,
 }
 
 
@@ -56,6 +57,7 @@ class SamplingStreams:
     right: Any
     data: Any
     contact: Any
+    shock: Any = None
     seed: int | None = None
 
     @classmethod
@@ -73,6 +75,7 @@ class SamplingStreams:
             right=make(SAMPLING_STREAM_OFFSETS["right"]),
             data=make(SAMPLING_STREAM_OFFSETS["data"]),
             contact=make(SAMPLING_STREAM_OFFSETS["contact"]),
+            shock=make(SAMPLING_STREAM_OFFSETS["shock"]),
             seed=int(seed),
         )
 
@@ -83,6 +86,7 @@ class SamplingStreams:
             "right": self.right,
             "data": self.data,
             "contact": self.contact,
+            "shock": self.shock,
         }
 
     def state_dict(self) -> dict[str, Any]:
@@ -99,14 +103,26 @@ class SamplingStreams:
     def load_state_dict(self, payload: Any) -> None:
         if not isinstance(payload, dict) or payload.get("kind") != "sampling_streams":
             raise SamplingError("checkpoint sampling-stream state is malformed")
-        if payload.get("offsets") != SAMPLING_STREAM_OFFSETS:
-            raise SamplingError(
-                "checkpoint sampling-stream offsets differ from the current "
-                "implementation; refusing to resume"
-            )
+        saved_offsets = payload.get("offsets")
+        legacy_offsets = {
+            name: value for name, value in SAMPLING_STREAM_OFFSETS.items()
+            if name != "shock"
+        }
+        if saved_offsets != SAMPLING_STREAM_OFFSETS:
+            if saved_offsets != legacy_offsets:
+                raise SamplingError(
+                    "checkpoint sampling-stream offsets differ from the current "
+                    "implementation; refusing to resume"
+                )
+            # A pre-autonomous checkpoint has no shock-label stream.  The
+            # shock generator stays at its seeded initial state; this is an
+            # explicit legacy interpretation, not a hidden default for a
+            # version-6 autonomous checkpoint.
         states = payload.get("states", {})
         for name, generator in self._generators().items():
             if name not in states:
+                if saved_offsets == legacy_offsets and name == "shock":
+                    continue
                 raise SamplingError(
                     f"checkpoint sampling-stream state has no {name!r} generator"
                 )
@@ -137,6 +153,10 @@ class CaseBatch:
     #: batch.  They are metadata for access accounting; no loss uses them.
     data_row_index: Any = None
     contact_row_index: Any = None
+    #: Shock-position supervision times and their cache-global frame indices.
+    #: Only training-subset frames are eligible; held-out frames never enter.
+    t_shock_data: Any = None
+    shock_row_index: Any = None
 
     @property
     def n_pde(self) -> int:
@@ -151,6 +171,7 @@ def sample_case_batch(
     n_right: int,
     n_data: int,
     n_contact: int,
+    n_shock_data: int = 0,
     generator=None,
     streams: SamplingStreams | None = None,
     zeta_floor: float = 1.0e-4,
@@ -167,14 +188,19 @@ def sample_case_batch(
     case.shock.require_interval(t0, t_end)
     if t_end <= t0:
         raise SamplingError(f"case {case.case_id!r}: t_end must be after t0")
+    # Sampling filters that consult the reference trajectory use the
+    # training-only interpolation when the case is a training frame subset.
+    reference_shock = getattr(case, "shock_supervision", None) or case.shock
 
     if streams is None:
         gen_pde = gen_ic = gen_right = gen_data = gen_contact = generator
+        gen_shock = generator
     else:
         gen_pde, gen_ic = streams.pde, streams.ic
         gen_right, gen_data, gen_contact = (
             streams.right, streams.data, streams.contact
         )
+        gen_shock = streams.shock if streams.shock is not None else generator
 
     def _window(value, name: str) -> tuple[float, float]:
         if value is None:
@@ -228,7 +254,7 @@ def sample_case_batch(
         candidate = uniform_t(
             max(int(n_right) - collected, 1), gen=gen_right
         ).detach().numpy()
-        speed = np.asarray(case.shock.derivative(candidate), dtype=np.float64)
+        speed = np.asarray(reference_shock.derivative(candidate), dtype=np.float64)
         keep = candidate[speed > c_inf]
         if keep.size:
             right_parts.append(keep)
@@ -271,7 +297,7 @@ def sample_case_batch(
         in_window = (
             (contact_times >= contact_lo)
             & (contact_times <= contact_hi)
-            & np.asarray([case.shock.has_slope(float(t)) for t in contact_times])
+            & np.asarray([reference_shock.has_slope(float(t)) for t in contact_times])
         )
         contact_indices = contact_indices[in_window]
     contact_reference = None
@@ -306,6 +332,68 @@ def sample_case_batch(
         low_contact = torch.zeros(0, dtype=torch.float64)
         up_contact = torch.zeros(0, dtype=torch.float64)
 
+    # Shock-position supervision: frame times of THIS case view, which for a
+    # training subset are only training frames.  A held-out validation/test
+    # subset contains different frame times, so the split remains enforced.
+    shock_rows = np.zeros(0, dtype=np.int64)
+    if int(n_shock_data) > 0:
+        local = case.contact.indices()
+        origin = (
+            np.arange(case.contact.times.size, dtype=np.int64)
+            if case.contact.origin_index is None
+            else np.asarray(case.contact.origin_index, dtype=np.int64)
+        )
+        if origin.size != case.contact.times.size:
+            raise SamplingError(
+                "contact origin_index must have one entry per contact frame"
+            )
+        if origin.size and (
+            origin.min() < 0 or origin.max() >= case.shock.valid.size
+        ):
+            raise SamplingError(
+                "contact origin_index points outside the shock trajectory table"
+            )
+        # Training-time interpolation must not borrow a held-out neighbour.
+        # subset_frames() supplies a supervision trajectory built only from
+        # that view's frames; fall back to the full measured trajectory for
+        # full cases and evaluation views.
+        reference = getattr(case, "shock_supervision", None) or case.shock
+        if local.size:
+            times_local = np.asarray(case.contact.times[local], dtype=np.float64)
+            slope_local = np.asarray([
+                reference.has_slope(float(value)) for value in times_local
+            ], dtype=bool)
+            usable = local[
+                (times_local >= t0 - 1.0e-15)
+                & (times_local <= t_end + 1.0e-15)
+                & slope_local
+            ]
+        else:
+            usable = np.zeros(0, dtype=np.int64)
+        if usable.size == 0:
+            raise SamplingError(
+                f"case {case.case_id!r}: no training frame carries a valid shock "
+                "position label; autonomous shock training cannot run"
+            )
+        if usable.size <= int(n_shock_data):
+            chosen = usable
+        else:
+            order = torch.randperm(
+                usable.size, generator=gen_shock
+            ).cpu().numpy()
+            chosen = usable[order[: int(n_shock_data)]]
+        first = int(usable[0])
+        if first not in set(int(value) for value in chosen):
+            chosen = np.unique(
+                np.concatenate([chosen, np.asarray([first], dtype=chosen.dtype)])
+            )
+        t_shock_data = torch.as_tensor(
+            case.contact.times[chosen], dtype=torch.float64
+        )
+        shock_rows = np.asarray(origin[chosen], dtype=np.int64)
+    else:
+        t_shock_data = torch.zeros(0, dtype=torch.float64)
+
     return CaseBatch(
         case_id=case.case_id,
         t_pde=t_pde, zeta_pde=zeta_pde,
@@ -318,6 +406,8 @@ def sample_case_batch(
         contact_reference=contact_reference,
         data_row_index=data_rows,
         contact_row_index=contact_rows,
+        t_shock_data=t_shock_data,
+        shock_row_index=shock_rows,
     )
 
 

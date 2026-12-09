@@ -34,6 +34,7 @@ from .losses import (
     air_ic_loss,
     combine_air,
     combine_contact,
+    combine_shock,
     contact_data_loss,
     contact_ic_loss,
     contact_point_loss,
@@ -46,6 +47,8 @@ from .losses import (
     pde_loss,
     right_loss,
     schedule_weights,
+    shock_data_loss,
+    shock_ic_loss,
 )
 from .mapping import build_geometry
 from .models import (
@@ -55,6 +58,9 @@ from .models import (
     ContactNet,
     JWLClosure,
     Scales,
+    ShockFields,
+    ShockNet,
+    TimeInput,
     air_fields_with_derivatives,
     closure_from_precursor,
     scales_from_precursor,
@@ -244,8 +250,17 @@ class TrainConfig:
     n_right: int = 128
     n_data: int = 128
     n_contact: int = 128
+    n_shock_data: int = 0
     loops: int = 2000
     learning_rate: float = 1.0e-4
+    shock_learning_rate: float | None = None
+    autonomous_shock: bool = False
+    shock_ic_weight: float = 1.0
+    shock_data_weight: float = 1.0
+    shock_rh_weight: float = 1.0
+    shock_pde_weight: float = 1.0
+    shock_initial_decay_factor: float = 1.0
+    time_input_window_s: float | None = None
     n_schedule: int = 2000
     log_every: int = 50
     checkpoint_every: int = 100
@@ -267,13 +282,33 @@ class TrainConfig:
     physics_terms: str = "full"
 
     def __post_init__(self) -> None:
-        for name in ("n_pde", "n_ic", "n_right", "n_data", "n_contact"):
+        for name in (
+            "n_pde", "n_ic", "n_right", "n_data", "n_contact", "n_shock_data",
+        ):
             if int(getattr(self, name)) < 0:
                 raise TrainingError(f"{name} must be non-negative")
         if self.loops < 0:
             raise TrainingError("loops must be non-negative")
         if self.learning_rate <= 0.0:
             raise TrainingError("learning_rate must be positive")
+        if self.shock_learning_rate is not None:
+            if not math.isfinite(float(self.shock_learning_rate)) or float(
+                self.shock_learning_rate
+            ) <= 0.0:
+                raise TrainingError("shock_learning_rate must be finite and positive")
+        for name in (
+            "shock_ic_weight", "shock_data_weight",
+            "shock_rh_weight", "shock_pde_weight",
+            "shock_initial_decay_factor",
+        ):
+            value = float(getattr(self, name))
+            if not math.isfinite(value) or value < 0.0:
+                raise TrainingError(f"{name} must be finite and non-negative")
+        if self.autonomous_shock and int(self.n_pde) <= 0:
+            raise TrainingError(
+                "autonomous_shock needs n_pde > 0: the shock stage differentiates "
+                "the mapped PDE through the predicted geometry"
+            )
         if self.n_schedule <= 0:
             raise TrainingError("n_schedule must be positive")
         if not math.isfinite(float(self.validation_holdout_fraction)) or not (
@@ -333,6 +368,26 @@ class TrainConfig:
                 "physics_terms='data_only' is implemented only for "
                 "training_mode='joint'"
             )
+        if self.autonomous_shock and self.training_mode not in (
+            "alternating", "joint",
+        ):
+            raise TrainingError(
+                "autonomous_shock is implemented in the three-stage "
+                "alternating trainer ('alternating') and as an additional "
+                "ShockNet update after the old joint air/contact update "
+                "('joint'); no other training mode exists"
+            )
+        if self.autonomous_shock and int(self.n_shock_data) <= 0:
+            raise TrainingError(
+                "autonomous_shock needs a positive n_shock_data budget: the "
+                "shock position data term cannot be silently empty"
+            )
+        if self.time_input_window_s is not None:
+            value = float(self.time_input_window_s)
+            if not math.isfinite(value) or value <= 0.0:
+                raise TrainingError(
+                    "time_input_window_s must be finite and positive"
+                )
 
 
 def describe_matches(saved: Mapping[str, Any] | None, current: Mapping[str, Any]) -> bool:
@@ -424,6 +479,7 @@ class AlternatingTrainer:
         air_net: AirNet,
         config: TrainConfig,
         output_dir: Path | str,
+        shock_net: ShockNet | None = None,
         external_validation_cases: Sequence[CaseData] = (),
         fixed_validation: Sequence[ValidationSample] | None = None,
         term_plan: TermPlan | None = None,
@@ -433,6 +489,11 @@ class AlternatingTrainer:
     ) -> None:
         if not cases:
             raise TrainingError("at least one training case is required")
+        if bool(config.autonomous_shock) != (shock_net is not None):
+            raise TrainingError(
+                "autonomous_shock=True requires a ShockNet and autonomous_shock="
+                "False forbids one; the checkpoint must not silently change task"
+            )
         for case in cases:
             # Generic leakage guard driven by the explicit role.  There is no
             # fixed-radius rule: whichever case is configured as test is
@@ -512,6 +573,15 @@ class AlternatingTrainer:
         validation_cases.extend(external)
         self.cases = train_cases
         self.validation_cases = validation_cases
+        if bool(config.autonomous_shock) and int(config.n_shock_data) < len(
+            train_cases
+        ):
+            raise TrainingError(
+                "autonomous_shock needs at least one shock-position sample per "
+                f"training case: n_shock_data={int(config.n_shock_data)} but "
+                f"{len(train_cases)} training cases would leave a case with an "
+                "empty shock_data term"
+            )
         self.contact_net = contact_net
         self.air_net = air_net
         self.config = config
@@ -523,10 +593,24 @@ class AlternatingTrainer:
         self.opt_air = torch.optim.Adam(
             self.air_net.parameters(), lr=float(config.learning_rate)
         )
+        self.shock_net = shock_net
+        if shock_net is not None:
+            shock_lr = (
+                float(config.learning_rate)
+                if config.shock_learning_rate is None
+                else float(config.shock_learning_rate)
+            )
+            self.opt_shock = torch.optim.Adam(
+                self.shock_net.parameters(), lr=shock_lr
+            )
+        else:
+            self.opt_shock = None
         self.generator = torch.Generator().manual_seed(int(config.seed))
         seed_everything(config.seed)
         self.loop = 0
-        self.stage_state = "alternating"
+        self.stage_state = (
+            "joint" if config.training_mode == "joint" else "alternating"
+        )
         self.history = TrainingHistory()
         self.term_plan = TermPlan.for_mode("full") if term_plan is None else term_plan
         if not isinstance(self.term_plan, TermPlan):
@@ -544,6 +628,9 @@ class AlternatingTrainer:
         self.on_validation = None
         self.last_air_update_status = "applied"
         self.last_contact_update_status = "applied"
+        self.last_shock_update_status = "applied"
+        self.last_shock_terms: list[dict[str, Any]] = []
+        self.last_shock_weights: dict[str, float] = {}
         if fixed_validation is not None:
             fixed_ids = [sample.case_id for sample in fixed_validation]
             expected_ids = [case.case_id for case in validation_cases]
@@ -588,6 +675,7 @@ class AlternatingTrainer:
             "right": split_counts(cfg.n_right, n),
             "data": split_counts(cfg.n_data, n),
             "contact": split_counts(cfg.n_contact, n),
+            "shock": split_counts(cfg.n_shock_data, n),
         }
         result = []
         for index, case in enumerate(self.cases):
@@ -596,6 +684,7 @@ class AlternatingTrainer:
                 n_pde=counts["pde"][index], n_ic=counts["ic"][index],
                 n_right=counts["right"][index], n_data=counts["data"][index],
                 n_contact=counts["contact"][index],
+                n_shock_data=counts["shock"][index],
                 generator=self.generator if generator is None else generator,
                 streams=self.sampling_streams,
                 pde_time_range=pde_time_range,
@@ -614,16 +703,107 @@ class AlternatingTrainer:
                 case, n_pde=0, n_ic=0, n_right=0,
                 n_data=int(self.config.validation_data_points),
                 n_contact=int(self.config.validation_contact_points),
+                n_shock_data=0,
                 generator=generator,
             )
             samples.append(ValidationSample(case_id=case.case_id, batch=batch))
         return samples
 
+    def _time_input(self, case: CaseData):
+        """Per-case time normalization, optionally a fixed physical window.
+
+        ``TrainConfig.time_input_window_s`` makes the similarity normalization
+        independent of the training subset or prediction query range.  Legacy
+        mode ignores the object entirely.
+        """
+        window = self.config.time_input_window_s
+        if window is not None:
+            return TimeInput(
+                float(case.t0), float(case.time_scale), window=float(window)
+            )
+        return case.time_input
+
+    @staticmethod
+    def _c_inf(case: CaseData) -> float:
+        return math.sqrt(
+            float(case.gamma_air) * float(case.ambient_pressure)
+            / float(case.ambient_density)
+        )
+
+    def _shock_fields(
+        self, case: CaseData, t: torch.Tensor, *, detach_parameters: bool,
+    ) -> ShockFields:
+        """Predicted ``R_s``/``D_s`` or the measured legacy trajectory.
+
+        With a ShockNet this always uses the predicted branch.  In the air and
+        contact stages the branch weights are frozen (``detach_parameters``),
+        but the time dependence stays live; in the shock stage the weights are
+        live.  Without a ShockNet the measured PCHIP trajectory is returned in
+        the same dataclass so the callers share one code path.
+        """
+        t_flat = t.reshape(-1)
+        if self.shock_net is None:
+            measured_r, measured_d = case.shock_tensors(t_flat)
+            return ShockFields(
+                radius=measured_r.reshape(-1, 1),
+                speed=measured_d.reshape(-1, 1),
+                mach=measured_d.reshape(-1, 1) / self._c_inf(case),
+            )
+        r0 = _full(case.charge_radius_m, t_flat).reshape(-1, 1)
+        time_input = self._time_input(case)
+        # ``legacy`` ignores TimeInput; ``similarity`` uses the same per-case
+        # origin/scale as AirNet, so the shock branch cannot invent its own
+        # physical clock.
+        if self.shock_net.time_input_mode == "legacy":
+            time_input = None
+        c_inf = self._c_inf(case)
+        factor = float(self.config.shock_initial_decay_factor)
+        return self.shock_net(
+            t_flat.reshape(-1, 1), r0,
+            t0=float(case.t0), c_inf=c_inf,
+            time_input=time_input, detach_parameters=detach_parameters,
+            mach_initial=(
+                float(case.precursor["D_s_sep"]) / c_inf if factor > 0.0 else None
+            ),
+            decay_time=(factor * float(case.time_scale) if factor > 0.0 else None),
+        )
+
     def _contact_inputs(self, case: CaseData, t: torch.Tensor):
+        """Legacy measured-trajectory inputs (used only without ShockNet)."""
         t_flat = t.reshape(-1)
         r0 = _full(case.charge_radius_m, t_flat).reshape(-1, 1)
         rs, ds = case.shock_tensors(t_flat)
         return r0, rs.reshape(-1, 1), ds.reshape(-1, 1)
+
+    def _joint_boundary_inputs(self, case: CaseData, t: torch.Tensor):
+        """Boundary inputs for the old joint air/contact terms.
+
+        The predicted shock defines the geometry, but its parameters are
+        detached here: an air/contact loss must not update ShockNet.  This is
+        the direct analogue of the old rule that an air loss does not update
+        ContactNet.  ShockNet is trained by the separate L_shock term.
+        """
+        if self.shock_net is None:
+            return self._contact_inputs(case, t)
+        r0, rs, ds, _ = self._boundary_inputs(
+            case, t, detach_parameters=True
+        )
+        return r0, rs.detach(), ds.detach()
+
+    def _boundary_inputs(
+        self, case: CaseData, t: torch.Tensor, *, detach_parameters: bool,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, ShockFields]:
+        """Return ``(R0, R_s, D_s, shock_fields)`` at ``t``.
+
+        Every stage calls this after the previous stage has finished, so the
+        geometry cannot be reused from a stale forward pass.
+        """
+        t_flat = t.reshape(-1)
+        r0 = _full(case.charge_radius_m, t_flat).reshape(-1, 1)
+        shock = self._shock_fields(
+            case, t, detach_parameters=detach_parameters
+        )
+        return r0, shock.radius, shock.speed, shock
 
     # -- gradient isolation ---------------------------------------------
     def _parameter_snapshot(self, net: torch.nn.Module) -> list[torch.Tensor]:
@@ -637,19 +817,30 @@ class AlternatingTrainer:
                 )
 
     def _check_target_gradients(
-        self, target: torch.nn.Module, other: torch.nn.Module, *, stage: str
+        self, target: torch.nn.Module,
+        other: torch.nn.Module | Sequence[torch.nn.Module], *, stage: str,
     ) -> str:
         """Validate the backward graph and return the stage update status.
 
-        A completely absent target gradient means the enabled terms are not
-        connected to the target network: that is a hard error.  All-zero
-        gradients are different: the contact interval can be exactly satisfied,
-        which legitimately gives a zero gradient.  Only experiment mode may
-        accept that case; the caller then records it and skips the optimizer
-        step instead of fabricating a loss or perturbing parameters.
+        ``other`` may be one frozen network or a sequence of them (the shock
+        model adds a third parameter set).  A completely absent target gradient
+        means the enabled terms are not connected to the target network: that
+        is a hard error.  All-zero gradients are different: the contact
+        interval can be exactly satisfied, which legitimately gives a zero
+        gradient.  Only experiment mode may accept that case; the caller then
+        records it and skips the optimizer step instead of fabricating a loss
+        or perturbing parameters.
         """
+        others = [other] if isinstance(other, torch.nn.Module) else list(other)
         target_grads = [p.grad for p in target.parameters()]
-        other_grads = [p.grad for p in other.parameters()]
+        other_named = [
+            (f"{module_name}.{name}", value)
+            for module_name, module in zip(
+                [f"frozen{index}" for index in range(len(others))], others
+            )
+            for name, value in module.named_parameters()
+        ]
+        other_grads = [parameter.grad for _, parameter in other_named]
         generated = [g for g in target_grads if g is not None]
         if not generated:
             raise TrainingError(
@@ -662,8 +853,10 @@ class AlternatingTrainer:
             raise TrainingError(
                 f"{stage}: non-finite gradients in the target network at {non_finite[:5]}"
             )
-        leaked = [name for (name, _), g in zip(other.named_parameters(), other_grads)
-                  if g is not None]
+        leaked = [
+            name for (name, _), g in zip(other_named, other_grads)
+            if g is not None
+        ]
         if leaked:
             raise TrainingError(
                 f"{stage}: gradients leaked into the non-target network at {leaked[:3]}"
@@ -682,6 +875,10 @@ class AlternatingTrainer:
             torch.nn.utils.clip_grad_norm_(
                 self.air_net.parameters(), float(self.config.gradient_clip)
             )
+            if self.shock_net is not None:
+                torch.nn.utils.clip_grad_norm_(
+                    self.shock_net.parameters(), float(self.config.gradient_clip)
+                )
 
     # -- one alternating loop -------------------------------------------
     def _combine_air_plan(
@@ -727,7 +924,13 @@ class AlternatingTrainer:
         plan = self.term_plan
         self.opt_contact.zero_grad(set_to_none=True)
         self.opt_air.zero_grad(set_to_none=True)
+        if self.opt_shock is not None:
+            self.opt_shock.zero_grad(set_to_none=True)
         contact_before = self._parameter_snapshot(self.contact_net)
+        shock_before = (
+            None if self.shock_net is None
+            else self._parameter_snapshot(self.shock_net)
+        )
         air_results: list[TermResult] = []
         for case, batch in batches:
             closure = self._closures[case.case_id]
@@ -735,10 +938,12 @@ class AlternatingTrainer:
             c_fields = None
             r0 = rs = ds = None
             if plan.pde or plan.interface:
-                r0, rs, ds = self._contact_inputs(case, batch.t_pde)
+                r0, rs, ds, _shock = self._boundary_inputs(
+                    case, batch.t_pde, detach_parameters=True
+                )
                 c_fields = self.contact_net(
                     batch.t_pde.reshape(-1, 1), r0, rs, ds, closure,
-                    time_input=case.time_input, create_graph=False,
+                    time_input=self._time_input(case), create_graph=False,
                 )
                 c_fields = _detach_contact(c_fields)
             if plan.pde:
@@ -748,7 +953,7 @@ class AlternatingTrainer:
                 )
                 fields, derivatives = air_fields_with_derivatives(
                     self.air_net, batch.zeta_pde, batch.t_pde, r0, scales,
-                    create_graph=True, time_input=case.time_input,
+                    create_graph=True, time_input=self._time_input(case),
                 )
                 pde = pde_loss(
                     fields=fields, derivatives=derivatives, geometry=geometry,
@@ -757,14 +962,17 @@ class AlternatingTrainer:
             else:
                 pde = None
             ic = (
-                air_ic_loss(self.air_net, batch, case, scales)
+                air_ic_loss(
+                    self.air_net, batch, case, scales,
+                    time_input=self._time_input(case),
+                )
                 if plan.air_ic else None
             )
             if plan.interface and batch.t_pde.numel():
                 air0 = self.air_net(
                     torch.zeros_like(batch.t_pde).reshape(-1, 1),
                     batch.t_pde.reshape(-1, 1), r0.reshape(-1, 1), scales,
-                    time_input=case.time_input,
+                    time_input=self._time_input(case),
                 )
                 interface = interface_loss(
                     air_at_contact=air0, contact=c_fields, case=case
@@ -775,15 +983,31 @@ class AlternatingTrainer:
                 )
             else:
                 interface = None
-            right = (
-                right_loss(net=self.air_net, batch=batch, case=case, scales=scales)
-                if plan.right else None
-            )
+            if plan.right:
+                if self.shock_net is None:
+                    right = right_loss(
+                        net=self.air_net, batch=batch, case=case, scales=scales,
+                        time_input=self._time_input(case),
+                    )
+                else:
+                    _t_right = batch.t_right.reshape(-1)
+                    _right_shock = self._shock_fields(
+                        case, _t_right, detach_parameters=True
+                    )
+                    right = right_loss(
+                        net=self.air_net, batch=batch, case=case, scales=scales,
+                        shock_speed=_right_shock.speed,
+                        time_input=self._time_input(case),
+                    )
+            else:
+                right = None
             if batch.t_data.numel():
-                r0d, rsd, dsd = self._contact_inputs(case, batch.t_data)
+                r0d, rsd, dsd, _shock_data = self._boundary_inputs(
+                    case, batch.t_data, detach_parameters=True
+                )
                 c_data = self.contact_net(
                     batch.t_data.reshape(-1, 1), r0d, rsd, dsd, closure,
-                    time_input=case.time_input, create_graph=False,
+                    time_input=self._time_input(case), create_graph=False,
                 )
                 c_data = _detach_contact(c_data)
             else:
@@ -792,6 +1016,8 @@ class AlternatingTrainer:
                 air_data_loss(
                     self.air_net, batch, case, scales, c_data,
                     pressure_loss=self.config.pressure_data_loss,
+                    shock_radius=rsd if c_data is not None else None,
+                    time_input=self._time_input(case),
                 )
                 if c_data is not None and plan.data else None
             )
@@ -803,14 +1029,19 @@ class AlternatingTrainer:
         if not bool(torch.isfinite(air_total.total)):
             raise TrainingError("AirNet loss is not finite")
         air_total.total.backward()
+        frozen = [self.contact_net]
+        if self.shock_net is not None:
+            frozen.append(self.shock_net)
         status = self._check_target_gradients(
-            self.air_net, self.contact_net, stage="air"
+            self.air_net, frozen, stage="air"
         )
         self.last_air_update_status = status
         if status == "applied":
             self._clip()
             self.opt_air.step()
         self._restore_if_changed(self.contact_net, contact_before, "ContactNet")
+        if self.shock_net is not None and shock_before is not None:
+            self._restore_if_changed(self.shock_net, shock_before, "ShockNet")
         return air_total, lambda_pde, lambda_data
 
     def contact_stage_terms(
@@ -831,10 +1062,12 @@ class AlternatingTrainer:
         c_fields = None
         r0 = rs = ds = None
         if plan.pde or plan.interface:
-            r0, rs, ds = self._contact_inputs(case, batch.t_pde)
+            r0, rs, ds, _shock = self._boundary_inputs(
+                case, batch.t_pde, detach_parameters=True
+            )
             c_fields = self.contact_net(
                 batch.t_pde.reshape(-1, 1), r0, rs, ds, closure,
-                time_input=case.time_input, create_graph=True,
+                time_input=self._time_input(case), create_graph=True,
             )
         if plan.pde:
             geometry = build_geometry(
@@ -844,7 +1077,7 @@ class AlternatingTrainer:
             # Frozen AirNet parameters, live zeta/t derivatives and live geometry.
             a_fields, a_derivs = air_fields_with_derivatives(
                 self.air_net, batch.zeta_pde, batch.t_pde, r0, scales,
-                create_graph=True, functional=True, time_input=case.time_input,
+                create_graph=True, functional=True, time_input=self._time_input(case),
             )
             pde = pde_loss(
                 fields=a_fields, derivatives=a_derivs, geometry=geometry,
@@ -853,17 +1086,19 @@ class AlternatingTrainer:
         else:
             pde = None
         t0 = torch.full_like(batch.t_pde, float(case.t0))
-        r00, rs0, ds0 = self._contact_inputs(case, t0)
+        r00, rs0, ds0, _shock0 = self._boundary_inputs(
+            case, t0, detach_parameters=True
+        )
         c0 = self.contact_net(
             t0.reshape(-1, 1), r00, rs0, ds0, closure,
-            time_input=case.time_input, create_graph=True,
+            time_input=self._time_input(case), create_graph=True,
         )
         ic = contact_ic_loss(c0, case)
         if plan.interface and batch.t_pde.numel():
             air0 = self.air_net.forward_functional(
                 torch.zeros_like(batch.t_pde).reshape(-1, 1),
                 batch.t_pde.reshape(-1, 1), r0.reshape(-1, 1), scales,
-                detach_parameters=True, time_input=case.time_input,
+                detach_parameters=True, time_input=self._time_input(case),
             )
             interface = interface_loss(
                 air_at_contact=air0, contact=c_fields, case=case
@@ -875,10 +1110,12 @@ class AlternatingTrainer:
         if batch.t_contact.numel():
             # L_c's data term is the contact-interval supervision, evaluated
             # at the label times.  Air observations belong to L_a only.
-            r0c, rsc, dsc = self._contact_inputs(case, batch.t_contact)
+            r0c, rsc, dsc, _shockc = self._boundary_inputs(
+                case, batch.t_contact, detach_parameters=True
+            )
             c_contact = self.contact_net(
                 batch.t_contact.reshape(-1, 1), r0c, rsc, dsc, closure,
-                time_input=case.time_input, create_graph=True,
+                time_input=self._time_input(case), create_graph=True,
             )
             if self.config.contact_target == "point":
                 data = contact_point_loss(
@@ -959,7 +1196,13 @@ class AlternatingTrainer:
             )
         self.opt_contact.zero_grad(set_to_none=True)
         self.opt_air.zero_grad(set_to_none=True)
+        if self.opt_shock is not None:
+            self.opt_shock.zero_grad(set_to_none=True)
         air_before = self._parameter_snapshot(self.air_net)
+        shock_before = (
+            None if self.shock_net is None
+            else self._parameter_snapshot(self.shock_net)
+        )
         contact_results: list[TermResult] = []
         terms_by_case: list[dict[str, Any]] = []
         for case, batch in batches:
@@ -981,14 +1224,19 @@ class AlternatingTrainer:
         if not bool(torch.isfinite(contact_total.total)):
             raise TrainingError("ContactNet loss is not finite")
         contact_total.total.backward()
+        frozen = [self.air_net]
+        if self.shock_net is not None:
+            frozen.append(self.shock_net)
         status = self._check_target_gradients(
-            self.contact_net, self.air_net, stage="contact"
+            self.contact_net, frozen, stage="contact"
         )
         self.last_contact_update_status = status
         if status == "applied":
             self._clip()
             self.opt_contact.step()
         self._restore_if_changed(self.air_net, air_before, "AirNet")
+        if self.shock_net is not None and shock_before is not None:
+            self._restore_if_changed(self.shock_net, shock_before, "ShockNet")
         self.last_contact_terms = terms_by_case
         if return_terms:
             return contact_total, terms_by_case
@@ -996,10 +1244,13 @@ class AlternatingTrainer:
 
     def effective_learning_rates(self) -> dict[str, float]:
         """Return the optimizers' actual learning rates, not config values."""
-        return {
+        rates = {
             "contact": float(self.opt_contact.param_groups[0]["lr"]),
             "air": float(self.opt_air.param_groups[0]["lr"]),
         }
+        if self.opt_shock is not None:
+            rates["shock"] = float(self.opt_shock.param_groups[0]["lr"])
+        return rates
 
     def set_contact_learning_rate(self, rate: float) -> None:
         """Override only ContactNet's Adam learning rate.
@@ -1015,6 +1266,162 @@ class AlternatingTrainer:
             )
         for group in self.opt_contact.param_groups:
             group["lr"] = value
+
+    def set_shock_learning_rate(self, rate: float) -> None:
+        """Override only the shock branch's Adam learning rate."""
+        value = float(rate)
+        if not math.isfinite(value) or value <= 0.0:
+            raise TrainingError(
+                f"shock learning rate must be a finite positive number, got {rate!r}"
+            )
+        if self.opt_shock is None:
+            raise TrainingError("this trainer has no shock optimizer")
+        for group in self.opt_shock.param_groups:
+            group["lr"] = value
+
+    def shock_stage_terms(
+        self, case: CaseData, batch: CaseBatch, *,
+        detach_air_contact: bool = True,
+    ) -> dict[str, TermResult | None]:
+        """The four shock terms for one case batch.
+
+        ``detach_air_contact=True`` is the alternating shock-stage contract:
+        AirNet/ContactNet weights are frozen but their inputs and geometry stay
+        in the graph.  ``detach_air_contact=False`` is the unified joint mode:
+        the shock loss may also update AirNet and ContactNet, so all three
+        networks are coupled.  The predicted ``R_s`` always drives ``R_c``
+        through :meth:`ContactNet.forward_functional`.
+        """
+        if self.shock_net is None:
+            raise TrainingError("the shock stage requires a ShockNet")
+        closure = self._closures[case.case_id]
+        scales = self._scales[case.case_id]
+
+        # PDE through the predicted boundary.  AirNet parameters are frozen;
+        # the geometry and the predicted Rs/Ds are live.
+        if batch.t_pde.numel():
+            r0, rs, ds, _shock = self._boundary_inputs(
+                case, batch.t_pde, detach_parameters=False
+            )
+            contact = self.contact_net.forward_functional(
+                batch.t_pde.reshape(-1, 1), r0, rs, ds, closure,
+                time_input=self._time_input(case), create_graph=True,
+                detach_parameters=detach_air_contact,
+            )
+            geometry = build_geometry(
+                contact.radius, contact.speed, rs, ds,
+                batch.zeta_pde.reshape(-1, 1),
+            )
+            air_fields, air_derivs = air_fields_with_derivatives(
+                self.air_net, batch.zeta_pde, batch.t_pde, r0, scales,
+                create_graph=True, functional=detach_air_contact,
+                time_input=self._time_input(case),
+            )
+            pde = pde_loss(
+                fields=air_fields, derivatives=air_derivs,
+                geometry=geometry, case=case,
+            )
+        else:
+            pde = TermResult(total=torch.zeros((), dtype=torch.float64))
+
+        # Shock initial position (soft, theoretical target).
+        if batch.t_ic.numel():
+            t_ic = batch.t_ic
+        else:
+            t_ic = torch.full((1,), float(case.t0), dtype=torch.float64)
+        shock_ic = self._shock_fields(
+            case, t_ic, detach_parameters=False
+        )
+        ic = shock_ic_loss(shock_ic, case)
+
+        # Shock-position data at training-subset frame times.
+        if batch.t_shock_data.numel():
+            shock_data_fields = self._shock_fields(
+                case, batch.t_shock_data, detach_parameters=False
+            )
+            data = shock_data_loss(shock_data_fields, batch, case)
+        else:
+            data = TermResult(
+                total=torch.zeros((), dtype=torch.float64),
+                counts={"shock_data": 0},
+            )
+
+        # Finite-Mach RH compatibility with the predicted speed.
+        if batch.t_right.numel():
+            right_shock = self._shock_fields(
+                case, batch.t_right, detach_parameters=False
+            )
+            rh = right_loss(
+                net=self.air_net, batch=batch, case=case, scales=scales,
+                functional=detach_air_contact,
+                shock_speed=right_shock.speed,
+                time_input=self._time_input(case),
+            )
+        else:
+            rh = TermResult(total=torch.zeros((), dtype=torch.float64))
+        if "right" in rh.parts:
+            rh.parts.setdefault("shock_rh", rh.parts["right"])
+        return {"pde": pde, "shock_ic": ic, "shock_data": data, "rh": rh}
+
+    def shock_update(self, batches) -> TermResult:
+        """ShockNet stage: update only the shock branch.
+
+        ContactNet and AirNet parameters are frozen with live inputs, so the
+        predicted ``R_s`` still drives ``R_c`` and the mapped PDE while only
+        the shock branch receives parameter gradients.
+        """
+        if self.shock_net is None or self.opt_shock is None:
+            raise TrainingError("shock_update called without a ShockNet")
+        lambda_pde, lambda_data = schedule_weights(
+            self.loop, self.config.n_schedule
+        )
+        self.opt_contact.zero_grad(set_to_none=True)
+        self.opt_air.zero_grad(set_to_none=True)
+        self.opt_shock.zero_grad(set_to_none=True)
+        contact_before = self._parameter_snapshot(self.contact_net)
+        air_before = self._parameter_snapshot(self.air_net)
+        results: list[TermResult] = []
+        terms_by_case: list[dict[str, Any]] = []
+        for case, batch in batches:
+            terms = self.shock_stage_terms(case, batch)
+            terms_by_case.append({"case_id": case.case_id, "terms": terms})
+            results.append(combine_shock(
+                ic=terms["shock_ic"], data=terms["shock_data"],
+                rh=terms["rh"], pde=terms["pde"],
+                ic_weight=float(self.config.shock_ic_weight),
+                data_weight=float(lambda_data) * float(
+                    self.config.shock_data_weight
+                ),
+                rh_weight=float(self.config.shock_rh_weight),
+                pde_weight=float(lambda_pde) * float(
+                    self.config.shock_pde_weight
+                ),
+            ))
+        total = _summarise(results, batches[0][1].t_ic)
+        if not bool(torch.isfinite(total.total)):
+            raise TrainingError("ShockNet loss is not finite")
+        total.total.backward()
+        status = self._check_target_gradients(
+            self.shock_net, [self.contact_net, self.air_net], stage="shock"
+        )
+        self.last_shock_update_status = status
+        if status == "applied":
+            self._clip()
+            self.opt_shock.step()
+        self._restore_if_changed(self.contact_net, contact_before, "ContactNet")
+        self._restore_if_changed(self.air_net, air_before, "AirNet")
+        self.last_shock_terms = terms_by_case
+        self.last_shock_weights = {
+            "shock_ic": float(self.config.shock_ic_weight),
+            "shock_data": float(lambda_data) * float(
+                self.config.shock_data_weight
+            ),
+            "shock_rh": float(self.config.shock_rh_weight),
+            "shock_pde": float(lambda_pde) * float(
+                self.config.shock_pde_weight
+            ),
+        }
+        return total
 
     def _joint_terms(
         self, case: CaseData, batch: CaseBatch, *, lambda_pde: float,
@@ -1042,14 +1449,16 @@ class AlternatingTrainer:
         use_contact_data = bool(plan.contact_data)
 
         if use_data and batch.t_data.numel():
-            r0d, rsd, dsd = self._contact_inputs(case, batch.t_data)
+            r0d, rsd, dsd = self._joint_boundary_inputs(case, batch.t_data)
             c_data = self.contact_net(
                 batch.t_data.reshape(-1, 1), r0d, rsd, dsd, closure,
-                time_input=case.time_input, create_graph=False,
+                time_input=self._time_input(case), create_graph=False,
             )
             data = air_data_loss(
                 self.air_net, batch, case, scales, _detach_contact(c_data),
                 pressure_loss=self.config.pressure_data_loss,
+                time_input=self._time_input(case),
+                shock_radius=rsd,
             )
         else:
             data = zero
@@ -1058,12 +1467,12 @@ class AlternatingTrainer:
         interface = zero
         right = zero
         if use_pde or use_interface or use_right:
-            r0, rs, ds = self._contact_inputs(case, batch.t_pde)
+            r0, rs, ds = self._joint_boundary_inputs(case, batch.t_pde)
             c_fields = None
             if use_pde or use_interface:
                 c_fields = _detach_contact(self.contact_net(
                     batch.t_pde.reshape(-1, 1), r0, rs, ds, closure,
-                    time_input=case.time_input, create_graph=False,
+                    time_input=self._time_input(case), create_graph=False,
                 ))
             if use_pde:
                 geometry = build_geometry(
@@ -1072,7 +1481,7 @@ class AlternatingTrainer:
                 )
                 fields, derivatives = air_fields_with_derivatives(
                     self.air_net, batch.zeta_pde, batch.t_pde, r0, scales,
-                    create_graph=True, time_input=case.time_input,
+                    create_graph=True, time_input=self._time_input(case),
                 )
                 pde = pde_loss(
                     fields=fields, derivatives=derivatives,
@@ -1082,14 +1491,19 @@ class AlternatingTrainer:
                 air0 = self.air_net(
                     torch.zeros_like(batch.t_pde).reshape(-1, 1),
                     batch.t_pde.reshape(-1, 1), r0.reshape(-1, 1), scales,
-                    time_input=case.time_input,
+                    time_input=self._time_input(case),
                 )
                 interface = interface_loss(
                     air_at_contact=air0, contact=c_fields, case=case
                 )
             if use_right:
+                _r0r, _rsr, _dsr = self._joint_boundary_inputs(
+                    case, batch.t_right
+                )
                 right = right_loss(
-                    net=self.air_net, batch=batch, case=case, scales=scales
+                    net=self.air_net, batch=batch, case=case, scales=scales,
+                    time_input=self._time_input(case),
+                    shock_speed=_dsr,
                 )
         flow = combine_air(
             pde=pde, ic=zero, interface=interface, right=right, data=data,
@@ -1101,10 +1515,12 @@ class AlternatingTrainer:
         )
 
         if use_contact_data and batch.t_contact.numel():
-            r0c, rsc, dsc = self._contact_inputs(case, batch.t_contact)
+            r0c, rsc, dsc = self._joint_boundary_inputs(
+                case, batch.t_contact
+            )
             c_contact = self.contact_net(
                 batch.t_contact.reshape(-1, 1), r0c, rsc, dsc, closure,
-                time_input=case.time_input, create_graph=True,
+                time_input=self._time_input(case), create_graph=True,
             )
             contact_data = contact_data_loss(
                 c_contact, batch, case,
@@ -1122,14 +1538,37 @@ class AlternatingTrainer:
             contact = zero
         return flow, contact
 
-    def joint_step(self) -> dict[str, Any]:
-        """One simultaneous flow + interface update.
+    def joint_step(
+        self, *, with_shock: bool | None = None,
+    ) -> dict[str, Any]:
+        """One unified flow + contact + shock loss (old joint recipe).
 
-        A single total loss is differentiated once.  AirNet receives gradients
-        from the flow term; ContactNet receives gradients from the contact
-        interval term.  The two existing Adam optimizers are stepped together,
-        preserving checkpoint compatibility with the alternating trainer.
+        The old joint total loss is kept: AirNet receives gradients from the
+        flow term, ContactNet from the contact-interval term, and both Adam
+        optimizers are stepped together.  When a ShockNet exists, its four
+        shock terms are added to the *same* total loss, so one backward pass
+        differentiates
+
+            L = L_air + L_contact + L_shock.
+
+        Air/contact use the PREDICTED shock geometry, but ``_joint_terms``
+        detaches the predicted R_s/D_s, so L_air/L_contact cannot update
+        ShockNet.  The shock terms deliberately do not detach AirNet/ContactNet:
+        L_shock also trains the air and contact fields.  The resulting gradient
+        contract is
+
+            theta_air     <- L_air + L_shock
+            theta_contact <- L_contact + L_shock
+            theta_shock   <- L_shock
+
+        Three persistent Adam optimizers are then stepped from this one
+        backward.  Measured R_s is only a shock-position label and a validation
+        reference; it is not the training geometry.
         """
+        if with_shock is None:
+            with_shock = self.shock_net is not None
+        if with_shock and self.shock_net is None:
+            raise TrainingError("joint_step with_shock requires a ShockNet")
         batches = self._batches()
         lambda_pde, lambda_data = schedule_weights(
             self.loop, self.config.n_schedule
@@ -1144,17 +1583,46 @@ class AlternatingTrainer:
         )
         self.opt_contact.zero_grad(set_to_none=True)
         self.opt_air.zero_grad(set_to_none=True)
+        if self.opt_shock is not None:
+            self.opt_shock.zero_grad(set_to_none=True)
         flow_results: list[TermResult] = []
         contact_results: list[TermResult] = []
+        shock_results: list[TermResult] = []
+        shock_terms_by_case: list[dict[str, Any]] = []
         for case, batch in batches:
             flow, contact = self._joint_terms(
                 case, batch, lambda_pde=lambda_pde, lambda_data=lambda_data
             )
             flow_results.append(flow)
             contact_results.append(contact)
+            if with_shock:
+                terms = self.shock_stage_terms(
+                    case, batch, detach_air_contact=False,
+                )
+                shock_terms_by_case.append({
+                    "case_id": case.case_id, "terms": terms,
+                })
+                shock_results.append(combine_shock(
+                    ic=terms["shock_ic"], data=terms["shock_data"],
+                    rh=terms["rh"], pde=terms["pde"],
+                    ic_weight=float(self.config.shock_ic_weight),
+                    data_weight=float(lambda_data) * float(
+                        self.config.shock_data_weight
+                    ),
+                    rh_weight=float(self.config.shock_rh_weight),
+                    pde_weight=float(lambda_pde) * float(
+                        self.config.shock_pde_weight
+                    ),
+                ))
         flow_total = _summarise(flow_results, batches[0][1].t_ic)
         contact_total = _summarise(contact_results, batches[0][1].t_ic)
+        shock_total = (
+            _summarise(shock_results, batches[0][1].t_ic)
+            if with_shock else None
+        )
         total = flow_total.total + contact_total.total
+        if shock_total is not None:
+            total = total + shock_total.total
         if not bool(torch.isfinite(total)):
             raise TrainingError("joint loss is not finite")
         total.backward()
@@ -1164,15 +1632,47 @@ class AlternatingTrainer:
                 raise TrainingError(f"joint: {name} has no gradient")
             if not all(bool(torch.isfinite(g).all()) for g in grads):
                 raise TrainingError(f"joint: non-finite {name} gradient")
+        shock_status = None
+        if shock_total is not None:
+            shock_grads = [
+                p.grad for p in self.shock_net.parameters() if p.grad is not None
+            ]
+            if not shock_grads:
+                raise TrainingError(
+                    "joint: ShockNet has no gradient; the shock terms are not "
+                    "connected to the shock parameters"
+                )
+            if not all(bool(torch.isfinite(g).all()) for g in shock_grads):
+                raise TrainingError("joint: non-finite ShockNet gradient")
+            if any(bool(g.abs().sum() > 0) for g in shock_grads):
+                shock_status = "applied"
+            elif self.allow_zero_gradient_stage:
+                shock_status = "zero_gradient"
+            else:
+                raise TrainingError("joint: ShockNet has no usable gradient")
+            self.last_shock_update_status = shock_status
+            self.last_shock_terms = shock_terms_by_case
+            self.last_shock_weights = {
+                "shock_ic": float(self.config.shock_ic_weight),
+                "shock_data": float(lambda_data) * float(
+                    self.config.shock_data_weight
+                ),
+                "shock_rh": float(self.config.shock_rh_weight),
+                "shock_pde": float(lambda_pde) * float(
+                    self.config.shock_pde_weight
+                ),
+            }
         self._clip()
         self.opt_air.step()
         self.opt_contact.step()
+        if shock_status == "applied":
+            self.opt_shock.step()
         self.loop += 1
         parts = {**flow_total.parts, **contact_total.parts}
         counts = {**flow_total.counts, **contact_total.counts}
         record = {
             "loop": self.loop,
-            "training_mode": "joint",
+            "training_mode": self.config.training_mode,
             "physics_terms": self.config.physics_terms,
             "phase_weighting": "uniform",
             "contact_normalization": self.config.contact_normalization,
@@ -1185,6 +1685,8 @@ class AlternatingTrainer:
             "contact_point_scale": self.config.contact_point_scale,
             "lambda_pde": effective_pde,
             "lambda_data": effective_data,
+            "unified_loss": shock_total is not None,
+            "total_loss": float(total.detach()),
             "contact_learning_rate": float(
                 self.opt_contact.param_groups[0]["lr"]
             ),
@@ -1202,6 +1704,21 @@ class AlternatingTrainer:
                 case.case_id: dict(case.event_alignment) for case, _ in batches
             },
         }
+        if shock_total is not None:
+            record.update({
+                "autonomous_shock": True,
+                "shock_stage_update": self.last_shock_update_status,
+                "shock_loss": float(shock_total.total.detach()),
+                "shock_parts": dict(shock_total.parts),
+                "shock_weights": dict(self.last_shock_weights),
+                "shock_learning_rate": float(
+                    self.opt_shock.param_groups[0]["lr"]
+                ),
+                "shock_counts": dict(shock_total.counts),
+            })
+            record["counts"].update(
+                {f"shock.{k}": v for k, v in shock_total.counts.items()}
+            )
         self.history.loops.append(record)
         return record
 
@@ -1213,6 +1730,11 @@ class AlternatingTrainer:
         contact_total = self.contact_update(
             batches, lambda_pde=lambda_pde, lambda_data=lambda_data
         )
+        shock_total = None
+        if self.shock_net is not None:
+            # A fresh forward pass: the shock geometry must not reuse the
+            # contact stage's stale boundary/mapping.
+            shock_total = self.shock_update(batches)
         self.loop += 1
         record = {
             "loop": self.loop,
@@ -1266,6 +1788,21 @@ class AlternatingTrainer:
                 for case, batch in batches
             },
         }
+        if shock_total is not None:
+            record.update({
+                "autonomous_shock": True,
+                "shock_stage_update": self.last_shock_update_status,
+                "shock_loss": float(shock_total.total.detach()),
+                "shock_parts": dict(shock_total.parts),
+                "shock_weights": dict(self.last_shock_weights),
+                "shock_learning_rate": float(
+                    self.opt_shock.param_groups[0]["lr"]
+                ),
+                "shock_counts": dict(shock_total.counts),
+            })
+            record["counts"].update(
+                {f"shock.{k}": v for k, v in shock_total.counts.items()}
+            )
         self.history.loops.append(record)
         return record
 
@@ -1280,22 +1817,25 @@ class AlternatingTrainer:
             }
         scales = self._scales[case.case_id]
         with torch.enable_grad():
-            r0d, rsd, dsd = self._contact_inputs(case, batch.t_data)
+            r0d, rsd, dsd, _shock = self._boundary_inputs(
+                case, batch.t_data, detach_parameters=True
+            )
             c_data = self.contact_net(
                 batch.t_data.reshape(-1, 1), r0d, rsd, dsd,
                 self._closures[case.case_id],
-                time_input=case.time_input, create_graph=False,
+                time_input=self._time_input(case), create_graph=False,
             )
         c_data = _detach_contact(c_data)
         zeta, inside, outside = data_coordinates(
-            radius=batch.radius_data, t=batch.t_data, contact=c_data, case=case
+            radius=batch.radius_data, t=batch.t_data, contact=c_data, case=case,
+            shock_radius=rsd,
         )
         inside = inside.reshape(-1)
         r0 = _full(case.charge_radius_m, batch.t_data)
         with torch.no_grad():
             fields = self.air_net(
                 zeta.detach(), batch.t_data.reshape(-1, 1), r0.reshape(-1, 1), scales,
-                time_input=case.time_input,
+                time_input=self._time_input(case),
             )
             rho_err, n_rho = masked_rmse(
                 fields.density, batch.rho_data, batch.valid_rho & inside,
@@ -1310,11 +1850,73 @@ class AlternatingTrainer:
                 case.p_scale,
             )
         components = [value for value in (rho_err, u_err, p_err) if value is not None]
+        radius_flat = batch.radius_data.reshape(-1)
+        rc_flat = c_data.radius.reshape(-1)
+        rs_flat = rsd.reshape(-1)
+        inside_contact = int((radius_flat < rc_flat).detach().sum())
+        outside_shock = int((radius_flat > rs_flat).detach().sum())
         return {
             "air_rmse": sum(components) / len(components) if components else None,
             "rho_rmse": rho_err, "u_rmse": u_err, "p_rmse": p_err,
             "n_rho": n_rho, "n_u": n_u, "n_p": n_p,
             "n_outside_domain": int(outside),
+            "n_inside_contact": inside_contact,
+            "n_outside_shock": outside_shock,
+        }
+
+    def _shock_errors(self, case: CaseData) -> dict[str, Any]:
+        """Validation shock-trajectory error against held-out reference labels.
+
+        The reference is read only here (validation scoring) and never enters
+        the training graph.  Times come from ``case.contact.times``, which for
+        a validation subset are exactly the held-out frames.
+        """
+        if self.shock_net is None:
+            return {
+                "shock_rmse_Rsep": None, "shock_max_abs_Rsep": None,
+                "shock_n": 0, "shock_speed_ref_min": None,
+                "shock_speed_ref_max": None,
+            }
+        times = np.asarray(case.contact.times, dtype=np.float64)
+        if times.size == 0:
+            return {
+                "shock_rmse_Rsep": None, "shock_max_abs_Rsep": None,
+                "shock_n": 0, "shock_speed_ref_min": None,
+                "shock_speed_ref_max": None,
+            }
+        origin = (
+            np.arange(times.size, dtype=np.int64)
+            if case.contact.origin_index is None
+            else np.asarray(case.contact.origin_index, dtype=np.int64)
+        )
+        usable = (
+            np.asarray(case.shock.valid[origin], dtype=bool)
+            & np.asarray([case.shock.has_slope(float(t)) for t in times], dtype=bool)
+        )
+        if not np.any(usable):
+            return {
+                "shock_rmse_Rsep": None, "shock_max_abs_Rsep": None,
+                "shock_n": 0, "shock_speed_ref_min": None,
+                "shock_speed_ref_max": None,
+            }
+        t_use = times[usable]
+        with torch.enable_grad():
+            predicted = self._shock_fields(
+                case, torch.as_tensor(t_use, dtype=torch.float64),
+                detach_parameters=True,
+            )
+        reference, reference_speed = case.shock.position_and_derivative_torch(
+            torch.as_tensor(t_use, dtype=torch.float64)
+        )
+        error = (predicted.radius.detach().reshape(-1) - reference.reshape(-1))
+        normalized = error / float(case.length_scale)
+        speed_ref = reference_speed.detach().reshape(-1)
+        return {
+            "shock_rmse_Rsep": float(torch.sqrt(torch.mean(normalized ** 2))),
+            "shock_max_abs_Rsep": float(torch.max(torch.abs(normalized))),
+            "shock_n": int(t_use.size),
+            "shock_speed_ref_min": float(torch.min(speed_ref)),
+            "shock_speed_ref_max": float(torch.max(speed_ref)),
         }
 
     def evaluate(self) -> dict[str, Any]:
@@ -1331,17 +1933,20 @@ class AlternatingTrainer:
             case = next(c for c in self.validation_cases if c.case_id == sample.case_id)
             batch = sample.batch
             air = self._air_errors(case, batch)
+            shock = self._shock_errors(case)
             violation = None
             cells_violation = None
             point_violation = None
             n_contact = 0
             if batch.t_contact.numel():
                 with torch.enable_grad():
-                    r0, rs, ds = self._contact_inputs(case, batch.t_contact)
+                    r0, rs, ds, _shock_fields = self._boundary_inputs(
+                        case, batch.t_contact, detach_parameters=True
+                    )
                     c_fields = self.contact_net(
                         batch.t_contact.reshape(-1, 1), r0, rs, ds,
                         self._closures[case.case_id],
-                        time_input=case.time_input, create_graph=False,
+                        time_input=self._time_input(case), create_graph=False,
                     )
                 c_fields = _detach_contact(c_fields)
                 violation, n_contact = contact_violation_rmse(c_fields, batch, case)
@@ -1353,13 +1958,17 @@ class AlternatingTrainer:
                     scale=self.config.contact_point_scale,
                 )
             available = [
-                value for value in (air["air_rmse"], violation) if value is not None
+                value for value in (
+                    air["air_rmse"], violation,
+                    shock["shock_rmse_Rsep"] if self.shock_net is not None else None,
+                ) if value is not None
             ]
             score = sum(available) if available else None
             per_case.append({
                 "case_id": case.case_id,
                 "evaluable": bool(available),
                 **air,
+                **shock,
                 "contact_violation": violation,
                 "contact_violation_cells": cells_violation,
                 "contact_point_rmse": point_violation,
@@ -1394,15 +2003,21 @@ class AlternatingTrainer:
             record["learning_rate"] = rates["contact"]
             record["contact_learning_rate"] = rates["contact"]
             record["air_learning_rate"] = rates["air"]
+            if "shock" in rates:
+                record["shock_learning_rate"] = rates["shock"]
             record["contact_data_weight"] = float(self.config.contact_data_weight)
             records.append(record)
             if self.on_loop is not None:
                 self.on_loop(record)
             if self.config.log_every > 0 and self.loop % self.config.log_every == 0:
                 parts = record.get("air_parts", {})
+                shock_text = (
+                    f"  shock={record['shock_loss']:.6e}"
+                    if "shock_loss" in record else ""
+                )
                 print(
                     f"loop {self.loop:5d}  air={record['air_loss']:.6e}  "
-                    f"contact={record['contact_loss']:.6e}  "
+                    f"contact={record['contact_loss']:.6e}{shock_text}  "
                     f"lambda_data={record['lambda_data']:.3f}  "
                     f"lr_contact={record['contact_learning_rate']:.3e}  "
                     f"lr_air={record['air_learning_rate']:.3e}  "
@@ -1492,20 +2107,23 @@ class AlternatingTrainer:
             "t_pde", "zeta_pde", "t_ic", "zeta_ic", "t_right", "t_data",
             "radius_data", "rho_data", "u_data", "p_data", "valid_rho",
             "valid_u", "valid_p", "t_contact", "low_contact", "up_contact",
+            "t_shock_data",
         )
         payload: dict[str, Any] = {"case_id": batch.case_id}
         for name in names:
             value = getattr(batch, name)
-            payload[name] = (
-                value.detach().cpu().numpy() if hasattr(value, "detach")
-                else np.asarray(value)
-            )
+            if value is None:
+                payload[name] = None
+            elif hasattr(value, "detach"):
+                payload[name] = value.detach().cpu().numpy()
+            else:
+                payload[name] = np.asarray(value)
         reference = getattr(batch, "contact_reference", None)
         payload["contact_reference"] = (
             None if reference is None
             else torch.as_tensor(reference).detach().cpu().numpy()
         )
-        for name in ("data_row_index", "contact_row_index"):
+        for name in ("data_row_index", "contact_row_index", "shock_row_index"):
             value = getattr(batch, name, None)
             payload[name] = (
                 None
@@ -1544,6 +2162,15 @@ class AlternatingTrainer:
             contact_row_index=(
                 None if payload.get("contact_row_index") is None
                 else np.asarray(payload["contact_row_index"], dtype=np.int64)
+            ),
+            t_shock_data=(
+                torch.zeros(0, dtype=torch.float64)
+                if payload.get("t_shock_data") is None
+                else array("t_shock_data", "float64")
+            ),
+            shock_row_index=(
+                None if payload.get("shock_row_index") is None
+                else np.asarray(payload["shock_row_index"], dtype=np.int64)
             ),
         )
 
@@ -1609,9 +2236,11 @@ class AlternatingTrainer:
     def save(self, path: Path | str) -> Path:
         path = Path(path)
         path.parent.mkdir(parents=True, exist_ok=True)
+        version = 6 if self.shock_net is not None else 5
         payload = {
             "format": "spherical_blast_pinn.contact_air_checkpoint",
-            "version": 5,
+            "version": version,
+            "autonomous_shock": bool(self.shock_net is not None),
             "loop": self.loop,
             "stage_state": self.stage_state,
             "term_plan": self.term_plan.as_dict(),
@@ -1643,6 +2272,18 @@ class AlternatingTrainer:
             "numpy_rng": np.random.get_state(),
             "python_rng": random.getstate(),
         }
+        if self.shock_net is not None and self.opt_shock is not None:
+            payload.update({
+                "shock_net": self.shock_net.state_dict(),
+                "opt_shock": self.opt_shock.state_dict(),
+                "shock_net_describe": self.shock_net.describe(),
+                "shock_task": {
+                    "mode": "autonomous_shock_v1",
+                    "predicted_fields": ["R_s", "D_s"],
+                    "reference_used_as": "training label and diagnostic only",
+                    "parameterization": self.shock_net.describe()["parameterization"],
+                },
+            })
         if self.sampling_streams is not None:
             payload["sampling_streams"] = self.sampling_streams.state_dict()
         payload.update(self._checkpoint_extra_payload())
@@ -1654,12 +2295,29 @@ class AlternatingTrainer:
         payload = torch.load(path, map_location="cpu", weights_only=False)
         if payload.get("format") != "spherical_blast_pinn.contact_air_checkpoint":
             raise TrainingError(f"{path}: not a contact-air checkpoint")
-        if payload.get("version") != 5:
+        version = payload.get("version")
+        if version not in (5, 6):
             raise TrainingError(
-                f"{path}: checkpoint version {payload.get('version')!r} is not "
-                "supported. Retrain: version 5 uses uniform frame weighting "
-                "without theta-cell weights"
+                f"{path}: checkpoint version {version!r} is not supported. "
+                "Retrain: version 5 is the conditional measured-shock model and "
+                "version 6 is the autonomous-shock model"
             )
+        if version == 5 and self.shock_net is not None:
+            raise TrainingError(
+                f"{path}: this is a version-5 conditional checkpoint with no "
+                "shock branch; it cannot be resumed as an autonomous-shock model. "
+                "Retrain from scratch (or load it with autonomous_shock=false)."
+            )
+        if version == 6:
+            if self.shock_net is None:
+                raise TrainingError(
+                    f"{path}: this checkpoint contains an autonomous shock branch; "
+                    "a conditional (measured-trajectory) run must not adopt it"
+                )
+            if not isinstance(payload.get("shock_task"), Mapping):
+                raise TrainingError(
+                    f"{path}: version-6 checkpoint has no shock_task identity block"
+                )
         if "experiment" in payload and not self.is_experiment:
             raise TrainingError(
                 f"{path}: this checkpoint belongs to a controlled experiment "
@@ -1764,12 +2422,62 @@ class AlternatingTrainer:
                 f"the current {current!r}; a data-only baseline cannot resume "
                 "from a physics-informed checkpoint"
             )
+        saved_auto = bool(saved_config.get("autonomous_shock", False))
+        if saved_auto != bool(self.config.autonomous_shock):
+            raise TrainingError(
+                f"{path}: checkpoint autonomous_shock={saved_auto} does not match "
+                f"the current {self.config.autonomous_shock}; the task changed"
+            )
+        if version == 6:
+            saved_mode = str(
+                saved_config.get("training_mode", "alternating")
+            )
+            if saved_mode != self.config.training_mode:
+                raise TrainingError(
+                    f"{path}: checkpoint training_mode={saved_mode!r} does not "
+                    f"match the current {self.config.training_mode!r}; the shock "
+                    "stage would move from integrated to post-hoc training (or "
+                    "the reverse)"
+                )
+        saved_window = saved_config.get("time_input_window_s")
+        current_window = self.config.time_input_window_s
+        if (saved_window is None) != (current_window is None):
+            raise TrainingError(
+                f"{path}: checkpoint time_input_window_s={saved_window!r} does not "
+                f"match the current {current_window!r}; the time normalization "
+                "would change"
+            )
+        if (
+            saved_window is not None
+            and float(saved_window) != float(current_window)
+        ):
+            raise TrainingError(
+                f"{path}: checkpoint time_input_window_s={saved_window!r} does not "
+                f"match the current {current_window!r}; the time normalization "
+                "would change"
+            )
+        if version == 6:
+            for key in (
+                "n_shock_data", "shock_ic_weight", "shock_data_weight",
+                "shock_rh_weight", "shock_pde_weight",
+                "shock_initial_decay_factor",
+            ):
+                saved = saved_config.get(key)
+                current = getattr(self.config, key)
+                if saved is None or float(saved) != float(current):
+                    raise TrainingError(
+                        f"{path}: checkpoint {key}={saved!r} does not match the "
+                        f"current {current!r}; the shock-stage budget changed"
+                    )
         # The time scale is a plain attribute, not a state_dict entry, so the
         # shape check alone cannot detect a 0.01 checkpoint resumed into a 1.0
         # network.  Check the model metadata before restoring anything.
-        for key, module in (
+        describe_modules = [
             ("contact_net", self.contact_net), ("air_net", self.air_net),
-        ):
+        ]
+        if self.shock_net is not None:
+            describe_modules.append(("shock_net", self.shock_net))
+        for key, module in describe_modules:
             if not describe_matches(payload.get(f"{key}_describe"), module.describe()):
                 raise TrainingError(
                     f"{path}: {key} model metadata (time_reference_s / architecture) "
@@ -1781,6 +2489,18 @@ class AlternatingTrainer:
             self.opt_contact, payload["opt_contact"], self.contact_net, "opt_contact"
         )
         self._check_optimizer(self.opt_air, payload["opt_air"], self.air_net, "opt_air")
+        if version == 6:
+            if "shock_net" not in payload or "opt_shock" not in payload:
+                raise TrainingError(
+                    f"{path}: version-6 checkpoint is missing the shock branch or "
+                    "its optimizer state"
+                )
+            self._check_state_dict(
+                self.shock_net, payload["shock_net"], "shock_net"
+            )
+            self._check_optimizer(
+                self.opt_shock, payload["opt_shock"], self.shock_net, "opt_shock"
+            )
         saved_validation = payload.get("validation", [])
         if [entry.get("case_id") for entry in saved_validation] != validation_ids:
             raise TrainingError(
@@ -1797,6 +2517,9 @@ class AlternatingTrainer:
         self.air_net.load_state_dict(payload["air_net"])
         self.opt_contact.load_state_dict(payload["opt_contact"])
         self.opt_air.load_state_dict(payload["opt_air"])
+        if version == 6:
+            self.shock_net.load_state_dict(payload["shock_net"])
+            self.opt_shock.load_state_dict(payload["opt_shock"])
         self.loop = int(payload["loop"])
         self.stage_state = str(payload.get("stage_state", "alternating"))
         history = payload.get("history", {})

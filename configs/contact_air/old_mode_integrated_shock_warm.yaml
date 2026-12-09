@@ -1,0 +1,17 @@
+# Warm-start probe for the unified old-joint + shock loss.
+#
+# The only change from the baseline is the ShockNet initialisation: it starts
+# from the shock branch selected in the earlier label-only search
+# (outputs/audit_shock_only_cheb30_128x6_lr3e3.pt, same Cheb-30 128x6
+# architecture and training-frame labels).  The unified loss then trains all
+# three networks jointly; this is an initialisation, not a decoupled final fit.
+inherits: old_mode_integrated_shock.yaml
+
+contact_air:
+  training:
+    shock_init_checkpoint: outputs/audit_shock_only_cheb30_128x6_lr3e3.pt
+
+  experiments:
+    output_root: outputs/old_mode_integrated_shock_warm
+
+  output_dir: outputs/old_mode_integrated_shock_warm/train

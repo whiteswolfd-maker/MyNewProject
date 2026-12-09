@@ -1,0 +1,49 @@
+# INFERENCE-ONLY config for the decoupled old-mode + ShockNet bundle.
+# Do not use `train` with this file: the old air/contact model was trained in
+# joint mode and the ShockNet was trained separately.
+#
+# Old mode for everything except shock training.
+#
+# Air/contact use the old proven recipe exactly:
+#   joint recipe, ContactNet 100x6 Chebyshev-30, AirNet 64x10,
+#   similarity time window, charge_radius normalization, cw=1.0,
+#   measured shock during training.
+#
+# ShockNet is trained separately on the same old split/time window and
+# measured R_s labels; it is not allowed to change the air/contact training.
+# The bundled checkpoint stores the old contact/air weights plus the shock
+# branch, and inference uses the predicted shock.
+inherits: experiments/r50_old_design_matrix.yaml
+
+contact_air:
+  networks:
+    time_input: similarity
+    # Fixed physical window, independent of the training subset or prediction
+    # query range.  Equal to the full R50 t_end - t0.
+    time_input_window_s: 0.0009810126032422738
+    contact:
+      width: 100
+      depth: 6
+      time_features: chebyshev
+      chebyshev_degree: 30
+    air:
+      width: 64
+      depth: 10
+    shock:
+      width: 128
+      depth: 6
+      include_r0: true
+      time_features: chebyshev
+      chebyshev_degree: 30
+      quadrature_nodes: 32
+
+  training:
+    autonomous_shock: true
+    shock_initial_decay_factor: 1.0
+    shock_ic_weight: 1.0
+    shock_data_weight: 1.0
+    shock_rh_weight: 1.0
+    shock_pde_weight: 1.0
+
+  prediction:
+    t_end_s: 0.001

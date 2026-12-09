@@ -1,0 +1,19 @@
+# Tuning probe for the unified old-joint + shock loss.
+#
+# The baseline 6600-loop run reached shock 0.94 mm and contact 1.19 mm, but the
+# contact coverage was low and air u/p were worse than the old model.  This
+# probe strengthens the two position labels (contact/shock data) and reduces
+# the shock RH/PDE weights that perturb the air/contact fields.
+inherits: old_mode_integrated_shock.yaml
+
+contact_air:
+  training:
+    contact_data_weight: 3.0
+    shock_data_weight: 2.0
+    shock_rh_weight: 0.5
+    shock_pde_weight: 0.5
+
+  experiments:
+    output_root: outputs/old_mode_integrated_shock_tuned
+
+  output_dir: outputs/old_mode_integrated_shock_tuned/train
