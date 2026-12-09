@@ -363,6 +363,11 @@ class CaseData:
     notes: list[str] = field(default_factory=list)
     separation: dict[str, Any] = field(default_factory=dict)
     raw_times_s: np.ndarray | None = None
+    #: Training-only shock interpolation built from this case view's frames.
+    #: It exists so a PCHIP training target cannot borrow a held-out
+    #: neighbouring frame.  ``None`` means "use the full measured trajectory"
+    #: (full cases and evaluation views).
+    shock_supervision: "ShockTrajectory | None" = None
 
     def __post_init__(self) -> None:
         if self.role not in ("train", "validation", "test"):
@@ -562,6 +567,27 @@ class CaseData:
             raise CaseDataError(
                 f"case {self.case_id!r}: selected frames span an R_s gap: {exc}"
             ) from exc
+        shock_supervision = None
+        if str(role or self.role) == "train":
+            origin = (
+                np.arange(self.contact.times.size, dtype=np.int64)
+                if self.contact.origin_index is None
+                else np.asarray(self.contact.origin_index, dtype=np.int64)
+            )
+            source_indices = origin[indices]
+            if (
+                source_indices.size
+                and source_indices.min() >= 0
+                and source_indices.max() < self.shock.times.size
+            ):
+                supervision = ShockTrajectory.from_arrays(
+                    case_id=self.case_id,
+                    times=self.shock.times[source_indices],
+                    radii=self.shock.radii[source_indices],
+                    valid=self.shock.valid[source_indices],
+                )
+                if supervision.available:
+                    shock_supervision = supervision
         return CaseData(
             case_id=self.case_id, role=str(role or self.role),
             charge_radius_m=self.charge_radius_m, precursor=dict(self.precursor),
@@ -581,6 +607,7 @@ class CaseData:
                 None if self.raw_times_s is None
                 else np.asarray(self.raw_times_s, dtype=np.float64)
             ),
+            shock_supervision=shock_supervision,
         )
 
     def as_dict(self) -> dict[str, Any]:
@@ -727,6 +754,81 @@ class PredictionCaseData:
             "notes": list(self.notes),
             "prediction_fields": ["R_s(t)", "dR_s/dt", "precursor", "initial", "time range"],
         }
+
+
+@dataclass
+class FreePredictionCase:
+    """A prediction case with no reference shock, fields or contact labels.
+
+    The autonomous predictor constructs this from an explicit configuration and
+    a physical time range.  It intentionally has no ``shock`` attribute: code
+    that needs a measured trajectory cannot accidentally read one.
+    """
+
+    case_id: str
+    charge_radius_m: float
+    precursor: dict[str, Any]
+    t_end: float
+    role: str = "test"
+    source: dict[str, Any] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        if not (float(self.precursor["t0"]) < float(self.t_end)):
+            raise CaseDataError(
+                f"case {self.case_id!r}: prediction t_end={self.t_end!r} must be "
+                f"after t0={self.precursor['t0']!r}"
+            )
+
+    @property
+    def t0(self) -> float:
+        return float(self.precursor["t0"])
+
+    @property
+    def epsilon(self) -> float:
+        return float(self.precursor["epsilon_s"])
+
+    @property
+    def rho_scale(self) -> float:
+        return float(self.precursor["rho_a_sep"])
+
+    @property
+    def u_scale(self) -> float:
+        return float(self.precursor["u_a_sep"])
+
+    @property
+    def p_scale(self) -> float:
+        return float(self.precursor["p_a_sep"])
+
+    @property
+    def e_scale(self) -> float:
+        return float(self.precursor["e_a_sep"])
+
+    @property
+    def length_scale(self) -> float:
+        return float(self.precursor["R_sep"])
+
+    @property
+    def time_scale(self) -> float:
+        return self.length_scale / self.u_scale
+
+    @property
+    def gamma_air(self) -> float:
+        return float(self.precursor["gamma_air"])
+
+    @property
+    def ambient_density(self) -> float:
+        return float(self.precursor["air_density"])
+
+    @property
+    def ambient_pressure(self) -> float:
+        return float(self.precursor["air_pressure"])
+
+    @property
+    def time_input(self) -> TimeInput:
+        # Autonomous training/prediction uses a fixed normalization.  The
+        # window form is deliberately not used here: a query-dependent window
+        # would change the network input between training and prediction.
+        return TimeInput(self.t0, self.time_scale, window=None)
 
 
 def _jwl_pressure_numpy(V: float, jwl: Mapping[str, Any]) -> float:

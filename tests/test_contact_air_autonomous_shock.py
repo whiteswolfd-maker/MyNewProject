@@ -798,3 +798,29 @@ def test_contact_ic_decay_needs_both_endpoints():
             contact_ic_decay_start=200,
             contact_ic_decay_end=100,
         )
+
+
+def test_contact_smooth_term_can_be_enabled(tmp_path):
+    case = synthetic_case_for(0.05, case_id="r050", n_frames=11, n_radial=800)
+    trainer = _joint_trainer(
+        tmp_path / "smooth", case,
+        config=_joint_config(
+            autonomous_shock=True, n_shock_data=4, training_mode="joint",
+            contact_smooth_weight=1.0, contact_smooth_points=32,
+        ),
+        shock_net=True,
+    )
+    trainer.opt_air.zero_grad(set_to_none=True)
+    trainer.opt_contact.zero_grad(set_to_none=True)
+    trainer.opt_shock.zero_grad(set_to_none=True)
+    case_batch = trainer._batches()[0]
+    flow, contact = trainer._joint_terms(
+        case_batch[0], case_batch[1], lambda_pde=0.1, lambda_data=0.9,
+    )
+    assert contact.counts.get("contact_smooth") == 32
+    assert contact.parts.get("contact_smooth", -1.0) >= 0.0
+    assert contact.parts.get("contact_smooth_weight") == pytest.approx(1.0)
+    (flow.total + contact.total).backward()
+    assert all(
+        parameter.grad is None for parameter in trainer.shock_net.parameters()
+    )

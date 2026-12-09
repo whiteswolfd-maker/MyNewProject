@@ -42,6 +42,7 @@ import math
 from dataclasses import dataclass
 from typing import Any, Mapping
 
+import numpy as np
 import torch
 from torch import nn
 from torch.nn import functional as F
@@ -161,6 +162,29 @@ class AirFields:
     specific_energy: torch.Tensor
 
 
+@dataclass(frozen=True)
+class ShockFields:
+    """Predicted shock surface and its time derivative.
+
+    ``radius`` is ``R_s(t)`` in metres and ``speed`` is ``D_s = dR_s/dt`` in
+    m/s.  The two are not independent outputs: ``radius`` is assembled from a
+    positive Mach integrand and ``speed`` is that integrand, so
+    ``D_s = dR_s/dt`` holds by construction (checked by an autograd test).
+    """
+
+    radius: torch.Tensor
+    speed: torch.Tensor
+    mach: torch.Tensor
+
+
+#: Fixed Gauss-Legendre nodes on [-1, 1].  These are a numerical quadrature
+#: rule, not a physical constant.  32 nodes integrate a smooth MLP integrand
+#: to round-off over the physical shock windows used here.
+_QUAD_NODES, _QUAD_WEIGHTS = np.polynomial.legendre.leggauss(32)
+SHOCK_QUADRATURE_NODES = int(_QUAD_NODES.size)
+SHOCK_TIME_FEATURES = ("linear", "log1p", "sqrt", "chebyshev")
+
+
 def _mlp(input_dim: int, width: int, depth: int, *, dtype, device) -> nn.Sequential:
     layers: list[nn.Module] = []
     last = input_dim
@@ -176,6 +200,30 @@ def _mlp(input_dim: int, width: int, depth: int, *, dtype, device) -> nn.Sequent
     nn.init.zeros_(final.bias)
     layers.append(final)
     return nn.Sequential(*layers)
+
+
+def _functional_mlp(
+    module: nn.Sequential, features: torch.Tensor, *, detach_parameters: bool,
+) -> torch.Tensor:
+    """Evaluate a Linear/Tanh MLP with optionally frozen parameter values.
+
+    Input derivatives stay live when the parameters are detached.  This is the
+    same contract as :meth:`AirNet.forward_functional`: freezing a network's
+    weights must not detach its inputs.
+    """
+    value = features
+    for layer in module:
+        if isinstance(layer, nn.Linear):
+            weight = layer.weight.detach() if detach_parameters else layer.weight
+            bias = layer.bias.detach() if detach_parameters else layer.bias
+            value = F.linear(value, weight, bias)
+        elif isinstance(layer, nn.Tanh):
+            value = F.tanh(value)
+        else:  # pragma: no cover - architecture is fixed
+            raise ModelError(
+                f"unsupported MLP module {type(layer).__name__}"
+            )
+    return value
 
 
 class ContactNet(nn.Module):
@@ -320,9 +368,7 @@ class ContactNet(nn.Module):
         # stays m/s.
         t_scaled = self.scaled_time(t_leaf, time_input)
         features = self._features(t_scaled, r0_in)
-        raw = self.net(features)
-        if self.poly is not None:
-            raw = raw + self.poly(features)
+        raw = self._raw(features, detach_parameters=False)
         raw_t = torch.autograd.grad(
             raw.sum(), t_leaf, create_graph=create_graph, retain_graph=create_graph
         )[0]
@@ -349,6 +395,79 @@ class ContactNet(nn.Module):
             # form is the same as softplus_shift.
             radius = r0_in * (1.0 + F.softplus(raw))
             speed = r0_in * s * raw_t
+        V = closure.V_sep * (radius / closure.R_sep) ** 3
+        pressure = closure.pressure(V)
+        if not bool(torch.isfinite(radius).all() and torch.isfinite(speed).all()):
+            raise ModelError("contact radius or speed is not finite")
+        return ContactFields(
+            radius=radius, speed=speed, sigmoid=s, raw=raw,
+            pressure=pressure, relative_volume=V,
+        )
+
+    def _raw(
+        self, features: torch.Tensor, *, detach_parameters: bool,
+    ) -> torch.Tensor:
+        raw = _functional_mlp(
+            self.net, features, detach_parameters=detach_parameters
+        )
+        if self.poly is not None:
+            weight = (
+                self.poly.weight.detach()
+                if detach_parameters else self.poly.weight
+            )
+            bias = (
+                self.poly.bias.detach()
+                if detach_parameters else self.poly.bias
+            )
+            raw = raw + F.linear(features, weight, bias)
+        return raw
+
+    def forward_functional(
+        self,
+        t: torch.Tensor,
+        r0: torch.Tensor,
+        shock_radius: torch.Tensor,
+        shock_speed: torch.Tensor,
+        closure: JWLClosure,
+        *,
+        time_input: TimeInput | None = None,
+        create_graph: bool = True,
+        detach_parameters: bool = True,
+    ) -> ContactFields:
+        """Evaluate with frozen weights but live inputs and geometry.
+
+        The ContactNet stage uses this in reverse (live weights); the shock
+        stage uses it to keep ``R_c = R0 + (R_s-R0) sigmoid(raw)`` dependent on
+        the predicted ``R_s`` while ContactNet's parameters stay frozen.
+        """
+        if not (
+            t.shape == r0.shape == shock_radius.shape == shock_speed.shape
+        ):
+            raise ModelError(
+                "t, R0, R_s and dR_s/dt must have the same shape"
+            )
+        t_leaf = (t if t.requires_grad else t.detach()).reshape(-1, 1).requires_grad_(True)
+        r0_in = r0.reshape(-1, 1)
+        rs_in = shock_radius.reshape(-1, 1)
+        ds_in = shock_speed.reshape(-1, 1)
+        t_scaled = self.scaled_time(t_leaf, time_input)
+        features = self._features(t_scaled, r0_in)
+        raw = self._raw(features, detach_parameters=detach_parameters)
+        raw_t = torch.autograd.grad(
+            raw.sum(), t_leaf, create_graph=create_graph, retain_graph=create_graph
+        )[0]
+        s = torch.sigmoid(raw)
+        if self.contact_output == "sigmoid_rs":
+            radius = rs_in * s
+            speed = ds_in * s + rs_in * s * (1.0 - s) * raw_t
+        elif self.contact_output in ("softplus_shift", "softplus_scaled"):
+            radius = r0_in * (1.0 + F.softplus(raw))
+            speed = r0_in * s * raw_t
+        elif self.contact_output == "bounded_rs":
+            radius = r0_in + (rs_in - r0_in) * s
+            speed = ds_in * s + (rs_in - r0_in) * s * (1.0 - s) * raw_t
+        else:  # pragma: no cover - constructor validates
+            raise ModelError(f"unknown contact_output {self.contact_output!r}")
         V = closure.V_sep * (radius / closure.R_sep) ** 3
         pressure = closure.pressure(V)
         if not bool(torch.isfinite(radius).all() and torch.isfinite(speed).all()):
@@ -604,6 +723,304 @@ class AirNet(nn.Module):
         }
 
 
+class ShockNet(nn.Module):
+    """Autonomous shock surface ``(t, R0) -> (R_s, D_s)``.
+
+    The branch depends only on time and explicit case information (``R0``); it
+    never sees ``zeta`` or a query radius.  The parameterisation is built so the
+    geometric and finite-Mach requirements hold by construction:
+
+    ``R_s(t) = R0 + R0*softplus(b(R0)) + c_inf * integral_{t0}^{t} M(tau) dtau``
+
+    ``D_s(t) = c_inf * M(t)``, ``M(t) = 1 + softplus(a(t, R0)) > 1``
+
+    Therefore ``R_s(t0) = R0 + R0*softplus(b) > R0`` (the offset is a learned
+    soft target, not a hard theoretical position), ``R_s`` is strictly
+    increasing and ``D_s > c_inf`` everywhere.  The quadrature is a fixed
+    Gauss-Legendre rule; ``dR_s/dt`` from autograd is checked against the
+    analytic ``D_s`` in the tests.  No position or speed clamp is used.
+
+    The offset and Mach heads are separate MLPs, so the branch can be frozen
+    independently of the AirNet field branch.
+    """
+
+    def __init__(
+        self, *, width: int = 32, depth: int = 5, dtype=torch.float64,
+        device="cpu", time_reference_s: float = 1.0,
+        time_input_mode: str = "legacy",
+        similarity_input_divisor: float = SIMILARITY_INPUT_DIVISOR_DEFAULT,
+        include_r0: bool = True,
+        time_features: str = "linear",
+        chebyshev_degree: int = 0,
+        quadrature_nodes: int = SHOCK_QUADRATURE_NODES,
+    ) -> None:
+        super().__init__()
+        if not math.isfinite(float(time_reference_s)) or float(time_reference_s) <= 0.0:
+            raise ModelError("time_reference_s must be finite and positive")
+        self.time_reference_s = float(time_reference_s)
+        self.time_input_mode = _validate_time_input_mode(time_input_mode)
+        self.similarity_input_divisor = _validate_divisor(similarity_input_divisor)
+        if not isinstance(include_r0, bool):
+            raise ModelError("include_r0 must be a boolean")
+        if time_features not in SHOCK_TIME_FEATURES:
+            raise ModelError(
+                f"shock time_features must be one of {SHOCK_TIME_FEATURES}"
+            )
+        degree = int(chebyshev_degree)
+        if time_features == "chebyshev" and degree < 1:
+            raise ModelError(
+                "chebyshev shock time features require chebyshev_degree >= 1"
+            )
+        if time_features != "chebyshev" and degree != 0:
+            raise ModelError(
+                "chebyshev_degree is only valid with time_features='chebyshev'"
+            )
+        self.chebyshev_degree = degree
+        nodes, weights = np.polynomial.legendre.leggauss(int(quadrature_nodes))
+        if int(nodes.size) < 2:
+            raise ModelError("shock quadrature needs at least two nodes")
+        self.quadrature_nodes = int(nodes.size)
+        self.register_buffer(
+            "quad_nodes",
+            torch.as_tensor(nodes, dtype=dtype, device=device),
+            persistent=False,
+        )
+        self.register_buffer(
+            "quad_weights",
+            torch.as_tensor(weights, dtype=dtype, device=device),
+            persistent=False,
+        )
+        self.include_r0 = include_r0
+        self.time_features = time_features
+        self.dtype = dtype
+        self.device = device
+        # Offset head: a learned positive fraction of R0.  The input is R0 when
+        # R0 is a feature; otherwise a constant feature and the scale remains R0.
+        self.offset_net = _mlp(
+            1, width, depth, dtype=dtype, device=device
+        )
+        # The output layer starts with zero weights and a bias giving
+        # offset/R0 = softplus(1.31) ~= 1.55, i.e. R_s(t0) ~= 0.1275 m at
+        # R0=0.05.  That is above both the measured first-frame shock
+        # (0.1145 m) and the theoretical Rs0 (0.1097 m), so the initial
+        # predicted domain already contains the t0 air observations instead of
+        # excluding the whole first batch.  The soft IC and data losses then
+        # pull the offset to their (different) targets; this is an engineering
+        # initial guess, not a hard physical value.
+        with torch.no_grad():
+            self.offset_net[-1].weight.zero_()
+            self.offset_net[-1].bias.fill_(1.31)
+        if time_features == "linear":
+            time_dim = 1
+        elif time_features == "chebyshev":
+            time_dim = degree
+        else:
+            time_dim = 2
+        mach_input = time_dim + (1 if include_r0 else 0)
+        self.mach_net = _mlp(
+            mach_input, width, depth, dtype=dtype, device=device
+        )
+        # softplus(2.37) ~= 2.46, i.e. the slowly-varying part of M is ~3.46
+        # (D_s ~= 1.18 km/s at the R50 ambient sound speed).  The decaying
+        # initial-Mach baseline supplies the early blast speed; this bias is
+        # the late-time level.  These are engineering initial guesses; the
+        # shock position data and the PDE/RH terms move them.
+        with torch.no_grad():
+            self.mach_net[-1].weight.zero_()
+            self.mach_net[-1].bias.fill_(2.37)
+
+    def scaled_time(
+        self, t: torch.Tensor, time_input: TimeInput | None = None
+    ) -> torch.Tensor:
+        if self.time_input_mode == "legacy":
+            return t / self.time_reference_s
+        if time_input is None:
+            raise ModelError(
+                "similarity time input requires TimeInput(case.t0, case.time_scale)"
+            )
+        if time_input.window is not None:
+            return (t - time_input.origin) / time_input.window
+        return (t - time_input.origin) / (
+            time_input.scale * self.similarity_input_divisor
+        )
+
+    def _time_features(self, t_scaled: torch.Tensor) -> torch.Tensor:
+        if self.time_features == "linear":
+            return t_scaled
+        if self.time_features == "log1p":
+            return torch.cat(
+                [t_scaled, torch.log1p(torch.clamp(t_scaled, min=0.0)) / math.log(2.0)],
+                dim=-1,
+            )
+        if self.time_features == "sqrt":
+            return torch.cat(
+                [t_scaled, torch.sqrt(torch.clamp(t_scaled, min=0.0) + 1.0e-6)],
+                dim=-1,
+            )
+        x = 2.0 * torch.clamp(t_scaled, min=0.0, max=1.0) - 1.0
+        terms = [x]
+        previous, current = torch.ones_like(x), x
+        for _ in range(2, self.chebyshev_degree + 1):
+            previous, current = current, 2.0 * x * current - previous
+            terms.append(current)
+        return torch.cat(terms, dim=-1)
+
+    def _mach_inputs(
+        self, t: torch.Tensor, r0: torch.Tensor, time_input: TimeInput | None,
+    ) -> torch.Tensor:
+        parts = [self._time_features(self.scaled_time(t, time_input))]
+        if self.include_r0:
+            parts.append(r0)
+        return torch.cat(parts, dim=-1)
+
+    def _mach_raw(
+        self, t: torch.Tensor, r0: torch.Tensor,
+        time_input: TimeInput | None, *, detach_parameters: bool,
+    ) -> torch.Tensor:
+        return _functional_mlp(
+            self.mach_net, self._mach_inputs(t, r0, time_input),
+            detach_parameters=detach_parameters,
+        )
+
+    def _offset_raw(
+        self, r0: torch.Tensor, *, detach_parameters: bool,
+    ) -> torch.Tensor:
+        feature = r0 if self.include_r0 else torch.ones_like(r0)
+        return _functional_mlp(
+            self.offset_net, feature, detach_parameters=detach_parameters
+        )
+
+    def _initial_baseline(
+        self, t: torch.Tensor, t0: float, *,
+        mach_initial: float | None, decay_time: float | None,
+    ) -> torch.Tensor:
+        """Decaying initial-Mach baseline, in softplus-inverse units.
+
+        ``M(t) = 1 + softplus(a(t) + b0 exp(-(t-t0)/tau))`` with
+        ``b0 = softplus^{-1}(M0-1)`` and ``M0 = D_s_sep/c_inf``.  This is an
+        output-structure initial guess for the early blast phase, not a label
+        loss and not a hard constraint: ``a(t)`` can cancel it at any time.
+        Without both case values the baseline is exactly zero.
+        """
+        if mach_initial is None or decay_time is None:
+            return torch.zeros_like(t)
+        m0 = float(mach_initial)
+        tau = float(decay_time)
+        if not (math.isfinite(m0) and math.isfinite(tau)):
+            raise ModelError("shock initial Mach and decay time must be finite")
+        if m0 <= 1.0 or tau <= 0.0:
+            return torch.zeros_like(t)
+        if m0 - 1.0 > 700.0:
+            raise ModelError(
+                "shock initial Mach is too large for the softplus-inverse "
+                "baseline; the precursor value is not physical"
+            )
+        b0 = math.log(math.expm1(m0 - 1.0))
+        return b0 * torch.exp(-(t - float(t0)) / tau)
+
+    def forward(
+        self,
+        t: torch.Tensor,
+        r0: torch.Tensor,
+        *,
+        t0: float,
+        c_inf: float,
+        time_input: TimeInput | None = None,
+        detach_parameters: bool = False,
+        mach_initial: float | None = None,
+        decay_time: float | None = None,
+    ) -> ShockFields:
+        """Return ``(R_s, D_s, M)``; ``D_s = dR_s/dt`` by construction.
+
+        ``t0`` is the case's physical model origin and ``c_inf`` the ambient
+        sound speed.  ``detach_parameters=True`` freezes the branch's weights
+        while keeping the time dependence live (air and contact stages).  The
+        optional ``mach_initial``/``decay_time`` pair adds the decaying initial
+        Mach baseline described in :meth:`_initial_baseline`.
+        """
+        if not (math.isfinite(float(t0)) and math.isfinite(float(c_inf))):
+            raise ModelError("shock t0 and c_inf must be finite")
+        if float(c_inf) <= 0.0:
+            raise ModelError("shock c_inf must be positive")
+        t = t.reshape(-1, 1)
+        r0 = r0.reshape(-1, 1)
+        if t.shape != r0.shape:
+            raise ModelError("shock t and R0 must have the same shape")
+        tolerance = 1.0e-15 * max(1.0, abs(float(t0)))
+        if not bool((t >= float(t0) - tolerance).all()):
+            raise ModelError(
+                "the shock branch is defined only for t >= case.t0; "
+                "extrapolating before the model origin is not allowed"
+            )
+        offset = r0 * F.softplus(
+            self._offset_raw(r0, detach_parameters=detach_parameters)
+        )
+        baseline = self._initial_baseline(
+            t, t0, mach_initial=mach_initial, decay_time=decay_time
+        )
+        mach = 1.0 + F.softplus(
+            self._mach_raw(t, r0, time_input, detach_parameters=detach_parameters)
+            + baseline
+        )
+        delta = t - float(t0)
+        half = 0.5 * delta
+        midpoint = 0.5 * (t + float(t0))
+        nodes = self.quad_nodes.to(dtype=t.dtype, device=t.device)
+        weights = self.quad_weights.to(dtype=t.dtype, device=t.device)
+        tau = midpoint + half * nodes.reshape(1, -1)
+        n_points, n_nodes = int(tau.shape[0]), int(tau.shape[1])
+        r0_nodes = r0.expand(-1, n_nodes)
+        baseline_nodes = self._initial_baseline(
+            tau, t0, mach_initial=mach_initial, decay_time=decay_time
+        )
+        mach_nodes = 1.0 + F.softplus(
+            self._mach_raw(
+                tau.reshape(-1, 1), r0_nodes.reshape(-1, 1), time_input,
+                detach_parameters=detach_parameters,
+            ).reshape(n_points, n_nodes) + baseline_nodes
+        )
+        integral = half * (mach_nodes * weights.reshape(1, -1)).sum(
+            dim=1, keepdim=True
+        )
+        radius = r0 + offset + float(c_inf) * integral
+        speed = float(c_inf) * mach
+        if not bool(torch.isfinite(radius).all() and torch.isfinite(speed).all()):
+            raise ModelError("predicted shock radius or speed is not finite")
+        if not bool((radius > r0).all()):
+            raise ModelError("predicted shock radius must stay above R0")
+        return ShockFields(radius=radius, speed=speed, mach=mach)
+
+    def describe(self) -> dict[str, Any]:
+        return {
+            "name": "ShockNet",
+            "inputs": (
+                ["t_s", "R0_m"] if self.include_r0 else ["t_s"]
+            ),
+            "outputs": ["R_s", "D_s"],
+            "parameterization": (
+                "R_s = R0 + R0*softplus(b(R0)) + c_inf*integral(t0,t) "
+                "of (1+softplus(a(tau,R0))) dtau; D_s = c_inf*(1+softplus(a))"
+            ),
+            "time_features": self.time_features,
+            "chebyshev_degree": self.chebyshev_degree,
+            "include_r0": self.include_r0,
+            "quadrature_nodes": self.quadrature_nodes,
+            "width": self.mach_net[0].out_features,
+            "depth": sum(isinstance(m, nn.Linear) for m in self.mach_net),
+            "parameters": sum(p.numel() for p in self.parameters()),
+            "time_reference_s": self.time_reference_s,
+            "time_input": self.time_input_mode,
+            "time_origin_rule": (
+                "zero" if self.time_input_mode == "legacy" else "case.t0"
+            ),
+            "time_scale_rule": (
+                "time_reference_s" if self.time_input_mode == "legacy"
+                else "case.time_scale"
+            ),
+            "similarity_input_divisor": self.similarity_input_divisor,
+        }
+
+
 def closure_from_precursor(precursor: Mapping[str, Any], *, like: torch.Tensor) -> JWLClosure:
     jwl = precursor["jwl"]
 
@@ -675,7 +1092,11 @@ __all__ = [
     "JWLClosure",
     "ModelError",
     "R0_INPUT_GATE_MODES",
+    "SHOCK_QUADRATURE_NODES",
+    "SHOCK_TIME_FEATURES",
     "Scales",
+    "ShockFields",
+    "ShockNet",
     "SIMILARITY_INPUT_DIVISOR_DEFAULT",
     "TIME_INPUT_MODES",
     "TimeInput",

@@ -124,9 +124,12 @@ def _air_fields_at(
     batch: CaseBatch,
     *,
     chunk_size: int,
+    shock_fn: Any | None = None,
+    time_input: Any | None = None,
 ) -> dict[str, Any]:
     if torch is None:  # pragma: no cover
         raise LossError("PyTorch is required")
+    clock = case.time_input if time_input is None else time_input
     if batch.t_data.numel() == 0:
         empty = np.zeros(0, dtype=np.float64)
         return {
@@ -155,12 +158,19 @@ def _air_fields_at(
             t = t_all[start:stop].clone()
             radius = radius_all[start:stop].clone()
             r0 = torch.full_like(t, float(case.charge_radius_m))
-            rs, ds = case.shock_tensors(t)
+            if shock_fn is None:
+                rs, ds = case.shock_tensors(t)
+                shock_radius = None
+            else:
+                predicted_shock = shock_fn(t)
+                rs = predicted_shock.radius.detach().reshape(-1)
+                ds = predicted_shock.speed.detach().reshape(-1)
+                shock_radius = rs.reshape(-1, 1)
             try:
                 contact = contact_net(
                     t.reshape(-1, 1), r0.reshape(-1, 1),
                     rs.reshape(-1, 1), ds.reshape(-1, 1),
-                    _closure_for(case), time_input=case.time_input,
+                    _closure_for(case), time_input=clock,
                     create_graph=False,
                 )
             except ModelError:
@@ -172,7 +182,8 @@ def _air_fields_at(
                 continue
             contact = _detach_contact(contact)
             zeta, inside, _outside = data_coordinates(
-                radius=radius, t=t, contact=contact, case=case
+                radius=radius, t=t, contact=contact, case=case,
+                shock_radius=shock_radius,
             )
             inside_all[start:stop] = (
                 inside.reshape(-1).detach().cpu().numpy().astype(bool)
@@ -182,7 +193,7 @@ def _air_fields_at(
                     fields = air_net(
                         zeta.detach().reshape(-1, 1), t.reshape(-1, 1),
                         r0.reshape(-1, 1), _scales_for(case),
-                        time_input=case.time_input,
+                        time_input=clock,
                     )
                 except ModelError:
                     failure_all[start:stop] = True
@@ -270,19 +281,28 @@ def _contact_errors(
     contact_net: ContactNet,
     case: CaseData,
     batch: CaseBatch,
+    *,
+    shock_fn: Any | None = None,
+    time_input: Any | None = None,
 ) -> dict[str, Any]:
     n = int(batch.t_contact.numel())
     if n == 0:
         return _empty_contact_report()
+    clock = case.time_input if time_input is None else time_input
     try:
         with torch.enable_grad():
             t = batch.t_contact.detach().reshape(-1).clone()
             r0 = torch.full_like(t, float(case.charge_radius_m))
-            rs, ds = case.shock_tensors(t)
+            if shock_fn is None:
+                rs, ds = case.shock_tensors(t)
+            else:
+                predicted_shock = shock_fn(t)
+                rs = predicted_shock.radius.detach().reshape(-1)
+                ds = predicted_shock.speed.detach().reshape(-1)
             fields = contact_net(
                 t.reshape(-1, 1), r0.reshape(-1, 1),
                 rs.reshape(-1, 1), ds.reshape(-1, 1),
-                _closure_for(case), time_input=case.time_input,
+                _closure_for(case), time_input=clock,
                 create_graph=False,
             )
     except ModelError as error:
@@ -392,13 +412,45 @@ def evaluate_batch(
     include_pde: bool = False,
     pde_points: int = 2048,
     diagnostic_seed: int = 0,
+    shock_fn: Any | None = None,
+    time_input: Any | None = None,
 ) -> dict[str, Any]:
     settings = settings or EvaluationSettings()
     started = time.perf_counter()
     air = _air_fields_at(
-        contact_net, air_net, case, batch, chunk_size=settings.chunk_size
+        contact_net, air_net, case, batch, chunk_size=settings.chunk_size,
+        shock_fn=shock_fn, time_input=time_input,
     )
-    contact = _contact_errors(contact_net, case, batch)
+    contact = _contact_errors(
+        contact_net, case, batch, shock_fn=shock_fn, time_input=time_input
+    )
+    shock_report = None
+    if shock_fn is not None and batch.t_contact.numel():
+        times = batch.t_contact.detach().reshape(-1)
+        with torch.enable_grad():
+            predicted_shock = shock_fn(times)
+            reference, _speed = case.shock.position_and_derivative_torch(times)
+        usable = torch.as_tensor(
+            [case.shock.has_slope(float(t)) for t in times.cpu().numpy()],
+            dtype=torch.bool, device=times.device,
+        )
+        usable = usable & torch.isfinite(reference.reshape(-1))
+        if bool(usable.any()):
+            error = (
+                predicted_shock.radius.detach().reshape(-1)[usable]
+                - reference.reshape(-1)[usable]
+            ) / float(case.length_scale)
+            shock_report = {
+                "shock_rmse_Rsep": float(torch.sqrt(torch.mean(error ** 2))),
+                "shock_max_abs_Rsep": float(torch.max(torch.abs(error))),
+                "shock_n": int(usable.sum()),
+            }
+        else:
+            shock_report = {
+                "shock_rmse_Rsep": None,
+                "shock_max_abs_Rsep": None,
+                "shock_n": 0,
+            }
     n = int(air["inside"].size)
     fields: dict[str, Any] = {}
     errors: dict[str, np.ndarray] = {}
@@ -491,12 +543,18 @@ def evaluate_batch(
             "contact_violation_coverage": contact["coverage"],
             "contact_evaluable_coverage": contact["evaluable_coverage"],
         })
+    if shock_report is not None and shock_report.get("shock_rmse_Rsep") is not None:
+        metrics["shock_rmse_Rsep"] = float(shock_report["shock_rmse_Rsep"])
+        metrics["shock_max_abs_Rsep"] = float(
+            shock_report["shock_max_abs_Rsep"]
+        )
     elapsed = time.perf_counter() - started
     report = {
         "schema_version": 1,
         "case_id": case.case_id,
         "air": air_report,
         "contact": {key: value for key, value in contact.items() if key != "data"},
+        "shock": shock_report,
         "metrics": metrics,
         "timing": {
             "wall_time_s": elapsed,
@@ -623,6 +681,13 @@ def selection_from_report(
         raw_score = float(np.mean(available_rmse))
         if contact.get("violation_rmse") is not None:
             raw_score += float(contact["violation_rmse"])
+        shock = report.get("shock")
+        if shock is not None:
+            shock_rmse = shock.get("shock_rmse_Rsep")
+            if shock_rmse is None:
+                gate_reasons.append("no evaluable shock label")
+            else:
+                raw_score += float(shock_rmse)
     # De-duplicate gate reasons while preserving order.
     deduped = list(dict.fromkeys(gate_reasons))
     qualified = not deduped and raw_score is not None

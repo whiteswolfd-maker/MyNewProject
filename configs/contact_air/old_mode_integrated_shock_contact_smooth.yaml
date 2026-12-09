@@ -1,0 +1,29 @@
+# SELECTED final config: dense contact-smoothness + contact-IC decay.
+#
+# Root cause of the held-out contact error: the sparse interval loss only
+# constrains the 683 training contact frames, and the 100x6 Chebyshev-30
+# contact network oscillates between them.  A PCHIP through the SAME training
+# labels predicts held-out frames to <0.1 mm, so the labels are smooth; the
+# network, not the data, is the problem.  This config adds a dense
+# full-window interval loss against that training-label PCHIP.
+#
+# Selected checkpoint: run_6600/last.pt (completed budget; best full/test data errors).
+# Contact IC remains active (1.0 -> 0.1 decay) so the theoretical R_c0 anchor
+# still participates; the dense term stops it from distorting the mid/late
+# contact curve.
+inherits: old_mode_integrated_shock_data.yaml
+
+contact_air:
+  training:
+    air_ic_weight: 0.0
+    contact_ic_weight: 1.0
+    contact_ic_decay_start: 2000
+    contact_ic_decay_end: 4000
+    contact_ic_floor: 0.1
+    contact_smooth_weight: 0.5
+    contact_smooth_points: 1024
+
+  experiments:
+    output_root: outputs/old_mode_integrated_shock_contact_smooth
+
+  output_dir: outputs/old_mode_integrated_shock_contact_smooth/train

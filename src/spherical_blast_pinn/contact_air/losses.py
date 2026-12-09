@@ -24,7 +24,14 @@ import torch
 
 from .data import CaseData
 from .mapping import MappedGeometry, Residuals, assemble_residuals
-from .models import AirFields, AirNet, ContactFields, Scales, TimeInput
+from .models import (
+    AirFields,
+    AirNet,
+    ContactFields,
+    Scales,
+    ShockFields,
+    TimeInput,
+)
 from .sampling import CaseBatch
 
 
@@ -189,19 +196,24 @@ def air_ic_loss(
     scales: Scales,
     *,
     functional: bool = False,
+    time_input: TimeInput | None = None,
 ) -> TermResult:
     """Uniform separated-air layer on ``0 < zeta < 1`` at ``t=t0``.
 
     There is no ambient sub-interval: the right edge is the shock surface.
+    ``time_input`` defaults to ``case.time_input`` for the legacy callers; the
+    trainer passes its fixed normalization so every AirNet term sees one clock.
     """
     zeta = batch.zeta_ic
     if zeta.numel() == 0:
         return TermResult(total=_zero(batch.t_ic), counts={"ic": 0})
+    if time_input is None:
+        time_input = case.time_input
     t = torch.full_like(zeta, float(case.t0))
     r0 = torch.full_like(zeta, float(case.charge_radius_m))
     fields = _air_fields_at(
         net, zeta, t, r0, scales,
-        functional=functional, time_input=case.time_input,
+        functional=functional, time_input=time_input,
     )
     term = (
         _mse(fields.density - case.rho_scale, case.rho_scale)
@@ -272,13 +284,32 @@ def right_loss(
     case: CaseData,
     scales: Scales,
     functional: bool = False,
+    shock_speed: torch.Tensor | None = None,
+    time_input: TimeInput | None = None,
 ) -> TermResult:
-    """Finite-Mach RH post-shock state at the inner side of ``zeta=1``."""
+    """Finite-Mach RH post-shock state at the inner side of ``zeta=1``.
+
+    ``shock_speed`` is the predicted ``D_s`` in the autonomous-shock model.
+    When it is ``None`` the measured trajectory is used (legacy conditional
+    path).  The RH targets depend on whichever speed is supplied; they are not
+    silently detached when the speed is predicted.  ``time_input`` defaults to
+    ``case.time_input``; the trainer passes its fixed normalization.
+    """
     t = batch.t_right
     if t.numel() == 0:
         return TermResult(total=_zero(batch.t_ic), counts={"right": 0})
-    _, shock_speed = case.shock_tensors(t.reshape(-1))
-    speed = shock_speed.reshape(-1, 1)
+    if time_input is None:
+        time_input = case.time_input
+    if shock_speed is None:
+        _, measured_speed = case.shock_tensors(t.reshape(-1))
+        speed = measured_speed.reshape(-1, 1)
+    else:
+        speed = shock_speed.reshape(-1, 1)
+        if speed.numel() != t.numel():
+            raise LossError(
+                f"predicted shock speed has {speed.numel()} entries but the "
+                f"right-boundary batch has {t.numel()} times"
+            )
     state = finite_mach_rh_state(
         speed, gamma=case.gamma_air,
         ambient_density=case.ambient_density,
@@ -288,7 +319,7 @@ def right_loss(
     r0 = torch.full_like(t, float(case.charge_radius_m))
     fields = _air_fields_at(
         net, zeta, t, r0, scales,
-        functional=functional, time_input=case.time_input,
+        functional=functional, time_input=time_input,
     )
     term = (
         _mse(fields.density - state["density"], case.rho_scale)
@@ -305,15 +336,99 @@ def right_loss(
     )
 
 
+def shock_ic_loss(shock: ShockFields, case: CaseData) -> TermResult:
+    """Soft initial shock position at ``t0``.
+
+    The target is the precursor's ``Rs0 = R_sep + D_s_sep*epsilon``.  The
+    branch is not hard-wired to it: the learned positive offset is what the
+    loss moves, so the theoretical and measured initial positions can differ
+    and both remain visible.
+    """
+    target = float(case.initial.Rs0)
+    term = _mse(
+        shock.radius.reshape(-1) - target, float(case.length_scale)
+    )
+    return TermResult(
+        total=term, counts={"shock_ic": int(shock.radius.numel())},
+        parts={"shock_ic": float(term.detach())},
+    )
+
+
+def shock_data_loss(
+    shock: ShockFields, batch: CaseBatch, case: CaseData,
+) -> TermResult:
+    """Shock-position supervision from the extracted training trajectory.
+
+    Only times sampled from the training-subset frames reach this term; the
+    held-out validation/test shock labels are never read.  ``D_s`` labels are
+    not added: the reference PCHIP derivative is a diagnostic, not a network
+    speed target.
+    """
+    t = getattr(batch, "t_shock_data", None)
+    if t is None or t.numel() == 0:
+        return TermResult(total=_zero(shock.radius), counts={"shock_data": 0})
+    # On a training frame subset, the interpolation must be built only from
+    # that subset's frames; otherwise a PCHIP stencil could borrow a held-out
+    # neighbouring frame.  ``shock_supervision`` is set by subset_frames().
+    reference_trajectory = getattr(case, "shock_supervision", None)
+    if reference_trajectory is None:
+        reference_trajectory = case.shock
+    reference, _ = reference_trajectory.position_and_derivative_torch(
+        t.reshape(-1)
+    )
+    reference = reference.reshape(-1, 1)
+    if reference.numel() != shock.radius.numel():
+        raise LossError(
+            f"shock data batch has {reference.numel()} labels but the prediction "
+            f"has {shock.radius.numel()} values"
+        )
+    finite = torch.isfinite(reference)
+    if not bool(finite.all()):
+        raise LossError(
+            "a valid training shock label is non-finite; the reference "
+            "trajectory must not carry NaN under a sampled valid time"
+        )
+    term = _mse(shock.radius - reference, float(case.length_scale))
+    return TermResult(
+        total=term, counts={"shock_data": int(shock.radius.numel())},
+        parts={"shock_data": float(term.detach())},
+    )
+
+
+def combine_shock(
+    *, ic: TermResult, data: TermResult, rh: TermResult, pde: TermResult,
+    ic_weight: float, data_weight: float, rh_weight: float, pde_weight: float,
+) -> TermResult:
+    """Weighted four-term shock-stage loss with traceable contributions."""
+    terms = {
+        "shock_ic": (ic, float(ic_weight)),
+        "shock_data": (data, float(data_weight)),
+        "shock_rh": (rh, float(rh_weight)),
+        "shock_pde": (pde, float(pde_weight)),
+    }
+    total = _zero(ic.total)
+    counts: dict[str, int] = {}
+    parts: dict[str, float] = {}
+    for name, (term, weight) in terms.items():
+        total = total + weight * term.total
+        counts.update(term.counts)
+        parts.update(term.parts)
+        parts[f"{name}_weight"] = weight
+        parts[f"{name}_weighted"] = weight * float(term.total.detach())
+    return TermResult(total=total, counts=counts, parts=parts)
+
+
 def data_coordinates(
     *, radius: torch.Tensor, t: torch.Tensor, contact: ContactFields,
-    case: CaseData,
+    case: CaseData, shock_radius: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, int]:
     """Recompute ``zeta`` from the predicted contact and the shock.
 
     ``contact.radius`` may be live (contact stage) or detached (air stage).
-    Points with ``L <= 0`` or ``zeta`` outside ``[0,1]`` are reported and
-    excluded; they are never clamped into the domain.
+    ``shock_radius`` is the predicted ``R_s`` in the autonomous model; when it
+    is ``None`` the measured trajectory is used (legacy path).  Points with
+    ``L <= 0`` or ``zeta`` outside ``[0,1]`` are reported and excluded; they
+    are never clamped into the domain.
     """
     radius = radius.reshape(-1, 1)
     t_flat = t.reshape(-1)
@@ -324,8 +439,16 @@ def data_coordinates(
             f"{radius.numel()} points; the prediction must be evaluated at the "
             "observation times"
         )
-    shock_radius, _ = case.shock_tensors(t_flat)
-    rs = shock_radius.reshape(-1, 1)
+    if shock_radius is None:
+        measured_radius, _ = case.shock_tensors(t_flat)
+        rs = measured_radius.reshape(-1, 1)
+    else:
+        rs = shock_radius.reshape(-1, 1)
+        if rs.numel() != radius.numel():
+            raise LossError(
+                f"predicted shock radius has {rs.numel()} entries but the data "
+                f"batch has {radius.numel()} points"
+            )
     length = rs - rc
     positive = torch.isfinite(length) & (length > 0.0)
     safe_length = torch.where(positive, length, torch.ones_like(length))
@@ -334,6 +457,33 @@ def data_coordinates(
     zeta = torch.where(inside, zeta, torch.zeros_like(zeta))
     outside_count = int((~inside).detach().sum())
     return zeta, inside, outside_count
+
+
+def domain_partition_counts(
+    *, radius: torch.Tensor, contact_radius: torch.Tensor,
+    shock_radius: torch.Tensor,
+) -> dict[str, int]:
+    """Count observations inside the contact, inside the shock, and outside.
+
+    The split is reported separately because an autonomous shock that is too
+    small excludes measurements on the shock side, while a contact surface
+    that is too large excludes them on the contact side.  A single "outside"
+    count cannot distinguish a shrinking predicted domain from a data problem.
+    """
+    radius = radius.reshape(-1)
+    rc = contact_radius.reshape(-1)
+    rs = shock_radius.reshape(-1)
+    if not (radius.numel() == rc.numel() == rs.numel()):
+        raise LossError("domain partition inputs must have the same length")
+    below = radius < rc
+    above = radius > rs
+    length = rs - rc
+    inside = (length > 0.0) & ~below & ~above
+    return {
+        "inside_contact": int(below.detach().sum()),
+        "outside_shock": int(above.detach().sum()),
+        "inside_domain": int(inside.detach().sum()),
+    }
 
 
 def air_data_loss(
@@ -345,15 +495,33 @@ def air_data_loss(
     *,
     functional: bool = False,
     pressure_loss: str = "linear",
+    shock_radius: torch.Tensor | None = None,
+    time_input: TimeInput | None = None,
 ) -> TermResult:
-    """Per-field masked data loss with the position mapping from ``R_c``/``R_s``."""
+    """Per-field masked data loss with the position mapping from ``R_c``/``R_s``.
+
+    ``time_input`` defaults to ``case.time_input``; the trainer passes its
+    fixed normalization so data, PDE, interface and RH terms share one clock.
+    """
+    if time_input is None:
+        time_input = case.time_input
     if batch.t_data.numel() == 0:
         return TermResult(total=_zero(batch.t_ic), counts={
             "data_rho": 0, "data_u": 0, "data_p": 0,
             "data_domain_valid": 0, "data_outside_domain": 0,
+            "data_inside_contact": 0, "data_outside_shock": 0,
         })
     zeta, inside, outside_count = data_coordinates(
         radius=batch.radius_data, t=batch.t_data, contact=contact, case=case,
+        shock_radius=shock_radius,
+    )
+    if shock_radius is None:
+        predicted_rs, _ = case.shock_tensors(batch.t_data.reshape(-1))
+    else:
+        predicted_rs = shock_radius
+    partition = domain_partition_counts(
+        radius=batch.radius_data, contact_radius=contact.radius,
+        shock_radius=predicted_rs,
     )
     inside = inside.reshape(-1)
     in_domain = int(inside.detach().sum())
@@ -366,7 +534,7 @@ def air_data_loss(
     r0 = torch.full_like(batch.t_data, float(case.charge_radius_m))
     fields = _air_fields_at(
         net, zeta, batch.t_data, r0, scales,
-        functional=functional, time_input=case.time_input,
+        functional=functional, time_input=time_input,
     )
     if pressure_loss not in ("linear", "log"):
         raise LossError(f"unknown pressure_data_loss {pressure_loss!r}")
@@ -396,8 +564,17 @@ def air_data_loss(
         total = total + term
         counts[f"data_{name}"] = count
         parts[f"data_{name}"] = float(term.detach())
+    radius_num = int(batch.radius_data.numel())
     counts["data_domain_valid"] = in_domain
     counts["data_outside_domain"] = outside_count
+    counts["data_inside_contact"] = partition["inside_contact"]
+    counts["data_outside_shock"] = partition["outside_shock"]
+    parts["data_inside_contact_fraction"] = (
+        partition["inside_contact"] / float(radius_num) if radius_num else 0.0
+    )
+    parts["data_outside_shock_fraction"] = (
+        partition["outside_shock"] / float(radius_num) if radius_num else 0.0
+    )
     return TermResult(total=total, counts=counts, parts=parts)
 
 
@@ -664,6 +841,7 @@ __all__ = [
     "air_ic_loss",
     "combine_air",
     "combine_contact",
+    "combine_shock",
     "contact_data_loss",
     "contact_ic_loss",
     "contact_point_loss",
@@ -671,6 +849,7 @@ __all__ = [
     "contact_violation_cells_rmse",
     "contact_violation_rmse",
     "data_coordinates",
+    "domain_partition_counts",
     "finite_mach_rh_state",
     "interface_loss",
     "masked_rmse",
@@ -678,4 +857,6 @@ __all__ = [
     "residual_scales",
     "right_loss",
     "schedule_weights",
+    "shock_data_loss",
+    "shock_ic_loss",
 ]

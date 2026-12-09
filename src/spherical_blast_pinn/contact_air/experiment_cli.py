@@ -496,7 +496,8 @@ def _require_alternating(section: Mapping[str, Any]) -> None:
         raise ExperimentCommandError(
             f"controlled experiments require training_mode='alternating' "
             f"(current {mode!r}); set experiments.allow_joint=true only for "
-            "the explicit old-design joint branch"
+            "the explicit old-design joint branch (with or without the "
+            "additional ShockNet update)"
         )
 
 
@@ -607,13 +608,53 @@ def command_run_experiment(args) -> int:
     )
     seed_everything(init_seed)
     contact_net, air_net = _cli()._networks(training_section)
-    init_sha = parameter_fingerprint({
+    shock_net = _cli()._shock_network(training_section)
+    shock_init_path: str | None = None
+    shock_init = (
+        training_section.get("training", {}) or {}
+    ).get("shock_init_checkpoint")
+    if shock_init and shock_net is not None:
+        init_path = Path(str(shock_init))
+        if not init_path.is_absolute():
+            init_path = Path(config.root) / init_path
+        if not init_path.is_file():
+            raise ExperimentCommandError(
+                f"shock_init_checkpoint {init_path} does not exist"
+            )
+        payload_init = torch.load(
+            init_path, map_location="cpu", weights_only=False
+        )
+        state_init = (
+            payload_init.get("state_dict", payload_init)
+            if isinstance(payload_init, Mapping) else payload_init
+        )
+        if not isinstance(state_init, Mapping):
+            raise ExperimentCommandError(
+                f"{init_path}: shock initialisation has no state_dict"
+            )
+        try:
+            shock_net.load_state_dict(state_init)
+        except Exception as error:
+            raise ExperimentCommandError(
+                f"{init_path}: shock initialisation does not match the "
+                f"configured ShockNet: {type(error).__name__}: {error}"
+            ) from error
+        shock_init_path = str(init_path)
+    init_networks: dict[str, Any] = {
         "contact": contact_net, "air": air_net,
-    })
+    }
+    if shock_net is not None:
+        init_networks["shock"] = shock_net
+    init_sha = parameter_fingerprint(init_networks)
     train_config = _cli()._train_config(training_section, None)
+    signature_networks: dict[str, Any] = {
+        "contact": contact_net, "air": air_net,
+    }
+    if shock_net is not None:
+        signature_networks["shock"] = shock_net
     signature = training_signature(
         train_config,
-        networks={"contact": contact_net, "air": air_net},
+        networks=signature_networks,
         time_input={
             "mode": contact_net.time_input_mode,
             "divisor": contact_net.similarity_input_divisor,
@@ -621,6 +662,14 @@ def command_run_experiment(args) -> int:
             "r0_input_gate": air_net.r0_input_gate,
             "include_r0_contact": contact_net.include_r0_feature,
             "include_r0_air": air_net.include_r0,
+            "shock": None if shock_net is None else {
+                "time_input_mode": shock_net.time_input_mode,
+                "time_features": shock_net.time_features,
+                "chebyshev_degree": shock_net.chebyshev_degree,
+                "quadrature_nodes": shock_net.quadrature_nodes,
+            },
+            "window_s": train_config.time_input_window_s,
+            "shock_init_checkpoint": shock_init_path,
         },
     )
     identity = build_identity(
@@ -645,6 +694,7 @@ def command_run_experiment(args) -> int:
         extra={
             "manifest_path": str(args.manifest),
             "cache_path": str(cache_path),
+            "shock_init_checkpoint": shock_init_path,
         },
     )
     # Refuse silent overwrite and verify identity before doing any work.
@@ -718,6 +768,7 @@ def command_run_experiment(args) -> int:
             cases=[train_case],
             contact_net=contact_net,
             air_net=air_net,
+            shock_net=shock_net,
             config=train_config,
             output_dir=run_dir,
             external_validation_cases=[val_case],
@@ -759,6 +810,7 @@ def command_run_experiment(args) -> int:
                     "metrics": case_report.get("metrics"),
                     "air": case_report.get("air"),
                     "contact": case_report.get("contact"),
+                    "shock": case_report.get("shock"),
                     "selection": case_report.get("selection"),
                 }
                 for case_report in verdict.get("cases", [])
@@ -777,11 +829,19 @@ def command_run_experiment(args) -> int:
             print(f"resumed {identifier} at loop {start_loop}")
         result = trainer.train()
         validation = result["last_validation"]
-        validation["task_statement"] = (
-            "same-condition reconstruction given the measured shock trajectory "
-            "Rs(t), dRs/dt; Rs and Ds are common external inputs, not model "
-            "predictions"
-        )
+        if bool(train_config.autonomous_shock):
+            validation["task_statement"] = (
+                "autonomous validation: ContactNet/AirNet are evaluated on the "
+                "PREDICTED Rs(t), dRs/dt from ShockNet; the measured shock is "
+                "read only as the held-out shock-position score.  This is "
+                "distinct from the legacy measured-shock evaluate-split path."
+            )
+        else:
+            validation["task_statement"] = (
+                "same-condition reconstruction given the measured shock "
+                "trajectory Rs(t), dRs/dt; Rs and Ds are common external "
+                "inputs, not model predictions"
+            )
         validation.update({
             "case_id": case_id,
             "experiment_id": identifier,
@@ -1014,6 +1074,10 @@ def _spec_command(
 
 CHECKPOINT_FORMAT = "spherical_blast_pinn.contact_air_checkpoint"
 CHECKPOINT_VERSION = 5
+# Version 6 adds the autonomous ShockNet branch.  The experiment completion
+# check must accept both: old conditional runs are version 5, integrated
+# old-joint + shock runs are version 6.
+CHECKPOINT_VERSIONS = (5, 6)
 
 
 def _inspect_checkpoint(
@@ -1042,10 +1106,15 @@ def _inspect_checkpoint(
             f"checkpoint format {payload.get('format')!r} is not "
             f"{CHECKPOINT_FORMAT!r}"
         )
-    if payload.get("version") != CHECKPOINT_VERSION:
+    version = payload.get("version")
+    if version not in CHECKPOINT_VERSIONS:
         problems.append(
-            f"checkpoint version {payload.get('version')!r} is not "
-            f"{CHECKPOINT_VERSION}"
+            f"checkpoint version {version!r} is not one of "
+            f"{CHECKPOINT_VERSIONS}"
+        )
+    if version == 6 and not isinstance(payload.get("shock_net"), Mapping):
+        problems.append(
+            "version-6 checkpoint has no ShockNet state block"
         )
     experiment = payload.get("experiment")
     if not isinstance(experiment, Mapping):
@@ -2109,7 +2178,14 @@ def command_evaluate_split(args) -> int:
         protocol=protocol,
     )
     contact_net, air_net = _cli()._networks(section)
-    payload = _cli()._load_checkpoint(Path(checkpoint), contact_net, air_net)
+    # A version-6 checkpoint carries ShockNet even though this evaluation is
+    # the old conditional contact/air task against measured R_s.  Build the
+    # branch when configured so the checkpoint can be loaded and inspected;
+    # the evaluation itself still uses only ContactNet/AirNet.
+    shock_net = _cli()._shock_network(section)
+    payload = _cli()._load_checkpoint(
+        Path(checkpoint), contact_net, air_net, shock_net
+    )
     saved = payload.get("experiment")
     if not isinstance(saved, Mapping):
         raise ExperimentCommandError(

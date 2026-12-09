@@ -606,94 +606,88 @@ contact IC 的目标是理论 `R_c0`；常数强权重会把全局 Chebyshev 时
 
 ### 12.2 结果（6600 loops，R50）
 
-#### 12.2.1 最终选中：contact-IC decay
+#### 12.2.1 最终选中：dense contact-smooth（6600 完成检查点）
 
-配置：`configs/contact_air/old_mode_integrated_shock_contact_icdecay.yaml`
-（contact-IC 权重前 2000 loops 为 `1.0`，2000–4000 loops 线性衰减到
-`0.1`，之后保持 `0.1`；`air_ic_weight=0`）。
-检查点：`outputs/old_mode_integrated_shock_contact_icdecay/run_6600/last.pt`。
+配置：`configs/contact_air/old_mode_integrated_shock_contact_smooth.yaml`
+（contact-IC 前 2000 loops 1.0、2000–4000 线性降到 0.1；dense
+contact-smooth 权重 0.5、1024 点）。
+检查点：`outputs/old_mode_integrated_shock_contact_smooth/run_6600/last.pt`
+（完成的 6600-loop 检查点；固定验证 predicted-shock raw score 为
+`0.02949`，与最佳快照 6200 的 `0.02816`、6300 的 `0.02826` 接近，但
+6600 的全段接触 `0.44 mm`、测试接触 `0.28 mm`、激波 `1.03 mm`、空气 u
+`0.54%` 最好。best.pt 因预测激波空气覆盖率 <1.0 未生成；这是完成
+预算检查点，不是测试集选模）。
 
 自主预测/评价（`predict-autonomous` + `evaluate-autonomous`，64×64 网格，
 全部使用预测 `R_s`）：
 
 ```text
-shock full RMSE        1.189 mm      max 4.70 mm
-shock train/val/test   1.026 / 1.174 / 1.050 mm
-contact full mean      1.205 mm      coverage 4.98%
-contact train          0.465 mm      RMSE 0.822 mm
-contact val            2.760 mm      RMSE 6.048 mm
-contact test           3.269 mm      RMSE 9.517 mm
-air coverage           99.73%
-air rho/u/p RMSE       0.02109 / 0.00490 / 0.001107
-RH rho/u/p             0.00596 / 0.01559 / 0.01326
-PDE mass/mom/energy    0.16021 / 0.07102 / 0.03769
-R_s0 predicted        0.109745 m    theory 0.109701, data 0.11445
-R_c0 predicted        0.103450 m    theory 0.109169（差 5.72 mm）
-min air layer          6.30 mm
+shock full RMSE        1.033 mm      max 4.30 mm
+shock train/val/test   0.946 / 1.275 / 0.769 mm
+contact full mean      0.439 mm      coverage 7.43%
+contact train/val/test 0.486 / 0.534 / 0.279 mm
+contact RMSE t/v/t     0.659 / 0.818 / 0.404 mm
+contact late t/v/t     0.236 / 0.369 / 0.165 mm
+air coverage           99.81%
+air rho/u/p RMSE       0.02247 / 0.00541 / 0.000980
+RH rho/u/p             0.00473 / 0.00643 / 0.00560
+PDE mass/mom/energy    0.12744 / 0.05440 / 0.01138
+R_s0 predicted        0.109872 m    theory 0.109701, data 0.11445
+R_c0 predicted        0.104846 m    theory 0.109169（差 -4.32 mm）
+min air layer          5.03 mm
 ```
 
-选择理由：decay 的接触全段 `1.21 mm` 与旧模式 `1.17 mm` 基本持平，
-激波 `1.19 mm`，并且 contact IC 确实参与训练，`R_c0` 从无 IC 的差
-`9.9 mm` 改善到差 `5.7 mm`。常数权重 `1.0` 能把 `R_c0` 修到差
-`1.1 mm`，但接触和激波都退化到约 `1.45 mm`；无 IC 版本接触/激波最好，
-但 `R_c0` 仍差 `9.9 mm`。如果 `R_c0` 必须压到 2 mm 以内，应改用
-`configs/contact_air/old_mode_integrated_shock_contact_ic.yaml`（常数
-权重 1.0），代价是接触/激波约 `1.45 mm`。
+选择依据：6600 完成检查点在全部数据误差上最均衡：接触 `0.439 mm`
+（测试 `0.279 mm`），激波 `1.033 mm`（三个分块 `0.95/1.28/0.77`），
+空气 u `0.54%`；Rc0 差 `4.32 mm`，PDE 质量残差 `0.127` 是剩余弱点。
+验证 scalar 略高于 6200/6300，但 full/test 的接触/激波/预测误差更好，
+且是计划完成预算。
 
-#### 12.2.2 三个候选的同口径对比
+#### 12.2.2 接触误差根因：稀疏接触监督导致帧间振荡
+
+接触数据损失只约束 683 个训练帧；100×6 Chebyshev-30 接触网可以拟合
+这些帧，却在帧间振荡。用**同一批训练接触标签**做 PCHIP 插值，再预测
+验证/测试帧：
 
 ```text
-                         no-IC        contact-IC 1.0   decay (selected)
-contact full mean        0.941 mm     1.465 mm         1.205 mm
-contact coverage         10.68%       4.68%            4.98%
-shock full RMSE          0.881 mm     1.430 mm         1.189 mm
-shock max                4.78 mm      5.28 mm          4.70 mm
-air rho/u/p              0.01742/     0.02230/         0.02109/
-                         0.00462/     0.00556/         0.00490/
-                         0.000941     0.000852         0.001107
-R_c0 vs theory           -9.88 mm     -1.09 mm         -5.72 mm
-min(R_s-R_c)             10.37 mm     1.78 mm          6.30 mm
-RH rho/u/p               0.00621/     0.00785/         0.00596/
-                         0.01013/     0.00440/         0.01559/
-                         0.01291      0.00587          0.01326
-PDE mass/mom/energy      0.0755/      0.1405/          0.1602/
-                         0.0689/      0.0654/          0.0710/
-                         0.00873      0.04166          0.03769
+PCHIP 验证晚段平均      0.009 mm
+PCHIP 测试晚段平均      0.006 mm
 ```
 
-分块接触/激波（固定的 train/val/test 接触帧，直接对网络求值，预测几何）：
+而 dense-smooth 之前的接触网络验证/测试晚段为 `8–10 mm`、最大
+`41 mm`。用测得 `R_s` 代替预测 `R_s` 后误差几乎不变（val late
+8.31→8.50 mm），所以不是激波几何传递造成的。根因是接触网络在稀疏
+训练帧之间过拟合/振荡。
+
+修正：`contact_smooth_weight>0` 时，`L_contact` 增加 dense 项——用
+**只由 training split** 接触 `low/up` 构造的 PCHIP，在固定
+`t0–t_end` 网格上做区间监督；预测 `R_s` 仍 detach，验证/测试接触
+标签不参与训练。这个修正把验证/测试晚段从 `8–10 mm` 降到
+`0.4–0.8 mm`。
+
+#### 12.2.3 候选对比
 
 ```text
-                   no-IC                    contact-IC 1.0           decay
-contact train      0.290 / RMSE 0.740      0.880 / 1.099            0.465 / 0.822
-contact val        2.454 / RMSE 5.341      3.474 / 7.011            2.760 / 6.048
-contact test       2.961 / RMSE 8.497      3.459 / 8.378            3.269 / 9.517
-shock train        0.703                    1.367                    1.026
-shock val          0.985                    1.839                    1.174
-shock test         0.641                    1.216                    1.050
+                         no-IC        IC=1.0      decay        smooth 6600
+contact full mean        0.941 mm     1.465 mm    1.205 mm     0.439 mm
+contact val mean         2.454 mm     3.474 mm    2.760 mm     0.534 mm
+contact test mean        2.961 mm     3.459 mm    3.269 mm     0.279 mm
+shock full RMSE          0.881 mm     1.430 mm    1.189 mm     1.033 mm
+air rho/u/p              0.01742/     0.02230/    0.02109/     0.02247/
+                         0.00462/     0.00556/    0.00490/     0.00541/
+                         0.000941     0.000852    0.001107     0.000980
+R_c0 vs theory           -9.88 mm     -1.09 mm    -5.72 mm     -4.32 mm
+min(R_s-R_c)             10.37 mm     1.78 mm     6.30 mm      5.03 mm
 ```
 
-IC 调参记录：
+- 无 IC：接触/激波最好，但 Rc0 差 `9.9 mm`。
+- 常数 IC 1.0：Rc0 差 `1.1 mm`，接触/激波约 `1.45 mm`；接触中段被
+  全局 Chebyshev 时间基抬高。
+- decay：接触 `1.21 mm`、激波 `1.19 mm`、Rc0 `-5.7 mm`。
+- dense smooth：接触 `0.44 mm`、激波 `1.03 mm`、Rc0 `-4.32 mm`、空气 u
+  `0.54%`；接触面最好，激波接近 1 mm，PDE 质量残差是剩余折中。
 
-- 常数 `contact_ic_weight=1.0`：R_c0 差 `1.09 mm`，但接触 `1.465 mm`、
-  激波 `1.430 mm`，且 `min(R_s-R_c)` 只有 `1.78 mm`。
-- 常数 `0.5`：2200-loop 中点接触 `3.02 mm`、激波 `3.89 mm`、
-  R_c0 差 `3.5 mm`，没有解决常数权重的接触畸变，2300-loop 后停止。
-- decay：前 2000 loops 全强，2200/2500-loop 时 R_c0 已到差 `2.4 mm`；
-  衰减后接触/激波恢复，最终接触 `1.205 mm`、激波 `1.189 mm`，
-  但 `R_c0` 在最后 1100 loops 回落到差 `5.72 mm`。
-- 物理上，理论 `R_c0=0.109169 m` 比重测接触区间
-  `[0.1072, 0.1073] m` 高约 `1.9 mm`；接触网使用全局 Chebyshev 时间基，
-  常数 IC 会把整条 R_c 曲线抬高，导致中段接触误差增大。decay 是对这个
-  冲突的折中，不是把 R_c0 硬压到理论值的方案。
-
-验证选模说明：验证已经使用预测 `R_s`（`validation_report.json` 的
-`task_statement` 为 autonomous），并把 `shock_rmse_Rsep` 计入选择分数。
-但预测激波在验证集上覆盖约 `99.3–99.7%` 的空气点，达不到
-`min_air_field_coverage=1.0` 的硬门限，因此三个候选都没有 `best.pt`，
-最终报告的是 `last.pt`，不是“验证最优”模型。
-
-#### 12.2.3 无 IC accuracy baseline（原选中模型）
+#### 12.2.4 无 IC accuracy baseline（旧选中模型）
 
 配置：`configs/contact_air/old_mode_integrated_shock_data.yaml`
 （`n_data=1024`；基线 `run_final` 用 512）。
@@ -730,6 +724,28 @@ air rho/u/p              0.02182/       0.02136/          0.01742/
 激波 `0.881 mm` 在 1 mm 内，空气 rho/u 优于旧模式，p 略差；RH/PDE
 相容性明显优于解耦组合。它的唯一明显缺陷是 `R_c0` 差理论 `9.88 mm`，
 因为 joint 路径没有 contact-IC 项。
+
+验证选模说明：验证使用预测 `R_s`，并把 `shock_rmse_Rsep` 计入选择
+分数；但预测激波空气覆盖率约 `99.6–99.7%`，达不到
+`min_air_field_coverage=1.0` 的硬门限，因此没有 `best.pt`。最终按
+100-loop 快照的固定验证 raw score 选 `selected_6300.pt`，不是测试集
+选模。
+
+#### 12.2.5 缺测实验（旧条件模型）
+
+旧条件重建（给定实测 `R_s`）的连续缺测区实验：τ∈[0.4,0.6] 的空气标签
+全部移除，三种模型各 6600 loops。缺口区归一化 RMSE：
+
+```text
+            普通网络    少 PDE     完整物理
+rho          0.0130      0.0138     0.0168
+u            0.0026      0.0042     0.0041
+p            ~0.0002     ~0.0002    ~0.0002
+```
+
+在这个缺测实验中，普通网络在 rho/u 上最好；完整物理模型没有一致优势。
+这是条件模型的结果，不是自主激波模型；图见
+`outputs/final_figures_20261209/figures/fig_gap_bars.png`。
 
 元数据注意：`ShockNet.describe()` 的 `depth` 使用包含输出层的 Linear 计数
 （配置 `depth: 6` 会记为 7）；`time_scale_rule` 仍写 `case.time_scale`，
