@@ -1,0 +1,20 @@
+# Contact-IC weight 0.5 candidate for the unified old-joint + shock loss.
+#
+# Weight 1.0 fixed R_c0 (1.1 mm from theory vs 9.9 mm without IC) but
+# degraded the full contact mean (1.47 vs 0.94 mm) and the shock RMSE
+# (1.43 vs 0.88 mm).  This candidate halves the IC gradient to look for the
+# balance point between the theoretical R_c0 and the measured contact data.
+# It did not reduce the mid-time contact distortion (2200-loop contact
+# 3.02 mm, shock 3.89 mm, R_c0 -3.5 mm), so the run was stopped at 2300
+# loops and it is not selected.
+inherits: old_mode_integrated_shock_data.yaml
+
+contact_air:
+  training:
+    air_ic_weight: 0.0
+    contact_ic_weight: 0.5
+
+  experiments:
+    output_root: outputs/old_mode_integrated_shock_contact_ic050
+
+  output_dir: outputs/old_mode_integrated_shock_contact_ic050/train

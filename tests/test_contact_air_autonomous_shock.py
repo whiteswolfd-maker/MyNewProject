@@ -8,12 +8,17 @@ from __future__ import annotations
 import json
 import math
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
 import torch
 
 from spherical_blast_pinn.contact_air.cli import main as cli_main
+from spherical_blast_pinn.contact_air.experiment_eval import (
+    EvaluationSettings,
+    evaluate_batch,
+)
 from spherical_blast_pinn.contact_air.losses import (
     combine_shock,
     data_coordinates,
@@ -25,6 +30,7 @@ from spherical_blast_pinn.contact_air.losses import (
 from spherical_blast_pinn.contact_air.models import (
     AirNet,
     ContactNet,
+    ShockFields,
     ShockNet,
     TimeInput,
     closure_from_precursor,
@@ -683,3 +689,112 @@ def test_joint_boundary_ic_terms_can_be_enabled(tmp_path):
     assert contact.counts.get("contact_ic", 0) > 0
     assert flow.parts.get("ic", 0.0) >= 0.0
     assert contact.parts.get("contact_ic", 0.0) >= 0.0
+
+
+def test_evaluate_batch_reports_predicted_shock_error():
+    """The report must use the supplied predicted branch, not measured R_s."""
+    case = synthetic_case_for(0.05, case_id="r050", n_frames=11, n_radial=800)
+    batch = sample_case_batch(
+        case, n_pde=0, n_ic=0, n_right=0, n_data=8, n_contact=8,
+        n_shock_data=0,
+    )
+    contact = ContactNet(
+        width=8, depth=1, time_reference_s=0.01,
+        contact_output="bounded_rs",
+    )
+    air = AirNet(width=8, depth=1, time_reference_s=0.01)
+    offset = 1.0e-3
+
+    def shock_fn(t):
+        radius, speed = case.shock_tensors(t.reshape(-1))
+        return ShockFields(
+            radius=(radius + offset).reshape(-1, 1),
+            speed=speed.reshape(-1, 1),
+            mach=torch.full_like(radius.reshape(-1, 1), 2.0),
+        )
+
+    report = evaluate_batch(
+        case, batch, contact, air,
+        settings=EvaluationSettings(
+            min_air_field_coverage=0.0,
+            min_contact_evaluable_coverage=0.0,
+        ),
+        shock_fn=shock_fn,
+    )
+    assert report["shock"]["shock_n"] > 0
+    assert report["shock"]["shock_rmse_Rsep"] == pytest.approx(
+        offset / float(case.length_scale), rel=1.0e-12
+    )
+
+
+def test_experiment_trainer_validation_passes_the_predicted_shock(monkeypatch):
+    """Validation/model selection must not fall back to measured R_s."""
+    from spherical_blast_pinn.contact_air import experiment_trainer as module
+
+    captured = {}
+
+    def fake_evaluate_batch(case, batch, contact, air, **kwargs):
+        captured.update(kwargs)
+        captured["case"] = case
+        return {"fake": True}
+
+    def fake_aggregate(reports, settings):
+        assert reports == [{"fake": True}]
+        return {
+            "score": None, "evaluable": False, "qualified": False,
+            "reason": "fake", "gate": None,
+        }
+
+    monkeypatch.setattr(module, "evaluate_batch", fake_evaluate_batch)
+    monkeypatch.setattr(module, "aggregate_reports", fake_aggregate)
+
+    trainer = object.__new__(module.ExperimentTrainer)
+    case = SimpleNamespace(case_id="r050")
+    trainer._validation = [SimpleNamespace(case_id="r050", batch=object())]
+    trainer.validation_cases = [case]
+    trainer.contact_net = object()
+    trainer.air_net = object()
+    trainer.shock_net = object()  # non-None: autonomous validation path
+    trainer.evaluation_settings = EvaluationSettings()
+    trainer._time_input = lambda _case: None
+    trainer.last_validation_report = None
+
+    result = trainer.evaluate()
+    assert result["reason"] == "fake"
+    assert captured["case"] is case
+    assert callable(captured["shock_fn"])
+    assert captured["time_input"] is None
+
+
+def test_contact_ic_weight_can_decay_after_a_warmup(tmp_path):
+    case = synthetic_case_for(0.05, case_id="r050", n_frames=11, n_radial=800)
+    trainer = _joint_trainer(
+        tmp_path / "decay", case,
+        config=_joint_config(
+            autonomous_shock=True, n_shock_data=4, training_mode="joint",
+            contact_ic_weight=1.0, contact_ic_decay_start=100,
+            contact_ic_decay_end=200, contact_ic_floor=0.1,
+        ),
+        shock_net=True,
+    )
+    trainer.loop = 0
+    assert trainer._contact_ic_weight() == pytest.approx(1.0)
+    trainer.loop = 100
+    assert trainer._contact_ic_weight() == pytest.approx(1.0)
+    trainer.loop = 150
+    assert trainer._contact_ic_weight() == pytest.approx(0.55)
+    trainer.loop = 200
+    assert trainer._contact_ic_weight() == pytest.approx(0.1)
+    trainer.loop = 500
+    assert trainer._contact_ic_weight() == pytest.approx(0.1)
+
+
+def test_contact_ic_decay_needs_both_endpoints():
+    with pytest.raises(TrainingError, match="given together"):
+        _config(contact_ic_weight=1.0, contact_ic_decay_start=100)
+    with pytest.raises(TrainingError, match="0 <= start < end"):
+        _config(
+            contact_ic_weight=1.0,
+            contact_ic_decay_start=200,
+            contact_ic_decay_end=100,
+        )

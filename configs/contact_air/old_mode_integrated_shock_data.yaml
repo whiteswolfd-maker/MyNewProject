@@ -1,9 +1,12 @@
-# SELECTED final config for the unified old-joint + shock loss (R50).
+# No-IC accuracy baseline for the unified old-joint + shock loss (R50).
 #
-# The only change from old_mode_integrated_shock.yaml is n_data=1024 instead
-# of 512.  The 6600-loop run outputs/old_mode_integrated_shock_data/run_6600
-# improved contact (0.941 vs 1.188 mm), shock (0.881 vs 0.937 mm) and air u
-# (0.00462 vs 0.00527) relative to the n_data=512 baseline.
+# The 6600-loop run outputs/old_mode_integrated_shock_data/run_6600 improved
+# contact (0.941 vs 1.188 mm), shock (0.881 vs 0.937 mm) and air u
+# (0.00462 vs 0.00527) relative to the n_data=512 baseline.  It has the best
+# contact/shock accuracy of the candidates, but its predicted R_c0 is 9.9 mm
+# below theory because the joint path has no contact-IC term.
+# The selected contact-IC compromise is
+# old_mode_integrated_shock_contact_icdecay.yaml.
 inherits: old_mode_integrated_shock.yaml
 
 contact_air:
@@ -11,11 +14,12 @@ contact_air:
     n_data: 1024
 
   training:
-    # Restore the two boundary ICs that the old joint path omitted.  The
-    # contact IC target is the theoretical Rc0; the air IC is the uniform
-    # separated-air state at t0.
-    air_ic_weight: 1.0
-    contact_ic_weight: 1.0
+    # This file reproduces the completed no-IC run
+    # outputs/old_mode_integrated_shock_data/run_6600/last.pt, so both
+    # boundary-IC weights stay zero.  The contact-IC candidate is a separate
+    # config: old_mode_integrated_shock_contact_ic.yaml.
+    air_ic_weight: 0.0
+    contact_ic_weight: 0.0
 
   experiments:
     output_root: outputs/old_mode_integrated_shock_data
