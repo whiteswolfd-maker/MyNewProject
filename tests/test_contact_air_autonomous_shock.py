@@ -663,3 +663,23 @@ def test_old_joint_shock_checkpoint_rejects_a_different_stage_mode(tmp_path):
     )
     with pytest.raises(TrainingError, match="training_mode"):
         alternating.load(path)
+
+
+def test_joint_boundary_ic_terms_can_be_enabled(tmp_path):
+    case = synthetic_case_for(0.05, case_id="r050", n_frames=11, n_radial=800)
+    trainer = _joint_trainer(
+        tmp_path / "joint", case,
+        config=_joint_config(
+            autonomous_shock=True, n_shock_data=4, training_mode="joint",
+            air_ic_weight=1.0, contact_ic_weight=1.0,
+        ),
+        shock_net=True,
+    )
+    case_batch = trainer._batches()[0]
+    flow, contact = trainer._joint_terms(
+        case_batch[0], case_batch[1], lambda_pde=0.1, lambda_data=0.9,
+    )
+    assert flow.counts.get("ic", 0) > 0
+    assert contact.counts.get("contact_ic", 0) > 0
+    assert flow.parts.get("ic", 0.0) >= 0.0
+    assert contact.parts.get("contact_ic", 0.0) >= 0.0

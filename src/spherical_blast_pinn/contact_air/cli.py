@@ -503,6 +503,10 @@ def _train_config(
         "contact_data_weight": float(
             training.get("contact_data_weight", 1.0)
         ),
+        "air_ic_weight": float(training.get("air_ic_weight", 0.0)),
+        "contact_ic_weight": float(
+            training.get("contact_ic_weight", 0.0)
+        ),
         "contact_normalization": str(
             training.get("contact_normalization", "separation_radius")
         ),

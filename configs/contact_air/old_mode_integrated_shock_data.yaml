@@ -10,6 +10,13 @@ contact_air:
   sampling:
     n_data: 1024
 
+  training:
+    # Restore the two boundary ICs that the old joint path omitted.  The
+    # contact IC target is the theoretical Rc0; the air IC is the uniform
+    # separated-air state at t0.
+    air_ic_weight: 1.0
+    contact_ic_weight: 1.0
+
   experiments:
     output_root: outputs/old_mode_integrated_shock_data
 

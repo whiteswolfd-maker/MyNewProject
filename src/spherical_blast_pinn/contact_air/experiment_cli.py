@@ -810,6 +810,7 @@ def command_run_experiment(args) -> int:
                     "metrics": case_report.get("metrics"),
                     "air": case_report.get("air"),
                     "contact": case_report.get("contact"),
+                    "shock": case_report.get("shock"),
                     "selection": case_report.get("selection"),
                 }
                 for case_report in verdict.get("cases", [])
@@ -828,11 +829,19 @@ def command_run_experiment(args) -> int:
             print(f"resumed {identifier} at loop {start_loop}")
         result = trainer.train()
         validation = result["last_validation"]
-        validation["task_statement"] = (
-            "same-condition reconstruction given the measured shock trajectory "
-            "Rs(t), dRs/dt; Rs and Ds are common external inputs, not model "
-            "predictions"
-        )
+        if bool(train_config.autonomous_shock):
+            validation["task_statement"] = (
+                "autonomous validation: ContactNet/AirNet are evaluated on the "
+                "PREDICTED Rs(t), dRs/dt from ShockNet; the measured shock is "
+                "read only as the held-out shock-position score.  This is "
+                "distinct from the legacy measured-shock evaluate-split path."
+            )
+        else:
+            validation["task_statement"] = (
+                "same-condition reconstruction given the measured shock "
+                "trajectory Rs(t), dRs/dt; Rs and Ds are common external "
+                "inputs, not model predictions"
+            )
         validation.update({
             "case_id": case_id,
             "experiment_id": identifier,

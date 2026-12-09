@@ -1,0 +1,12 @@
+# Contact IC + weak air IC probe for the unified old-joint + shock loss.
+inherits: old_mode_integrated_shock_data.yaml
+
+contact_air:
+  training:
+    air_ic_weight: 0.1
+    contact_ic_weight: 1.0
+
+  experiments:
+    output_root: outputs/old_mode_integrated_shock_both_ic
+
+  output_dir: outputs/old_mode_integrated_shock_both_ic/train

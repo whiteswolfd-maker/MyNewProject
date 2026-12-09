@@ -271,6 +271,10 @@ class TrainConfig:
     validation_data_points: int = 256
     validation_contact_points: int = 256
     contact_data_weight: float = 1.0
+    # Initial-condition weights.  Default 0 preserves the historical joint
+    # recipe; the unified final config enables both boundary ICs.
+    air_ic_weight: float = 0.0
+    contact_ic_weight: float = 0.0
     contact_normalization: str = "separation_radius"
     contact_loss_shape: str = "quadratic"
     contact_loss_beta: float = 1.0
@@ -318,10 +322,10 @@ class TrainConfig:
         for name in ("validation_data_points", "validation_contact_points"):
             if int(getattr(self, name)) < 0:
                 raise TrainingError(f"{name} must be non-negative")
-        if not math.isfinite(float(self.contact_data_weight)) or float(
-            self.contact_data_weight
-        ) < 0.0:
-            raise TrainingError("contact_data_weight must be finite and non-negative")
+        for name in ("contact_data_weight", "air_ic_weight", "contact_ic_weight"):
+            value = float(getattr(self, name))
+            if not math.isfinite(value) or value < 0.0:
+                raise TrainingError(f"{name} must be finite and non-negative")
         if self.contact_normalization not in (
             "separation_radius", "interval_width", "charge_radius"
         ):
@@ -1505,8 +1509,19 @@ class AlternatingTrainer:
                     time_input=self._time_input(case),
                     shock_speed=_dsr,
                 )
+        air_ic = zero
+        if plan.air_ic and float(self.config.air_ic_weight) > 0.0:
+            air_ic_raw = air_ic_loss(
+                self.air_net, batch, case, scales,
+                time_input=self._time_input(case),
+            )
+            air_ic = TermResult(
+                total=float(self.config.air_ic_weight) * air_ic_raw.total,
+                counts=dict(air_ic_raw.counts),
+                parts={"ic": float(air_ic_raw.total.detach())},
+            )
         flow = combine_air(
-            pde=pde, ic=zero, interface=interface, right=right, data=data,
+            pde=pde, ic=air_ic, interface=interface, right=right, data=data,
             lambda_pde=(0.0 if not use_pde else lambda_pde),
             lambda_data=(
                 1.0 if (legacy_data_only or plan.name == "data_only")
@@ -1514,6 +1529,9 @@ class AlternatingTrainer:
             ),
         )
 
+        contact_total = zero.total
+        contact_counts: dict[str, int] = {}
+        contact_parts: dict[str, float] = {}
         if use_contact_data and batch.t_contact.numel():
             r0c, rsc, dsc = self._joint_boundary_inputs(
                 case, batch.t_contact
@@ -1529,13 +1547,35 @@ class AlternatingTrainer:
                 beta=self.config.contact_loss_beta,
                 delta=self.config.contact_smooth_l1_delta,
             )
-            contact = TermResult(
-                total=float(self.config.contact_data_weight) * contact_data.total,
-                counts=dict(contact_data.counts),
-                parts=dict(contact_data.parts),
+            contact_total = contact_total + (
+                float(self.config.contact_data_weight) * contact_data.total
             )
-        else:
-            contact = zero
+            contact_counts.update(contact_data.counts)
+            contact_parts.update(contact_data.parts)
+        if (
+            plan.contact_ic
+            and float(self.config.contact_ic_weight) > 0.0
+        ):
+            t0 = torch.full((1,), float(case.t0), dtype=torch.float64)
+            r0i, rsi, dsi = self._joint_boundary_inputs(case, t0)
+            c_ic = self.contact_net(
+                t0.reshape(-1, 1), r0i, rsi, dsi, closure,
+                time_input=self._time_input(case), create_graph=True,
+            )
+            contact_ic = contact_ic_loss(c_ic, case)
+            contact_total = contact_total + (
+                float(self.config.contact_ic_weight) * contact_ic.total
+            )
+            contact_counts.update(contact_ic.counts)
+            contact_parts.update(contact_ic.parts)
+            contact_parts["contact_ic_weight"] = float(
+                self.config.contact_ic_weight
+            )
+        contact = TermResult(
+            total=contact_total,
+            counts=contact_counts,
+            parts=contact_parts,
+        )
         return flow, contact
 
     def joint_step(
