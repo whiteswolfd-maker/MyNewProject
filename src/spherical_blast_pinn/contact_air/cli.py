@@ -548,6 +548,9 @@ def _train_config(
             training.get("pressure_data_loss", "linear")
         ),
         "physics_terms": str(training.get("physics_terms", "full")),
+        "data_only_uses_schedule": bool(
+            training.get("data_only_uses_schedule", False)
+        ),
     }
     if loops is not None:
         values["loops"] = int(loops)

@@ -311,6 +311,13 @@ class TrainConfig:
     training_mode: str = "alternating"
     pressure_data_loss: str = "linear"
     physics_terms: str = "full"
+    # Fair data-weight control for the ordinary-network ablation.  The old
+    # data_only path forces lambda_data=1.0 for the whole run, while no_pde
+    # and full follow the 0.9->0.3 schedule.  That confounds "physics helps"
+    # with "the ordinary network sees 3.3x more data weight late".  When true,
+    # data_only follows the same lambda_data schedule; PDE/interface/IC terms
+    # remain disabled.
+    data_only_uses_schedule: bool = False
 
     def __post_init__(self) -> None:
         for name in (
@@ -1717,13 +1724,21 @@ class AlternatingTrainer:
                 counts=dict(air_ic_raw.counts),
                 parts={"ic": float(air_ic_raw.total.detach())},
             )
+        data_weight = (
+            1.0
+            if (
+                legacy_data_only
+                or (
+                    plan.name == "data_only"
+                    and not self.config.data_only_uses_schedule
+                )
+            )
+            else lambda_data
+        )
         flow = combine_air(
             pde=pde, ic=air_ic, interface=interface, right=right, data=data,
             lambda_pde=(0.0 if not use_pde else lambda_pde),
-            lambda_data=(
-                1.0 if (legacy_data_only or plan.name == "data_only")
-                else lambda_data
-            ),
+            lambda_data=data_weight,
         )
 
         contact_total = zero.total
@@ -1811,14 +1826,17 @@ class AlternatingTrainer:
         lambda_pde, lambda_data = schedule_weights(
             self.loop, self.config.n_schedule
         )
-        effective_pde, effective_data = (
-            (0.0, 1.0)
-            if (
-                self.config.physics_terms == "data_only"
-                or self.term_plan.name == "data_only"
-            )
-            else (lambda_pde, lambda_data)
+        data_only_mode = (
+            self.config.physics_terms == "data_only"
+            or self.term_plan.name == "data_only"
         )
+        if data_only_mode:
+            effective_pde = 0.0
+            effective_data = (
+                lambda_data if self.config.data_only_uses_schedule else 1.0
+            )
+        else:
+            effective_pde, effective_data = lambda_pde, lambda_data
         self.opt_contact.zero_grad(set_to_none=True)
         self.opt_air.zero_grad(set_to_none=True)
         if self.opt_shock is not None:
