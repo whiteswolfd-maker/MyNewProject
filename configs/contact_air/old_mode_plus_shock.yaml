@@ -1,25 +1,24 @@
-# INFERENCE-ONLY config for the decoupled old-mode + ShockNet bundle.
-# Do not use `train` with this file: the old air/contact model was trained in
-# joint mode and the ShockNet was trained separately.
+# 解耦旧模式 + ShockNet 组合的仅推理配置。
+# 不要用本文件跑 train：旧空气/接触模型按联合模式训练，ShockNet 是单独
+# 训练的。
 #
-# Old mode for everything except shock training.
+# 除激波训练外，其余全部沿用旧模式。
 #
-# Air/contact use the old proven recipe exactly:
-#   joint recipe, ContactNet 100x6 Chebyshev-30, AirNet 64x10,
-#   similarity time window, charge_radius normalization, cw=1.0,
-#   measured shock during training.
+# 空气/接触完全使用旧配方：
+#   联合配方，ContactNet 100x6 Chebyshev-30，AirNet 64x10，
+#   similarity 时间窗口，charge_radius 归一化，cw=1.0，
+#   训练时使用实测激波。
 #
-# ShockNet is trained separately on the same old split/time window and
-# measured R_s labels; it is not allowed to change the air/contact training.
-# The bundled checkpoint stores the old contact/air weights plus the shock
-# branch, and inference uses the predicted shock.
+# ShockNet 在同一旧 split/时间窗口和实测 R_s 标签上单独训练；它不允许
+# 改变空气/接触训练。组合检查点保存旧接触/空气权重加激波分支，推理时
+# 使用预测激波。
 inherits: experiments/r50_old_design_matrix.yaml
 
 contact_air:
   networks:
     time_input: similarity
-    # Fixed physical window, independent of the training subset or prediction
-    # query range.  Equal to the full R50 t_end - t0.
+    # 固定物理窗口，与训练子集或预测查询范围无关。等于完整 R50
+    # t_end - t0。
     time_input_window_s: 0.0009810126032422738
     contact:
       width: 100

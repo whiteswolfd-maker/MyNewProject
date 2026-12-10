@@ -631,7 +631,7 @@ contact late t/v/t     0.236 / 0.369 / 0.165 mm
 air coverage           99.81%
 air rho/u/p RMSE       0.02247 / 0.00541 / 0.000980
 RH rho/u/p             0.00473 / 0.00643 / 0.00560
-PDE mass/mom/energy    0.12744 / 0.05440 / 0.01138
+PDE mass/mom/energy    0.04073 / 0.01825 / 0.00486
 R_s0 predicted        0.109872 m    theory 0.109701, data 0.11445
 R_c0 predicted        0.104846 m    theory 0.109169（差 -4.32 mm）
 min air layer          5.03 mm
@@ -639,7 +639,7 @@ min air layer          5.03 mm
 
 选择依据：6600 完成检查点在全部数据误差上最均衡：接触 `0.439 mm`
 （测试 `0.279 mm`），激波 `1.033 mm`（三个分块 `0.95/1.28/0.77`），
-空气 u `0.54%`；Rc0 差 `4.32 mm`，PDE 质量残差 `0.127` 是剩余弱点。
+空气 u `0.54%`；Rc0 差 `4.32 mm`，PDE 质量残差 `0.041` 是剩余弱点。
 验证 scalar 略高于 6200/6300，但 full/test 的接触/激波/预测误差更好，
 且是计划完成预算。
 
@@ -745,7 +745,7 @@ p            ~0.0002     ~0.0002    ~0.0002
 
 在这个缺测实验中，普通网络在 rho/u 上最好；完整物理模型没有一致优势。
 这是条件模型的结果，不是自主激波模型；图见
-`outputs/final_figures_20261209/figures/fig_gap_bars.png`。
+`outputs/final_figures_20261209/figures/图7_连续缺测重构误差.png`。
 
 元数据注意：`ShockNet.describe()` 的 `depth` 使用包含输出层的 Linear 计数
 （配置 `depth: 6` 会记为 7）；`time_scale_rule` 仍写 `case.time_scale`，

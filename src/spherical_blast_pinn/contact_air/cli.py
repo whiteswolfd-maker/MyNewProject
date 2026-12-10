@@ -491,6 +491,13 @@ def _train_config(
         "validate_every": int(training.get("validate_every", 100)),
         "seed": int(training.get("seed", 0)),
         "gradient_clip": float(training.get("gradient_clip", 0.0)),
+        "fixed_loss_every": int(training.get("fixed_loss_every", 0)),
+        "fixed_loss_dense_every": int(
+            training.get("fixed_loss_dense_every", 0)
+        ),
+        "fixed_loss_dense_until": int(
+            training.get("fixed_loss_dense_until", 0)
+        ),
         "validation_holdout_fraction": float(
             section.get("validation", {}).get("holdout_fraction", 0.3)
         ),
@@ -1437,8 +1444,8 @@ def command_evaluate_autonomous(args) -> int:
             raise CommandError("PDE residual evaluation requires a ShockNet")
         payload = _load_checkpoint(Path(args.checkpoint), contact, air, shock)
         time_window = payload.get("config", {}).get("time_input_window_s")
-        n_t = min(8, int(times.size))
-        n_z = min(8, int(zetas.size))
+        n_t = min(64, int(times.size))
+        n_z = min(64, int(zetas.size))
         t_eval = np.linspace(times[0], times[-1], n_t)
         z_eval = np.linspace(zetas[0] + 1.0e-4, zetas[-1] - 1.0e-4, n_z)
         tg, zg = np.meshgrid(t_eval, z_eval, indexing="ij")

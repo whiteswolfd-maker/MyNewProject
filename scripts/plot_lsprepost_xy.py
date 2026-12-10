@@ -9,9 +9,14 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 
 FILES = {
-    "pressure": ("alematpres.xy", "Material average pressure (Pa)"),
-    "mass": ("alematmas.xy", "Material mass (kg)"),
-    "velocity": ("alematmvx.xy", "Material average x-velocity (m/s)"),
+    "pressure": ("alematpres.xy", "材料平均压力 (Pa)"),
+    "mass": ("alematmas.xy", "材料质量 (kg)"),
+    "velocity": ("alematmvx.xy", "材料平均 x 方向速度 (m/s)"),
+}
+TITLES = {
+    "pressure": "材料平均压力",
+    "mass": "材料质量",
+    "velocity": "材料平均 x 方向速度",
 }
 
 
@@ -42,7 +47,7 @@ def main():
     parser.add_argument("--out", required=True)
     args = parser.parse_args()
     plt.rcParams.update({
-        "font.family": ["Microsoft YaHei", "Arial", "DejaVu Sans"],
+        "font.family": ["Microsoft YaHei", "SimHei", "Arial", "DejaVu Sans"],
         "axes.unicode_minus": False, "axes.grid": True,
         "grid.alpha": 0.25, "axes.axisbelow": True,
     })
@@ -51,13 +56,13 @@ def main():
         groups = read_xy(Path(args.source) / name)
         for index, group in enumerate(groups, start=1):
             ax.plot(group[:, 0] * 1e6, group[:, 1],
-                    lw=1.2, label=f"group {index}")
+                    lw=1.2, label=f"组 {index}")
         if len(groups) > 1:
             ax.legend(frameon=False, fontsize=8)
-        ax.set_xlabel("t (µs)")
+        ax.set_xlabel("时间 $t$ ($\\mu$s)")
         ax.set_ylabel(ylabel)
-        ax.set_title(name)
-    fig.suptitle("LS-PrePost 4.7 XY exports from G:/50-500/50 (material-average histories)")
+        ax.set_title(TITLES[key])
+    fig.suptitle("LS-PrePost 4.7 导出：G:/50-500/50（材料平均历史）")
     out = Path(args.out)
     out.parent.mkdir(parents=True, exist_ok=True)
     fig.savefig(out.with_suffix(".png"), dpi=300, bbox_inches="tight")

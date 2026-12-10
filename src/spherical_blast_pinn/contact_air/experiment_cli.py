@@ -791,10 +791,17 @@ def command_run_experiment(args) -> int:
     validation_log = (run_dir / "validation_history.jsonl").open(
         log_mode, encoding="utf-8"
     )
+    fixed_log = (run_dir / "fixed_loss_log.jsonl").open(
+        log_mode, encoding="utf-8"
+    )
 
     def on_loop(record: Mapping[str, Any]) -> None:
         train_log.write(json.dumps(record, default=_json_default) + "\n")
         train_log.flush()
+
+    def on_fixed_loss(record: Mapping[str, Any]) -> None:
+        fixed_log.write(json.dumps(record, default=_json_default) + "\n")
+        fixed_log.flush()
 
     def on_validation(loop: int, verdict: Mapping[str, Any]) -> None:
         payload_record = {
@@ -821,6 +828,7 @@ def command_run_experiment(args) -> int:
 
     trainer.on_loop = on_loop
     trainer.on_validation = on_validation
+    trainer.on_fixed_loss = on_fixed_loss
     start_loop = 0
     try:
         if args.resume:
@@ -1043,6 +1051,7 @@ def command_run_experiment(args) -> int:
     finally:
         train_log.close()
         validation_log.close()
+        fixed_log.close()
 
 
 # ---------------------------------------------------------------------------

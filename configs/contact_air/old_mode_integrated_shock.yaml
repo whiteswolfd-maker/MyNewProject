@@ -1,29 +1,27 @@
-# Integrated old-mode + ShockNet training (single run, single loop).
+# 旧模式 + ShockNet 一体化训练（单次运行、单循环）。
 #
-# The old joint strategy is preserved: one total loss and one backward pass:
+# 保留旧联合策略：一个总损失、一次反向传播：
 #   L = L_air + L_contact + L_shock
-# then opt_air, opt_contact and opt_shock step from that same backward.
-# Air/contact use the PREDICTED shock geometry; the measured R_s trajectory is
-# only a training label for L_shock and a validation reference.
+# 然后 opt_air、opt_contact、opt_shock 从同一次反向传播更新。
+# 空气/接触使用预测激波几何；实测 R_s 轨迹只作为 L_shock 的训练标签和
+# 验证参考。
 #
-# Gradient contract:
-#   * L_air / L_contact see R_s_pred.detach(): the old air/contact losses must
-#     not update ShockNet (the analogue of the old rule that an air loss does
-#     not update ContactNet);
-#   * L_shock does NOT detach AirNet/ContactNet: the shock RH/PDE terms also
-#     train the air and contact fields.
-#   * R_c is detached inside L_air, exactly as in the old joint recipe.
+# 梯度契约：
+#   * L_air / L_contact 看到的是 R_s_pred.detach()：旧空气/接触损失不能
+#     更新 ShockNet（等价于旧规则“空气损失不更新 ContactNet”）；
+#   * L_shock 不对 AirNet/ContactNet detach：激波 RH/PDE 项也训练空气和
+#     接触场。
+#   * R_c 在 L_air 内部 detach，与旧联合配方完全一致。
 #
-# Air/contact architecture and loss schedule are the old 6600-loop joint run:
-#   ContactNet 100x6 Chebyshev-30, AirNet 64x10, similarity window,
-#   charge_radius normalization, cw=1.0, n_pde=2048, n_contact=683.
+# 空气/接触结构与损失日程沿用旧 6600 轮联合运行：
+#   ContactNet 100x6 Chebyshev-30，AirNet 64x10，similarity 窗口，
+#   charge_radius 归一化，cw=1.0，n_pde=2048，n_contact=683。
 inherits: experiments/r50_old_design_matrix.yaml
 
 contact_air:
   networks:
-    # Full R50 t_end - t0.  The old training subset already spans this window
-    # (its last frame is in the training split), so contact/air training is
-    # unchanged while prediction uses the same fixed clock.
+    # 完整 R50 t_end - t0。旧训练子集本来就覆盖该窗口（其最后一帧在
+    # 训练 split 中），因此接触/空气训练不变，而预测使用同一个固定时钟。
     time_input_window_s: 0.0009810126032422738
     contact:
       width: 100
@@ -47,19 +45,21 @@ contact_air:
     n_right: 512
     n_data: 512
     n_contact: 683
-    # One training-frame shock label per loop (683 training frames).  The
-    # sampler only draws from the training-subset shock supervision.
+    # 每轮一个训练帧激波标签（683 个训练帧）。采样器只从训练子集的
+    # 激波监督中抽取。
     n_shock_data: 683
 
   training:
     loops: 6600
     n_schedule: 3300
-    # Old joint total-loss strategy: one backward for the three components,
-    # then the three persistent Adam optimizers step together.
+    # 旧联合总损失策略：三个分量一次反向传播，三个常驻 Adam 优化器
+    # 一起更新。
     training_mode: joint
     autonomous_shock: true
     learning_rate: 1.0e-4
     shock_learning_rate: 3.0e-3
+    # 梯度裁剪：坏 batch（如 5810-5841）不会再把 R_c 一次推出去。
+    gradient_clip: 1.0
     shock_initial_decay_factor: 1.0
     shock_ic_weight: 1.0
     shock_data_weight: 1.0
@@ -76,7 +76,7 @@ contact_air:
   experiments:
     output_root: outputs/old_mode_integrated_shock
     allow_joint: true
-    # This file is one direct integration run, not an inherited 3x3 matrix.
+    # 本文件是一次直接集成运行，不是继承的 3x3 矩阵。
     modes: [full]
     train_seeds: [20261211]
     budgets: [1.0]

@@ -1,16 +1,13 @@
-# SELECTED final config: dense contact-smoothness + contact-IC decay.
+# 最终选中配置：稠密接触光滑项 + 接触 IC 衰减。
 #
-# Root cause of the held-out contact error: the sparse interval loss only
-# constrains the 683 training contact frames, and the 100x6 Chebyshev-30
-# contact network oscillates between them.  A PCHIP through the SAME training
-# labels predicts held-out frames to <0.1 mm, so the labels are smooth; the
-# network, not the data, is the problem.  This config adds a dense
-# full-window interval loss against that training-label PCHIP.
+# 留出接触误差的根因：稀疏区间损失只约束 683 个训练接触帧，100×6、
+# Chebyshev-30 的接触网络在帧与帧之间振荡。用同一批训练标签做 PCHIP，
+# 对留出帧的预测误差 <0.1 mm，说明标签本身光滑，问题在网络而不是数据。
+# 本配置加入针对该训练标签 PCHIP 的稠密全窗口区间损失。
 #
-# Selected checkpoint: run_6600/last.pt (completed budget; best full/test data errors).
-# Contact IC remains active (1.0 -> 0.1 decay) so the theoretical R_c0 anchor
-# still participates; the dense term stops it from distorting the mid/late
-# contact curve.
+# 选中检查点：run_6600/last.pt（完成预算；全段/测试数据误差最好）。
+# 接触 IC 仍参与（1.0 -> 0.1 衰减），理论 R_c0 锚点保留；稠密项防止它
+# 扭曲中晚段接触曲线。
 inherits: old_mode_integrated_shock_data.yaml
 
 contact_air:

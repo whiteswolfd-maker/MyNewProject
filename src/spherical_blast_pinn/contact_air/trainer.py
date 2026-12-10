@@ -267,6 +267,19 @@ class TrainConfig:
     validate_every: int = 100
     seed: int = 0
     gradient_clip: float = 0.0
+    # Fixed-batch loss logging.  When positive, the four weighted loss
+    # components are evaluated every N loops on ONE deterministic batch drawn
+    # before training from the training case and training budgets.  The batch
+    # never changes the training RNG, gradients or optimizer state; it only
+    # replaces the per-loop minibatch trace with a low-variance loss history.
+    # 0 disables the feature (historical behaviour).
+    fixed_loss_every: int = 0
+    # Optional dense early schedule: while ``loop <= fixed_loss_dense_until``
+    # evaluate every ``fixed_loss_dense_every`` loops instead of the base
+    # interval.  The early loss transient is short; 50-loop sampling would
+    # undersample it and turn a smooth decay into two straight segments.
+    fixed_loss_dense_every: int = 0
+    fixed_loss_dense_until: int = 0
     validation_holdout_fraction: float = 0.3
     validation_data_points: int = 256
     validation_contact_points: int = 256
@@ -329,6 +342,18 @@ class TrainConfig:
             )
         if self.n_schedule <= 0:
             raise TrainingError("n_schedule must be positive")
+        if int(self.fixed_loss_every) < 0:
+            raise TrainingError("fixed_loss_every must be non-negative")
+        if int(self.fixed_loss_dense_every) < 0:
+            raise TrainingError("fixed_loss_dense_every must be non-negative")
+        if int(self.fixed_loss_dense_until) < 0:
+            raise TrainingError("fixed_loss_dense_until must be non-negative")
+        if int(self.fixed_loss_dense_every) > 0 and int(
+            self.fixed_loss_dense_until
+        ) <= 0:
+            raise TrainingError(
+                "fixed_loss_dense_every needs a positive fixed_loss_dense_until"
+            )
         if not math.isfinite(float(self.validation_holdout_fraction)) or not (
             0.0 <= float(self.validation_holdout_fraction) < 1.0
         ):
@@ -672,6 +697,8 @@ class AlternatingTrainer:
         self.allow_zero_gradient_stage = bool(allow_zero_gradient_stage)
         self.on_loop = None
         self.on_validation = None
+        self.on_fixed_loss = None
+        self._fixed_loss_failed = False
         self.last_air_update_status = "applied"
         self.last_contact_update_status = "applied"
         self.last_shock_update_status = "applied"
@@ -698,6 +725,9 @@ class AlternatingTrainer:
             case.case_id: scales_from_precursor(case.precursor, like=like)
             for case in scored_cases
         }
+        self._fixed_loss_batches: list[tuple[CaseData, CaseBatch]] = []
+        if int(self.config.fixed_loss_every) > 0:
+            self._fixed_loss_batches = self._build_fixed_loss_batches()
 
     # -- batches ---------------------------------------------------------
     def _batches(
@@ -754,6 +784,41 @@ class AlternatingTrainer:
             )
             samples.append(ValidationSample(case_id=case.case_id, batch=batch))
         return samples
+
+    def _build_fixed_loss_batches(self) -> list[tuple[CaseData, CaseBatch]]:
+        """One deterministic loss-evaluation batch per training case.
+
+        This must not call :meth:`_batches`: that method advances the training
+        generator and the label-access tracker.  The fixed batch uses its own
+        generator, seeded from ``config.seed`` with an offset disjoint from
+        ``SAMPLING_STREAM_OFFSETS``, so enabling fixed logging cannot change
+        the training trajectory.  It uses the same point budgets and the same
+        training cases, but uniform sampling rather than the training streams.
+        """
+        cfg = self.config
+        n = len(self.cases)
+        counts = {
+            "pde": split_counts(cfg.n_pde, n),
+            "ic": split_counts(cfg.n_ic, n),
+            "right": split_counts(cfg.n_right, n),
+            "data": split_counts(cfg.n_data, n),
+            "contact": split_counts(cfg.n_contact, n),
+            "shock": split_counts(cfg.n_shock_data, n),
+        }
+        generator = torch.Generator().manual_seed(int(cfg.seed) + 0x5F1ED)
+        result: list[tuple[CaseData, CaseBatch]] = []
+        for index, case in enumerate(self.cases):
+            batch = sample_case_batch(
+                case,
+                n_pde=counts["pde"][index], n_ic=counts["ic"][index],
+                n_right=counts["right"][index], n_data=counts["data"][index],
+                n_contact=counts["contact"][index],
+                n_shock_data=counts["shock"][index],
+                generator=generator,
+                streams=None,
+            )
+            result.append((case, batch))
+        return result
 
     def _time_input(self, case: CaseData):
         """Per-case time normalization, optionally a fixed physical window.
@@ -1895,6 +1960,147 @@ class AlternatingTrainer:
         self.history.loops.append(record)
         return record
 
+    def fixed_loss_record(self) -> dict[str, Any]:
+        """Evaluate the four weighted loss components on the fixed batch.
+
+        This mirrors :meth:`joint_step`'s forward pass exactly (same terms,
+        same weights, same predicted-Rs geometry) but performs **no backward
+        pass**, touches no optimizer state and does not advance any RNG.  It is
+        called after the optimizer step, so the values describe the current
+        parameters; the schedule is the one in force at the current loop.
+
+        The returned record uses the same ``air_parts`` / ``contact_parts`` /
+        ``shock_parts`` names as the per-loop training record, so the Figure 5
+        generator can read either source without special cases.
+        """
+        if not self._fixed_loss_batches:
+            raise TrainingError(
+                "fixed_loss_record requires fixed_loss_every > 0 and at least "
+                "one training case"
+            )
+        lambda_pde, lambda_data = schedule_weights(
+            self.loop, self.config.n_schedule
+        )
+        if (
+            self.config.physics_terms == "data_only"
+            or self.term_plan.name == "data_only"
+        ):
+            effective_pde, effective_data = 0.0, 1.0
+        else:
+            effective_pde, effective_data = lambda_pde, lambda_data
+        flow_results: list[TermResult] = []
+        contact_results: list[TermResult] = []
+        shock_results: list[TermResult] = []
+        with torch.enable_grad():
+            for case, batch in self._fixed_loss_batches:
+                flow, contact = self._joint_terms(
+                    case, batch,
+                    lambda_pde=lambda_pde, lambda_data=lambda_data,
+                )
+                flow_results.append(flow)
+                contact_results.append(contact)
+                if self.shock_net is not None:
+                    terms = self.shock_stage_terms(
+                        case, batch, detach_air_contact=False,
+                    )
+                    shock_results.append(combine_shock(
+                        ic=terms["shock_ic"], data=terms["shock_data"],
+                        rh=terms["rh"], pde=terms["pde"],
+                        ic_weight=float(self.config.shock_ic_weight),
+                        data_weight=float(lambda_data) * float(
+                            self.config.shock_data_weight
+                        ),
+                        rh_weight=float(self.config.shock_rh_weight),
+                        pde_weight=float(lambda_pde) * float(
+                            self.config.shock_pde_weight
+                        ),
+                    ))
+        like = self._fixed_loss_batches[0][1].t_ic
+        flow_total = _summarise(flow_results, like)
+        contact_total = _summarise(contact_results, like)
+        shock_total = (
+            _summarise(shock_results, like) if shock_results else None
+        )
+        total = flow_total.total + contact_total.total
+        if shock_total is not None:
+            total = total + shock_total.total
+        record: dict[str, Any] = {
+            "loop": int(self.loop),
+            "fixed_batch": True,
+            "lambda_pde": effective_pde,
+            "lambda_data": effective_data,
+            "total_loss": float(total.detach()),
+            "air_loss": float(flow_total.total.detach()),
+            "contact_loss": float(contact_total.total.detach()),
+            "air_parts": dict(flow_total.parts),
+            "contact_parts": dict(contact_total.parts),
+            "counts": {
+                **{f"air.{k}": v for k, v in flow_total.counts.items()},
+                **{f"contact.{k}": v for k, v in contact_total.counts.items()},
+            },
+            "fixed_batch_points": {
+                case.case_id: {
+                    "n_pde": int(batch.t_pde.numel()),
+                    "n_data": int(batch.t_data.numel()),
+                    "n_contact": int(batch.t_contact.numel()),
+                    "n_shock": int(batch.t_shock_data.numel()),
+                }
+                for case, batch in self._fixed_loss_batches
+            },
+        }
+        if shock_total is not None:
+            record.update({
+                "shock_loss": float(shock_total.total.detach()),
+                "shock_parts": dict(shock_total.parts),
+                "shock_weights": {
+                    "shock_ic": float(self.config.shock_ic_weight),
+                    "shock_data": float(lambda_data) * float(
+                        self.config.shock_data_weight
+                    ),
+                    "shock_rh": float(self.config.shock_rh_weight),
+                    "shock_pde": float(lambda_pde) * float(
+                        self.config.shock_pde_weight
+                    ),
+                },
+                "shock_counts": dict(shock_total.counts),
+            })
+            record["counts"].update(
+                {f"shock.{k}": v for k, v in shock_total.counts.items()}
+            )
+        return record
+
+    def _should_log_fixed(self, loop: int) -> bool:
+        """Whether this loop belongs to the fixed-batch logging schedule."""
+        if (
+            int(self.config.fixed_loss_every) <= 0
+            or not self._fixed_loss_batches
+            or self._fixed_loss_failed
+        ):
+            return False
+        dense_every = int(self.config.fixed_loss_dense_every)
+        dense_until = int(self.config.fixed_loss_dense_until)
+        if dense_every > 0 and loop <= dense_until:
+            return loop % dense_every == 0
+        return loop % int(self.config.fixed_loss_every) == 0
+
+    def _emit_fixed_loss(self) -> None:
+        """Evaluate and publish one fixed-batch record (never raises)."""
+        try:
+            fixed_record = self.fixed_loss_record()
+        except Exception as error:  # logging must not kill a long run
+            self._fixed_loss_failed = True
+            fixed_record = {
+                "loop": int(self.loop),
+                "fixed_batch": True,
+                "error": f"{type(error).__name__}: {error}",
+            }
+            print(
+                f"  fixed-batch loss logging failed at loop {self.loop}: "
+                f"{fixed_record['error']} (further evaluations disabled)"
+            )
+        if self.on_fixed_loss is not None:
+            self.on_fixed_loss(fixed_record)
+
     def step(self) -> dict[str, Any]:
         if self.config.training_mode == "joint":
             return self.joint_step()
@@ -2167,6 +2373,10 @@ class AlternatingTrainer:
         if target < self.loop:
             raise TrainingError(f"target loops {target} is below current loop {self.loop}")
         records = []
+        # Log the initial parameters too, so the curve starts at iteration 0
+        # with the untrained loss instead of at the first post-step sample.
+        if self.loop == 0 and self._should_log_fixed(0):
+            self._emit_fixed_loss()
         while self.loop < target:
             record = self.step()
             # Record the optimizers' actual learning rates: they are not the
@@ -2182,6 +2392,8 @@ class AlternatingTrainer:
             records.append(record)
             if self.on_loop is not None:
                 self.on_loop(record)
+            if self._should_log_fixed(self.loop):
+                self._emit_fixed_loss()
             if self.config.log_every > 0 and self.loop % self.config.log_every == 0:
                 parts = record.get("air_parts", {})
                 shock_text = (

@@ -1,7 +1,7 @@
-# Constant contact-IC weight 1.0: R_c0-priority alternative.
+# 接触 IC 常数权重 1.0：优先 R_c0 的备选方案。
 #
-# R_c0 reaches 1.1 mm from theory, but contact (1.47 mm) and shock (1.43 mm)
-# are worse than the selected decay config (1.21/1.19 mm, R_c0 -5.7 mm).
+# R_c0 与理论差 1.1 mm，但接触（1.47 mm）和激波（1.43 mm）比衰减配置
+# （1.21/1.19 mm，R_c0 -5.7 mm）更差。
 inherits: old_mode_integrated_shock_data.yaml
 
 contact_air:

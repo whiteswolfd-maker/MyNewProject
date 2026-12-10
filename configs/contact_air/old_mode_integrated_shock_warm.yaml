@@ -1,10 +1,9 @@
-# Warm-start probe for the unified old-joint + shock loss.
+# 统一旧联合 + 激波损失的热启动探针。
 #
-# The only change from the baseline is the ShockNet initialisation: it starts
-# from the shock branch selected in the earlier label-only search
-# (outputs/audit_shock_only_cheb30_128x6_lr3e3.pt, same Cheb-30 128x6
-# architecture and training-frame labels).  The unified loss then trains all
-# three networks jointly; this is an initialisation, not a decoupled final fit.
+# 相对基线只改 ShockNet 初始化：从早期 label-only 搜索选出的激波分支
+# 启动（outputs/audit_shock_only_cheb30_128x6_lr3e3.pt，同样的 Cheb-30
+# 128x6 结构和训练帧标签）。随后统一损失联合训练三个网络；这只是初始化，
+# 不是解耦的最终拟合。
 inherits: old_mode_integrated_shock.yaml
 
 contact_air:

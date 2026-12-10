@@ -623,3 +623,65 @@ def test_data_only_joint_loop_keeps_data_and_contact_but_no_physics_parts(tmp_pa
     assert "air.right" not in record["counts"]
     assert any(not torch.equal(p, q) for p, q in zip(contact_before, trainer.contact_net.parameters()))
     assert any(not torch.equal(p, q) for p, q in zip(air_before, trainer.air_net.parameters()))
+
+
+def test_fixed_loss_record_is_deterministic_and_does_not_change_training_state(tmp_path):
+    """Fixed-batch logging must be read-only for the training trajectory."""
+    trainer = _trainer(tmp_path)
+    trainer.config.fixed_loss_every = 10
+    trainer._fixed_loss_batches = trainer._build_fixed_loss_batches()
+    assert trainer._fixed_loss_batches
+    params_before = {
+        "contact": [p.detach().clone() for p in trainer.contact_net.parameters()],
+        "air": [p.detach().clone() for p in trainer.air_net.parameters()],
+    }
+    generator_before = trainer.generator.get_state().clone()
+    grads_before = [
+        None if p.grad is None else p.grad.detach().clone()
+        for net in (trainer.contact_net, trainer.air_net)
+        for p in net.parameters()
+    ]
+
+    first = trainer.fixed_loss_record()
+    second = trainer.fixed_loss_record()
+
+    assert first["fixed_batch"] is True
+    assert np.isfinite(first["total_loss"]) and first["total_loss"] >= 0.0
+    for key in ("total_loss", "air_loss", "contact_loss"):
+        assert second[key] == pytest.approx(first[key], rel=0.0, abs=0.0)
+    for key in ("lambda_pde", "lambda_data"):
+        assert second[key] == pytest.approx(first[key], rel=0.0, abs=0.0)
+    assert second["air_parts"] == pytest.approx(first["air_parts"], rel=0.0, abs=0.0)
+    assert second["contact_parts"] == pytest.approx(
+        first["contact_parts"], rel=0.0, abs=0.0
+    )
+
+    # No optimizer step, no parameter mutation and no gradient accumulation.
+    assert torch.equal(trainer.generator.get_state(), generator_before)
+    for name, net in (
+        ("contact", trainer.contact_net), ("air", trainer.air_net)
+    ):
+        for after, before in zip(net.parameters(), params_before[name]):
+            assert torch.equal(after.detach(), before)
+    for p, before in zip(
+        [p for net in (trainer.contact_net, trainer.air_net)
+         for p in net.parameters()],
+        grads_before,
+    ):
+        if before is None:
+            assert p.grad is None
+        else:
+            assert torch.equal(p.grad.detach(), before)
+
+
+def test_fixed_loss_schedule_starts_at_zero_and_uses_dense_early_window(tmp_path):
+    trainer = _trainer(tmp_path)
+    trainer.config.fixed_loss_every = 50
+    trainer.config.fixed_loss_dense_every = 10
+    trainer.config.fixed_loss_dense_until = 20
+    trainer.config.loops = 25
+    trainer._fixed_loss_batches = trainer._build_fixed_loss_batches()
+    seen = []
+    trainer.on_fixed_loss = lambda record: seen.append(int(record["loop"]))
+    trainer.train(loops=25)
+    assert seen == [0, 10, 20]

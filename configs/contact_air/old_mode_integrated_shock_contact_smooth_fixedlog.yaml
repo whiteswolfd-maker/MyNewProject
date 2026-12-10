@@ -1,0 +1,24 @@
+# 论文图 5 复现：固定 batch 损失日志 + 梯度裁剪。
+#
+# 训练语义与 old_mode_integrated_shock_contact_smooth.yaml 完全相同：
+# 同样的网络、采样预算、损失权重、IC 衰减和 6600 轮预算。只增加：
+#   * fixed_loss_every: 50 —— 每 50 轮在同一个固定 batch 上评估四类加权
+#     损失，写入 run/fixed_loss_log.jsonl。该 batch 在训练前一次性抽取，
+#     不参与梯度、不推进训练 RNG、不写 label_access；因此不会改变训练轨迹。
+#   * gradient_clip: 1.0 继承自 old_mode_integrated_shock.yaml —— 5810 那种
+#     坏 batch 不会再让 R_c 一次跳出去。
+#
+# 输出到独立目录；绝不覆盖 2026-12-09 已选中的运行。
+inherits: old_mode_integrated_shock_contact_smooth.yaml
+
+contact_air:
+  training:
+    fixed_loss_every: 50
+    # 早期损失瞬态很短；前 500 轮每 10 轮评估一次，之后每 50 轮。
+    fixed_loss_dense_every: 10
+    fixed_loss_dense_until: 500
+
+  experiments:
+    output_root: outputs/old_mode_integrated_shock_contact_smooth_fixedlog
+
+  output_dir: outputs/old_mode_integrated_shock_contact_smooth_fixedlog/train

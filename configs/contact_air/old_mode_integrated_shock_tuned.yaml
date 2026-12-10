@@ -1,9 +1,8 @@
-# Tuning probe for the unified old-joint + shock loss.
+# 统一旧联合 + 激波损失的调参探针。
 #
-# The baseline 6600-loop run reached shock 0.94 mm and contact 1.19 mm, but the
-# contact coverage was low and air u/p were worse than the old model.  This
-# probe strengthens the two position labels (contact/shock data) and reduces
-# the shock RH/PDE weights that perturb the air/contact fields.
+# 基线 6600 轮运行达到激波 0.94 mm、接触 1.19 mm，但接触覆盖率低，
+# 空气 u/p 比旧模型差。本探针增强两个位置标签（接触/激波数据），并降低
+# 扰动空气/接触场的激波 RH/PDE 权重。
 inherits: old_mode_integrated_shock.yaml
 
 contact_air:

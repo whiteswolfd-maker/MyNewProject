@@ -1,4 +1,4 @@
-# Contact IC + weak air IC probe for the unified old-joint + shock loss.
+# 接触 IC + 弱空气 IC 探针，用于统一旧联合 + 激波损失。
 inherits: old_mode_integrated_shock_data.yaml
 
 contact_air:

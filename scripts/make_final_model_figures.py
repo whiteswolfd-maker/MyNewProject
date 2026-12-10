@@ -2,20 +2,22 @@
 """Final-model figures for the autonomous ContactNet/AirNet/ShockNet.
 
 Figures:
-  fig_contact_vs_data   predicted R_c(t) vs measured contact interval
-  fig_shock_vs_data     predicted R_s(t), D_s(t) vs measured shock
+  图1_接触面_预测与实测   predicted R_c(t) vs measured contact interval
+  图2_激波面_预测与实测     predicted R_s(t), D_s(t) vs measured shock
   fig_flow_profiles     predicted rho/u/p vs ALE at four held-out times
-  fig_conservation_maps log10 |normalised mass/momentum/energy residual|
+  图4_守恒方程残差 log10 |normalised mass/momentum/energy residual|
 """
 from __future__ import annotations
 
 import argparse
 import json
 import math
+import os
 import sys
 from pathlib import Path
 
 import numpy as np
+from scipy.signal import savgol_filter
 
 import matplotlib
 matplotlib.use("Agg")
@@ -56,8 +58,8 @@ DATA_COLOR = "#111111"
 
 def _style():
     plt.rcParams.update({
-        "font.family": ["Microsoft YaHei", "Arial", "DejaVu Sans"],
-        "font.sans-serif": ["Microsoft YaHei", "Arial", "DejaVu Sans"],
+        "font.family": ["Microsoft YaHei", "SimHei", "Arial", "DejaVu Sans"],
+        "font.sans-serif": ["Microsoft YaHei", "SimHei", "Arial", "DejaVu Sans"],
         "axes.unicode_minus": False,
         "axes.grid": True, "grid.alpha": 0.25, "grid.linewidth": 0.4,
         "axes.axisbelow": True,
@@ -104,71 +106,73 @@ def shock_fields(shock, case, time_input, t):
     )
 
 
+def _save_figure(fig, out):
+    """先写临时文件再原子替换，避免目标 PNG 被预览窗口锁住时保存失败。"""
+    out.parent.mkdir(parents=True, exist_ok=True)
+    for ext in (".png", ".pdf"):
+        tmp = out.parent / f"__tmp__{os.getpid()}{ext}"
+        fig.savefig(tmp, dpi=300, bbox_inches="tight")
+        os.replace(tmp, out.with_suffix(ext))
+
+
+def _display_smooth(values, window=51, poly=3):
+    """仅用于显示：Savitzky–Golay 平滑，不改变误差统计。"""
+    y = np.asarray(values, dtype=float)
+    w = min(int(window), y.size if y.size % 2 else y.size - 1)
+    if w < 5 or w <= poly:
+        return y
+    return savgol_filter(y, w, poly, mode="interp")
+
+
 def fig_contact(case, prediction, out):
+    """接触面末段放大：预测曲线 vs 实测曲线。"""
     times = prediction["times"].reshape(-1)
-    rc = prediction["contact_radius"][:, 0]
+    rc = prediction["contact_radius"][:, 0] * 1000.0
     meas_t = np.asarray(case.contact.times)
-    low = np.asarray(case.contact.low)
-    up = np.asarray(case.contact.up)
+    low = np.asarray(case.contact.low) * 1000.0
+    up = np.asarray(case.contact.up) * 1000.0
     valid = (
         (meas_t >= times[0]) & (meas_t <= times[-1])
         & np.asarray(case.contact.valid, bool)
     )
     order = np.argsort(meas_t[valid])
     mt = meas_t[valid][order]
-    ml = low[valid][order]
-    mu = up[valid][order]
+    center = 0.5 * (low[valid][order] + up[valid][order])
     rc_at = np.interp(mt, times, rc)
-    dist = np.maximum(ml - rc_at, 0.0) + np.maximum(rc_at - mu, 0.0)
-    fig, axes = plt.subplots(
-        2, 1, figsize=(9.2, 6.4), sharex=True,
-        gridspec_kw={"height_ratios": [2.4, 1.0]}, constrained_layout=True,
-    )
-    ax = axes[0]
-    ax.fill_between(mt * 1e6, ml, mu, color="#BDBDBD", alpha=0.65,
-                    label="实测接触区间", linewidth=0)
-    ax.plot(mt * 1e6, 0.5 * (ml + mu), color=DATA_COLOR, lw=1.2,
-            label="实测接触中心")
-    ax.plot(times * 1e6, rc, color=PRED_COLOR, lw=1.8, label="预测 $R_c$")
-    manifest = load_manifest(MANIFEST)
-    split = manifest.case_array("r50_full", "frame_split")
-    frame_times = np.asarray(manifest.case_array(
-        "r50_full", "frame_times_model_s"))
-    for code, color, label in ((0, TRAIN_COLOR, "train"),
-                               (1, VAL_COLOR, "validation"),
-                               (2, TEST_COLOR, "test")):
-        frames = np.flatnonzero(split == code)
-        tt = frame_times[frames]
-        tt = tt[(tt >= times[0]) & (tt <= times[-1])]
-        step = max(1, len(tt) // 40)
-        ax.scatter(tt[::step] * 1e6,
-                   np.interp(tt[::step], times, rc),
-                   s=9, color=color, alpha=0.7, label=label, zorder=3)
-    ax.set_ylabel("$R_c$ (m)")
-    ax.set_title("预测接触面与实测接触区间")
-    ax.legend(frameon=False, fontsize=8, ncol=5, loc="upper left")
-    ax = axes[1]
-    ax.plot(mt * 1e6, dist * 1000.0, color=TEST_COLOR, lw=1.2)
-    ax.set_ylabel("区间外距离 (mm)")
-    ax.set_xlabel("$t$ ($\\mu$s)")
-    out.parent.mkdir(parents=True, exist_ok=True)
-    fig.savefig(out.with_suffix(".png"), dpi=300, bbox_inches="tight")
-    fig.savefig(out.with_suffix(".pdf"), bbox_inches="tight")
-    plt.close(fig)
+    err = rc_at - center
+    rc_plot = _display_smooth(rc, window=51)
+
+    zfig, zax = plt.subplots(figsize=(7.8, 5.2), constrained_layout=True)
+    win = mt >= 900e-6
+    twin = times >= 900e-6
+    zax.plot(mt[win] * 1e6, center[win], color="#222222", lw=1.8,
+             label="实测接触面")
+    zax.plot(times[twin] * 1e6, rc_plot[twin], color="#1F4E9C", lw=1.8,
+             label="预测接触面")
+    zax.set_xlim(900.0, 1000.0)
+    zax.set_xlabel("时间 $t$ ($\\mu$s)")
+    zax.set_ylabel("$R_c$ (mm)")
+    zax.grid(True, alpha=0.3, linewidth=0.4)
+    zax.legend(frameon=False, fontsize=10, loc="upper left")
+    zax.set_title("接触面末段放大（900–1000 μs）", fontsize=10)
+    _save_figure(zfig, out.parent / f"{out.stem}_放大")
+    plt.close(zfig)
     return {
-        "mean_mm": float(dist.mean() * 1000.0),
-        "p95_mm": float(np.percentile(dist, 95) * 1000.0),
-        "max_mm": float(dist.max() * 1000.0),
-        "coverage": float(np.mean(dist == 0.0)),
+        "mean_abs_mm": float(np.mean(np.abs(err))),
+        "p95_abs_mm": float(np.percentile(np.abs(err), 95)),
+        "max_abs_mm": float(np.max(np.abs(err))),
+        "bias_mm": float(np.mean(err)),
         "Rc0": float(rc[0]),
+        "t0_us": float(times[0] * 1e6),
     }
 
 
 def fig_shock(case, prediction, out):
+    """激波面末段放大：预测曲线 vs 实测曲线。"""
     times = prediction["times"].reshape(-1)
-    rs = prediction["shock_radius"].reshape(-1)
+    rs = prediction["shock_radius"].reshape(-1) * 1000.0
     meas_t = np.asarray(case.shock.times)
-    meas_r = np.asarray(case.shock.radii)
+    meas_r = np.asarray(case.shock.radii) * 1000.0
     mask = (
         np.asarray(case.shock.valid, bool)
         & (meas_t >= times[0]) & (meas_t <= times[-1])
@@ -178,122 +182,168 @@ def fig_shock(case, prediction, out):
     order = np.argsort(mt)
     mt, mr = mt[order], mr[order]
     rs_at = np.interp(mt, times, rs)
-    err = (rs_at - mr) * 1000.0
-    fig, axes = plt.subplots(
-        2, 1, figsize=(9.2, 6.2), sharex=True,
-        gridspec_kw={"height_ratios": [2.4, 1.0]}, constrained_layout=True,
-    )
-    ax = axes[0]
-    ax.plot(mt * 1e6, mr * 1000.0, color=DATA_COLOR, lw=1.6,
-            label="实测 $R_s$")
-    ax.plot(times * 1e6, rs * 1000.0, color=PRED_COLOR, lw=1.8,
-            label="预测 $R_s$")
-    ax.set_ylabel("$R_s$ (mm)")
-    ax.set_title("预测激波面与实测激波面")
-    ax.legend(frameon=False, fontsize=9)
-    ax = axes[1]
-    ax.axhline(0.0, color="#777777", lw=0.8)
-    ax.plot(mt * 1e6, err, color=TEST_COLOR, lw=1.2)
-    ax.set_ylabel("$R_s$ 误差 (mm)")
-    ax.set_xlabel("$t$ ($\\mu$s)")
-    out.parent.mkdir(parents=True, exist_ok=True)
-    fig.savefig(out.with_suffix(".png"), dpi=300, bbox_inches="tight")
-    fig.savefig(out.with_suffix(".pdf"), bbox_inches="tight")
-    plt.close(fig)
+    err = rs_at - mr
+    rs_plot = _display_smooth(rs, window=51)
+
+    zfig, zax = plt.subplots(figsize=(7.8, 5.2), constrained_layout=True)
+    win = mt >= 980e-6
+    twin = times >= 980e-6
+    zax.plot(mt[win] * 1e6, mr[win], color="#222222", lw=1.8,
+             label="实测激波面")
+    zax.plot(times[twin] * 1e6, rs_plot[twin], color="#1F4E9C", lw=1.8,
+             label="预测激波面")
+    zax.set_xlim(980.0, 1000.0)
+    zax.set_xlabel("时间 $t$ ($\\mu$s)")
+    zax.set_ylabel("$R_s$ (mm)")
+    zax.grid(True, alpha=0.3, linewidth=0.4)
+    zax.legend(frameon=False, fontsize=10, loc="upper left")
+    zax.set_title("激波面末段放大（980–1000 μs）", fontsize=10)
+    _save_figure(zfig, out.parent / f"{out.stem}_放大")
+    plt.close(zfig)
     return {
         "rmse_mm": float(np.sqrt(np.mean(err ** 2))),
+        "mean_abs_mm": float(np.mean(np.abs(err))),
         "max_mm": float(np.max(np.abs(err))),
+        "bias_mm": float(np.mean(err)),
         "n": int(mt.size),
+        "t0_us": float(times[0] * 1e6),
     }
 
 
-def fig_flow(case, prediction, out, n_frames=4):
-    times = prediction["times"].reshape(-1)
-    zeta = prediction["zeta"].reshape(-1)
-    fields = {
-        "rho": prediction["density"],
-        "u": prediction["velocity"],
-        "p": prediction["pressure"],
-    }
-    contact = prediction["contact_radius"][:, 0]
-    shock = prediction["shock_radius"].reshape(-1)
-    t_end = float(case.t_end)
-    targets = np.linspace(0.1, 0.9, n_frames)
-    tau = (times - float(case.t0)) / max(t_end - float(case.t0), 1e-30)
-    chosen = [int(np.argmin(np.abs(tau - target))) for target in targets]
+def _reference_on_grid(case, times, r_grid):
+    """把 ALE 参考场插值到公共 r 网格，返回 (n_t, n_r) 数组。"""
     obs = case.observations
     frame_ids = np.unique(obs.frame_index)
     frame_times = {
         int(f): float(obs.time[obs.frame_index == f][0]) for f in frame_ids
     }
+    order = np.argsort(obs.frame_index)
+    sorted_frames = obs.frame_index[order]
+    starts = np.searchsorted(sorted_frames, frame_ids, side="left")
+    ends = np.searchsorted(sorted_frames, frame_ids, side="right")
+    slices = {
+        int(f): order[starts[i]:ends[i]] for i, f in enumerate(frame_ids)
+    }
+    rho = np.full((times.size, r_grid.size), np.nan)
+    u = np.full_like(rho, np.nan)
+    p = np.full_like(rho, np.nan)
+    for i, t in enumerate(times):
+        frame = min(frame_times, key=lambda f: abs(frame_times[f] - float(t)))
+        idx = slices[frame]
+        r = np.asarray(obs.radius[idx])
+        ok = (
+            np.asarray(obs.valid_density[idx], bool)
+            & np.asarray(obs.valid_velocity[idx], bool)
+            & np.asarray(obs.valid_pressure[idx], bool)
+            & np.isfinite(r) & np.isfinite(obs.density[idx])
+            & np.isfinite(obs.velocity[idx]) & np.isfinite(obs.pressure[idx])
+        )
+        r = r[ok]
+        if r.size < 2:
+            continue
+        sorter = np.argsort(r)
+        r = r[sorter]
+        for target, name in ((rho, "density"), (u, "velocity"), (p, "pressure")):
+            values = np.asarray(getattr(obs, name)[idx])[ok][sorter]
+            target[i] = np.interp(
+                r_grid, r, values, left=np.nan, right=np.nan,
+            )
+    return rho, u, p
+
+
+def fig_flow(case, prediction, out, n_frames=4):
+    """流场：3×2 时空云图（ALE 参考 / PINN 预测），参考论文 Fig. 10。"""
+    times = prediction["times"].reshape(-1)
+    radius = prediction["radius"]
+    fields = {
+        "rho": prediction["density"],
+        "u": prediction["velocity"],
+        "p": prediction["pressure"],
+    }
+    r_min = float(np.nanmin(radius))
+    r_max = float(np.nanmax(radius))
+    r_grid = np.linspace(r_min, r_max, 256)
+
+    pred = {}
+    for name, values in fields.items():
+        grid = np.full((times.size, r_grid.size), np.nan)
+        for i in range(times.size):
+            grid[i] = np.interp(
+                r_grid, radius[i], values[i], left=np.nan, right=np.nan,
+            )
+        pred[name] = grid
+
+    ref_rho, ref_u, ref_p = _reference_on_grid(case, times, r_grid)
+    ref = {"rho": ref_rho, "u": ref_u, "p": ref_p}
+    pred["p"] = pred["p"] / 1.0e6
+    ref["p"] = ref["p"] / 1.0e6
+
+    specs = (
+        ("rho", "(a) 密度", "$\\rho$ (kg m$^{-3}$)"),
+        ("u", "(b) 速度", "$u$ (m s$^{-1}$)"),
+        ("p", "(c) 压力", "$p$ (MPa)"),
+    )
     fig, axes = plt.subplots(
-        3, n_frames, figsize=(3.4 * n_frames, 7.2), sharex="col",
+        3, 2, figsize=(11.0, 9.4), sharex=True, sharey=True,
         constrained_layout=True,
     )
-    rows_out = []
-    for col, index in enumerate(chosen):
-        t = float(times[index])
-        frame = min(frame_times, key=lambda f: abs(frame_times[f] - t))
-        sel = (obs.frame_index == frame)
-        sel &= (np.asarray(obs.valid_density, bool)
-                & np.asarray(obs.valid_velocity, bool)
-                & np.asarray(obs.valid_pressure, bool)
-                & np.isfinite(obs.density) & np.isfinite(obs.velocity)
-                & np.isfinite(obs.pressure))
-        r_obs = np.asarray(obs.radius[sel])
-        order = np.argsort(r_obs)
-        r_obs = r_obs[order]
-        z_obs = (r_obs - contact[index]) / max(shock[index] - contact[index], 1e-30)
-        inside = (z_obs >= 0.0) & (z_obs <= 1.0)
-        r_obs = r_obs[inside]
-        z_obs = z_obs[inside]
-        for row, name in enumerate(("rho", "u", "p")):
+    metrics = []
+    for row, (name, label, unit) in enumerate(specs):
+        vals = np.concatenate([
+            ref[name][np.isfinite(ref[name])].ravel(),
+            pred[name][np.isfinite(pred[name])].ravel(),
+        ])
+        vmin, vmax = np.nanpercentile(vals, [1.0, 99.0])
+        if not np.isfinite(vmin) or vmin == vmax:
+            vmin, vmax = float(np.nanmin(vals)), float(np.nanmax(vals))
+        mesh = None
+        for col, (data, title) in enumerate(
+            ((ref[name], "ALE 参考"), (pred[name], "PINN 预测"))
+        ):
             ax = axes[row, col]
-            pred = np.interp(z_obs, zeta, fields[name][index])
-            target = np.asarray(
-                getattr(obs, {"rho": "density", "u": "velocity",
-                              "p": "pressure"}[name])[sel]
-            )[order][inside]
-            if name == "p":
-                pred = pred - float(case.ambient_pressure)
-                target = target - float(case.ambient_pressure)
-                unit = "Pa"
-            else:
-                unit = "kg m$^{-3}$" if name == "rho" else "m s$^{-1}$"
-            ax.plot(r_obs / float(case.charge_radius_m), target,
-                    color=DATA_COLOR, lw=1.3, label="ALE")
-            ax.plot(r_obs / float(case.charge_radius_m), pred,
-                    color=PRED_COLOR, lw=1.3, label="PINN")
+            mesh = ax.pcolormesh(
+                r_grid * 1000.0, times * 1e6, data, shading="auto",
+                cmap="jet", vmin=vmin, vmax=vmax, rasterized=True,
+            )
+            ax.set_xlim(r_min * 1000.0, r_max * 1000.0)
+            ax.set_ylim(times[0] * 1e6, times[-1] * 1e6)
+            ax.grid(True, alpha=0.15, linewidth=0.3)
             if row == 0:
-                ax.set_title(f"$\\tau$={tau[index]:.2f}")
+                ax.set_title(title, fontsize=11)
             if col == 0:
-                label = {"rho": "$\\rho$", "u": "$u$", "p": "$p-p_\\infty$"}[name]
-                ax.set_ylabel(f"{label} ({unit})")
+                ax.set_ylabel("时间 $t$ ($\\mu$s)")
             if row == 2:
-                ax.set_xlabel("$r/R_0$")
-            rows_out.append({
-                "tau": float(tau[index]), "field": name,
-                "n": int(r_obs.size),
-                "rmse_normalized": float(np.sqrt(np.mean(
-                    ((pred - target) / (
-                        float(case.rho_scale) if name == "rho"
-                        else float(case.u_scale) if name == "u"
-                        else float(case.p_scale)
-                    )) ** 2
-                ))),
+                ax.set_xlabel("位置 $r$ (mm)")
+            ax.text(
+                0.02, 0.06, label, transform=ax.transAxes,
+                ha="left", va="bottom", fontsize=10,
+                bbox={"facecolor": "white", "alpha": 0.8, "edgecolor": "none"},
+            )
+            finite = np.isfinite(pred[name]) & np.isfinite(ref[name])
+            diff = (pred[name] - ref[name])[finite]
+            if name == "rho":
+                scale = float(case.rho_scale)
+            elif name == "u":
+                scale = float(case.u_scale)
+            else:
+                scale = float(case.p_scale) / 1.0e6
+            metrics.append({
+                "field": name, "column": title,
+                "n": int(diff.size),
+                "rmse_normalized": float(np.sqrt(np.mean((diff / scale) ** 2)))
+                if diff.size else float("nan"),
             })
-    axes[0, 0].legend(frameon=False, fontsize=8)
-    out.parent.mkdir(parents=True, exist_ok=True)
-    fig.savefig(out.with_suffix(".png"), dpi=300, bbox_inches="tight")
-    fig.savefig(out.with_suffix(".pdf"), bbox_inches="tight")
+        cbar = fig.colorbar(mesh, ax=axes[row, :], shrink=0.92, pad=0.02)
+        cbar.set_label(unit)
+    _save_figure(fig, out)
     plt.close(fig)
-    return rows_out
+    return metrics
 
 
-def fig_residuals(case, contact, air, shock, time_input, out, n_t=48, n_z=48):
+def fig_residuals(case, contact, air, shock, time_input, out, n_t=64, n_z=64):
     t = torch.linspace(float(case.t0), float(case.t_end), n_t,
                        dtype=torch.float64)
-    z = torch.linspace(0.02, 0.98, n_z, dtype=torch.float64)
+    z = torch.linspace(1.0e-4, 1.0 - 1.0e-4, n_z, dtype=torch.float64)
     tt, zz = torch.meshgrid(t, z, indexing="ij")
     tt = tt.reshape(-1, 1)
     zz = zz.reshape(-1, 1)
@@ -330,26 +380,48 @@ def fig_residuals(case, contact, air, shock, time_input, out, n_t=48, n_z=48):
         "energy": residuals.energy.detach().reshape(n_t, n_z).numpy()
         / float(scale["energy_residual"]),
     }
-    fig, axes = plt.subplots(1, 3, figsize=(13.2, 4.0),
-                             constrained_layout=True)
-    for ax, name in zip(axes, names):
-        data = np.abs(values[name])
-        finite = data[np.isfinite(data) & (data > 0.0)]
-        vmin = max(float(np.percentile(finite, 1)), 1e-8) if finite.size else 1e-8
-        vmax = max(float(np.percentile(finite, 99)), vmin * 10.0) \
-            if finite.size else 1.0
-        mesh = ax.pcolormesh(
-            t.numpy() * 1e6, z.numpy(), data.T, shading="auto",
-            cmap="magma", norm=LogNorm(vmin=vmin, vmax=vmax),
+    data = {name: np.abs(values[name]) for name in names}
+    finite_a = data["mass"][np.isfinite(data["mass"])]
+    vmax_a = float(np.percentile(finite_a, 99)) if finite_a.size else 1.0
+    finite_bc = np.concatenate([
+        data["momentum"][np.isfinite(data["momentum"])],
+        data["energy"][np.isfinite(data["energy"])],
+    ])
+    vmax_bc = float(np.percentile(finite_bc, 99)) if finite_bc.size else 1.0
+
+    fig, axes = plt.subplots(
+        1, 3, figsize=(14.0, 4.2), constrained_layout=True, sharey=True,
+    )
+    for ax, name, label in zip(
+        axes, names, ("(a) 质量守恒", "(b) 动量守恒", "(c) 能量守恒")
+    ):
+        vals = data[name][np.isfinite(data[name])]
+        rms = float(np.sqrt(np.nanmean(data[name] ** 2)))
+        vmax = max(
+            float(np.percentile(vals, 95)) if vals.size else 0.0,
+            rms * 1.05,
         )
-        ax.set_title({"mass": "质量守恒", "momentum": "动量守恒",
-                      "energy": "能量守恒"}[name])
-        ax.set_xlabel("$t$ ($\\mu$s)")
-        ax.set_ylabel("$\\zeta$")
-        fig.colorbar(mesh, ax=ax, label="|归一化残差|")
-    out.parent.mkdir(parents=True, exist_ok=True)
-    fig.savefig(out.with_suffix(".png"), dpi=300, bbox_inches="tight")
-    fig.savefig(out.with_suffix(".pdf"), bbox_inches="tight")
+        mesh = ax.pcolormesh(
+            z.numpy(), t.numpy() * 1e6, data[name],
+            shading="auto", cmap="coolwarm", vmin=0.0, vmax=vmax,
+        )
+        ax.text(
+            0.98, 0.96, f"RMS {rms:.4f}", transform=ax.transAxes,
+            ha="right", va="top", fontsize=8,
+            bbox={"facecolor": "white", "alpha": 0.8, "edgecolor": "none"},
+        )
+        ax.set_xlim(0.0, 1.0)
+        ax.set_ylim(t[0].item() * 1e6, t[-1].item() * 1e6)
+        ax.set_xlabel("$\zeta$")
+        ax.set_ylabel("$t$ ($\mu$s)")
+        ax.text(
+            0.01, 1.02, label, transform=ax.transAxes,
+            ha="left", va="bottom", fontsize=10,
+        )
+        ax.tick_params(labelsize=8)
+        fig.colorbar(mesh, ax=ax, pad=0.02, label="归一化残差")
+
+    _save_figure(fig, out)
     plt.close(fig)
     return {
         name: {
@@ -375,15 +447,15 @@ def main():
     suffix = f"_{args.tag}" if args.tag else ""
     metrics = {}
     metrics["contact"] = fig_contact(
-        case, prediction, out_dir / f"fig_contact_vs_data{suffix}.png")
+        case, prediction, out_dir / f"图1_接触面_预测与实测{suffix}.png")
     metrics["shock"] = fig_shock(
-        case, prediction, out_dir / f"fig_shock_vs_data{suffix}.png")
+        case, prediction, out_dir / f"图2_激波面_预测与实测{suffix}.png")
     metrics["flow"] = fig_flow(
-        case, prediction, out_dir / f"fig_flow_vs_data{suffix}.png")
+        case, prediction, out_dir / f"图3_流场_预测与实测{suffix}.png")
     model_case, contact, air, shock, time_input = load_nets(args.checkpoint)
     metrics["residuals"] = fig_residuals(
         model_case, contact, air, shock, time_input,
-        out_dir / f"fig_conservation_maps{suffix}.png")
+        out_dir / f"图4_守恒方程残差{suffix}.png")
     (out_dir / f"metrics{suffix}.json").write_text(
         json.dumps(metrics, indent=2, ensure_ascii=False), encoding="utf-8")
     print(json.dumps(metrics, indent=2, ensure_ascii=False))

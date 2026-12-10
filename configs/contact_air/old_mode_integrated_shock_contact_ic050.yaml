@@ -1,12 +1,10 @@
-# Contact-IC weight 0.5 candidate for the unified old-joint + shock loss.
+# 统一旧联合损失 + 激波损失的接触 IC 权重 0.5 备选方案。
 #
-# Weight 1.0 fixed R_c0 (1.1 mm from theory vs 9.9 mm without IC) but
-# degraded the full contact mean (1.47 vs 0.94 mm) and the shock RMSE
-# (1.43 vs 0.88 mm).  This candidate halves the IC gradient to look for the
-# balance point between the theoretical R_c0 and the measured contact data.
-# It did not reduce the mid-time contact distortion (2200-loop contact
-# 3.02 mm, shock 3.89 mm, R_c0 -3.5 mm), so the run was stopped at 2300
-# loops and it is not selected.
+# 权重 1.0 修正了 R_c0（与理论差 1.1 mm，无 IC 时差 9.9 mm），但恶化了
+# 全段接触均值（1.47 vs 0.94 mm）和激波 RMSE（1.43 vs 0.88 mm）。本方案
+# 把 IC 梯度减半，寻找理论 R_c0 与实测接触数据之间的平衡点。它没有减小
+# 中段接触扭曲（2200 轮时接触 3.02 mm、激波 3.89 mm、R_c0 -3.5 mm），
+# 因此在 2300 轮停止，未被选中。
 inherits: old_mode_integrated_shock_data.yaml
 
 contact_air:

@@ -1,10 +1,9 @@
-# Contact-IC decay candidate for the unified old-joint + shock loss.
+# 统一旧联合损失 + 激波损失的接触 IC 衰减备选方案。
 #
-# The constant-weight runs show the t0 anchor fixes R_c0 but distorts the
-# mid-time contact curve (weight 1.0) or still leaves a contact/shock penalty
-# (weight 0.5).  This candidate keeps the full anchor through loop 2000, then
-# decays it linearly to 10% by loop 4000 so the last 2600 loops are dominated
-# by the measured contact data and the shock/air terms.
+# 常数权重运行表明，t0 锚点能修正 R_c0，但权重 1.0 会扭曲中段接触曲线，
+# 权重 0.5 仍留下接触/激波惩罚。本方案在前 2000 轮保持完整锚点，然后在
+# 第 4000 轮前线性衰减到 10%，使最后 2600 轮由实测接触数据和激波/空气项
+# 主导。
 inherits: old_mode_integrated_shock_data.yaml
 
 contact_air:
