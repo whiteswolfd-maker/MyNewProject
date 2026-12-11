@@ -820,6 +820,14 @@ def test_contact_smooth_term_can_be_enabled(tmp_path):
     assert contact.counts.get("contact_smooth") == 32
     assert contact.parts.get("contact_smooth", -1.0) >= 0.0
     assert contact.parts.get("contact_smooth_weight") == pytest.approx(1.0)
+    stage_terms = trainer.contact_stage_terms(case_batch[0], case_batch[1])
+    stage_contact = trainer._combine_contact_plan(
+        terms=stage_terms, lambda_pde=0.1, lambda_data=0.9,
+    )
+    assert stage_contact.counts.get("contact_smooth") == 32
+    assert stage_contact.parts.get("contact_smooth_weight") == pytest.approx(
+        1.0
+    )
     (flow.total + contact.total).backward()
     assert all(
         parameter.grad is None for parameter in trainer.shock_net.parameters()

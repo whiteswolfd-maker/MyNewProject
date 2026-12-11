@@ -236,7 +236,9 @@ class ContactNet(nn.Module):
                  contact_output: str = "sigmoid_rs",
                  time_features: str = "linear",
                  chebyshev_degree: int = 0,
-                 include_r0_feature: bool = True) -> None:
+                 include_r0_feature: bool = True,
+                 direct_radius_init: float = 2.25,
+                 direct_time_slope: float = 6.0) -> None:
         super().__init__()
         if not math.isfinite(float(time_reference_s)) or float(time_reference_s) <= 0.0:
             raise ModelError("time_reference_s must be finite and positive")
@@ -246,11 +248,12 @@ class ContactNet(nn.Module):
         self.time_input_mode = _validate_time_input_mode(time_input_mode)
         self.similarity_input_divisor = _validate_divisor(similarity_input_divisor)
         if contact_output not in (
-            "sigmoid_rs", "softplus_shift", "softplus_scaled", "bounded_rs"
+            "sigmoid_rs", "softplus_shift", "softplus_scaled", "bounded_rs",
+            "direct_radius",
         ):
             raise ModelError(
                 "contact_output must be 'sigmoid_rs', 'softplus_shift', "
-                "'softplus_scaled' or 'bounded_rs'"
+                "'softplus_scaled', 'bounded_rs' or 'direct_radius'"
             )
         if time_features not in ("linear", "log1p", "sqrt", "chebyshev"):
             raise ModelError(
@@ -271,6 +274,8 @@ class ContactNet(nn.Module):
         self.time_features = time_features
         self.chebyshev_degree = degree
         self.include_r0_feature = include_r0_feature
+        self.direct_radius_init = float(direct_radius_init)
+        self.direct_time_slope = float(direct_time_slope)
         # R0 remains the physical lower bound in bounded_rs even when it is not
         # an MLP feature.  The flag only changes the MLP input width.
         r0_columns = 1 if include_r0_feature else 0
@@ -281,10 +286,30 @@ class ContactNet(nn.Module):
         else:
             input_dim = 2 + r0_columns
         self.net = _mlp(input_dim, width, depth, dtype=dtype, device=device)
+        if self.contact_output == "direct_radius":
+            if (
+                not math.isfinite(float(direct_radius_init))
+                or not math.isfinite(float(direct_time_slope))
+            ):
+                raise ModelError(
+                    "direct radius initialization must be finite"
+                )
+            with torch.no_grad():
+                self.net[-1].weight.zero_()
+                self.net[-1].bias.fill_(
+                    float(direct_radius_init)
+                    + (
+                        float(direct_time_slope)
+                        if time_features == "chebyshev" else 0.0
+                    )
+                )
         if time_features == "chebyshev":
             self.poly = nn.Linear(input_dim, 1, dtype=dtype, device=device)
             nn.init.zeros_(self.poly.weight)
             nn.init.zeros_(self.poly.bias)
+            if self.contact_output == "direct_radius":
+                with torch.no_grad():
+                    self.poly.weight[0, 0] = float(direct_time_slope)
         else:
             self.poly = None
 
@@ -369,9 +394,12 @@ class ContactNet(nn.Module):
         t_scaled = self.scaled_time(t_leaf, time_input)
         features = self._features(t_scaled, r0_in)
         raw = self._raw(features, detach_parameters=False)
-        raw_t = torch.autograd.grad(
-            raw.sum(), t_leaf, create_graph=create_graph, retain_graph=create_graph
-        )[0]
+        raw_t = None
+        if self.contact_output != "direct_radius":
+            raw_t = torch.autograd.grad(
+                raw.sum(), t_leaf,
+                create_graph=create_graph, retain_graph=create_graph,
+            )[0]
         s = torch.sigmoid(raw)
         if self.contact_output == "sigmoid_rs":
             radius = rs_in * s
@@ -390,6 +418,15 @@ class ContactNet(nn.Module):
             # ends at R_s.
             radius = r0_in + (rs_in - r0_in) * s
             speed = ds_in * s + (rs_in - r0_in) * s * (1.0 - s) * raw_t
+        elif self.contact_output == "direct_radius":
+            # Direct normalized contact-radius prediction.  The physical
+            # radius is scaled by the charge radius, but no upper bound or
+            # sigmoid closure is imposed.
+            radius = r0_in * raw
+            speed = torch.autograd.grad(
+                radius.sum(), t_leaf,
+                create_graph=create_graph, retain_graph=create_graph,
+            )[0]
         else:
             # Scale-aware variant for multi-radius extrapolation; the output
             # form is the same as softplus_shift.
@@ -453,9 +490,12 @@ class ContactNet(nn.Module):
         t_scaled = self.scaled_time(t_leaf, time_input)
         features = self._features(t_scaled, r0_in)
         raw = self._raw(features, detach_parameters=detach_parameters)
-        raw_t = torch.autograd.grad(
-            raw.sum(), t_leaf, create_graph=create_graph, retain_graph=create_graph
-        )[0]
+        raw_t = None
+        if self.contact_output != "direct_radius":
+            raw_t = torch.autograd.grad(
+                raw.sum(), t_leaf,
+                create_graph=create_graph, retain_graph=create_graph,
+            )[0]
         s = torch.sigmoid(raw)
         if self.contact_output == "sigmoid_rs":
             radius = rs_in * s
@@ -466,6 +506,12 @@ class ContactNet(nn.Module):
         elif self.contact_output == "bounded_rs":
             radius = r0_in + (rs_in - r0_in) * s
             speed = ds_in * s + (rs_in - r0_in) * s * (1.0 - s) * raw_t
+        elif self.contact_output == "direct_radius":
+            radius = r0_in * raw
+            speed = torch.autograd.grad(
+                radius.sum(), t_leaf,
+                create_graph=create_graph, retain_graph=create_graph,
+            )[0]
         else:  # pragma: no cover - constructor validates
             raise ModelError(f"unknown contact_output {self.contact_output!r}")
         V = closure.V_sep * (radius / closure.R_sep) ** 3
@@ -478,18 +524,23 @@ class ContactNet(nn.Module):
         )
 
     def describe(self) -> dict[str, Any]:
-        return {
+        description = {
             "name": "ContactNet",
             "inputs": (
                 ["t_s", "R0_m"] if self.include_r0_feature else ["t_s"]
             ),
             "include_r0_feature": self.include_r0_feature,
-            "r0_geometry_role": "physical lower bound in bounded_rs",
+            "r0_geometry_role": (
+                "physical output scale only"
+                if self.contact_output == "direct_radius" else
+                "physical lower bound in bounded_rs"
+            ),
             "geometry": {
                 "sigmoid_rs": "R_c = R_s(t) * sigmoid(raw)",
                 "softplus_shift": "R_c = R0 * (1 + softplus(raw))",
                 "softplus_scaled": "R_c = R0 * (1 + softplus(raw))",
                 "bounded_rs": "R_c = R0 + (R_s(t)-R0)*sigmoid(raw)",
+                "direct_radius": "R_c = R0 * MLP(t, R0)",
             }[self.contact_output],
             "contact_output": self.contact_output,
             "time_features": self.time_features,
@@ -500,6 +551,10 @@ class ContactNet(nn.Module):
             "time_reference_s": self.time_reference_s,
             **self._time_description(),
         }
+        if self.contact_output == "direct_radius":
+            description["direct_radius_init"] = self.direct_radius_init
+            description["direct_time_slope"] = self.direct_time_slope
+        return description
 
 
 class AirNet(nn.Module):
@@ -753,6 +808,9 @@ class ShockNet(nn.Module):
         time_features: str = "linear",
         chebyshev_degree: int = 0,
         quadrature_nodes: int = SHOCK_QUADRATURE_NODES,
+        architecture: str = "physics",
+        direct_radius_init: float = 2.75,
+        direct_time_slope: float = 8.0,
     ) -> None:
         super().__init__()
         if not math.isfinite(float(time_reference_s)) or float(time_reference_s) <= 0.0:
@@ -762,6 +820,10 @@ class ShockNet(nn.Module):
         self.similarity_input_divisor = _validate_divisor(similarity_input_divisor)
         if not isinstance(include_r0, bool):
             raise ModelError("include_r0 must be a boolean")
+        if architecture not in ("physics", "direct_mlp"):
+            raise ModelError(
+                "shock architecture must be 'physics' or 'direct_mlp'"
+            )
         if time_features not in SHOCK_TIME_FEATURES:
             raise ModelError(
                 f"shock time_features must be one of {SHOCK_TIME_FEATURES}"
@@ -794,6 +856,48 @@ class ShockNet(nn.Module):
         self.time_features = time_features
         self.dtype = dtype
         self.device = device
+        self.architecture = architecture
+        self.direct_radius_init = float(direct_radius_init)
+        self.direct_time_slope = float(direct_time_slope)
+        if time_features == "linear":
+            time_dim = 1
+        elif time_features == "chebyshev":
+            time_dim = degree
+        else:
+            time_dim = 2
+        direct_input_dim = time_dim + (1 if include_r0 else 0)
+        if architecture == "direct_mlp":
+            if (
+                not math.isfinite(float(direct_radius_init))
+                or not math.isfinite(float(direct_time_slope))
+            ):
+                raise ModelError(
+                    "direct shock initialization must be finite"
+                )
+            self.direct_net = _mlp(
+                direct_input_dim, width, depth, dtype=dtype, device=device
+            )
+            self.direct_poly = nn.Linear(
+                direct_input_dim, 1, dtype=dtype, device=device
+            )
+            nn.init.zeros_(self.direct_poly.weight)
+            nn.init.zeros_(self.direct_poly.bias)
+            with torch.no_grad():
+                self.direct_net[-1].weight.zero_()
+                self.direct_net[-1].bias.fill_(
+                    float(direct_radius_init)
+                    + (
+                        float(direct_time_slope)
+                        if time_features == "chebyshev" else 0.0
+                    )
+                )
+                if time_features == "chebyshev":
+                    self.direct_poly.weight[0, 0] = float(
+                        direct_time_slope
+                    )
+            return
+        self.direct_net = None
+        self.direct_poly = None
         # Offset head: a learned positive fraction of R0.  The input is R0 when
         # R0 is a feature; otherwise a constant feature and the scale remains R0.
         self.offset_net = _mlp(
@@ -810,12 +914,6 @@ class ShockNet(nn.Module):
         with torch.no_grad():
             self.offset_net[-1].weight.zero_()
             self.offset_net[-1].bias.fill_(1.31)
-        if time_features == "linear":
-            time_dim = 1
-        elif time_features == "chebyshev":
-            time_dim = degree
-        else:
-            time_dim = 2
         mach_input = time_dim + (1 if include_r0 else 0)
         self.mach_net = _mlp(
             mach_input, width, depth, dtype=dtype, device=device
@@ -890,6 +988,31 @@ class ShockNet(nn.Module):
             self.offset_net, feature, detach_parameters=detach_parameters
         )
 
+    def _direct_raw(
+        self,
+        t: torch.Tensor,
+        r0: torch.Tensor,
+        time_input: TimeInput | None,
+        *,
+        detach_parameters: bool,
+    ) -> torch.Tensor:
+        if self.direct_net is None or self.direct_poly is None:
+            raise ModelError("direct shock head is not configured")
+        features = self._mach_inputs(t, r0, time_input)
+        raw = _functional_mlp(
+            self.direct_net, features,
+            detach_parameters=detach_parameters,
+        )
+        weight = (
+            self.direct_poly.weight.detach()
+            if detach_parameters else self.direct_poly.weight
+        )
+        bias = (
+            self.direct_poly.bias.detach()
+            if detach_parameters else self.direct_poly.bias
+        )
+        return raw + F.linear(features, weight, bias)
+
     def _initial_baseline(
         self, t: torch.Tensor, t0: float, *,
         mach_initial: float | None, decay_time: float | None,
@@ -952,6 +1075,25 @@ class ShockNet(nn.Module):
                 "the shock branch is defined only for t >= case.t0; "
                 "extrapolating before the model origin is not allowed"
             )
+        if self.architecture == "direct_mlp":
+            t_leaf = (
+                t if t.requires_grad else t.detach().requires_grad_(True)
+            )
+            raw = self._direct_raw(
+                t_leaf, r0, time_input,
+                detach_parameters=detach_parameters,
+            )
+            radius = r0 * raw
+            speed = torch.autograd.grad(
+                radius.sum(), t_leaf,
+                create_graph=True, retain_graph=True,
+            )[0]
+            mach = speed / float(c_inf)
+            if not bool(torch.isfinite(radius).all() and torch.isfinite(speed).all()):
+                raise ModelError(
+                    "direct shock radius or speed is not finite"
+                )
+            return ShockFields(radius=radius, speed=speed, mach=mach)
         offset = r0 * F.softplus(
             self._offset_raw(r0, detach_parameters=detach_parameters)
         )
@@ -991,22 +1133,27 @@ class ShockNet(nn.Module):
         return ShockFields(radius=radius, speed=speed, mach=mach)
 
     def describe(self) -> dict[str, Any]:
-        return {
+        description = {
             "name": "ShockNet",
             "inputs": (
                 ["t_s", "R0_m"] if self.include_r0 else ["t_s"]
             ),
             "outputs": ["R_s", "D_s"],
-            "parameterization": (
-                "R_s = R0 + R0*softplus(b(R0)) + c_inf*integral(t0,t) "
-                "of (1+softplus(a(tau,R0))) dtau; D_s = c_inf*(1+softplus(a))"
-            ),
+            "architecture": self.architecture,
             "time_features": self.time_features,
             "chebyshev_degree": self.chebyshev_degree,
             "include_r0": self.include_r0,
             "quadrature_nodes": self.quadrature_nodes,
-            "width": self.mach_net[0].out_features,
-            "depth": sum(isinstance(m, nn.Linear) for m in self.mach_net),
+            "width": (
+                self.direct_net[0].out_features
+                if self.architecture == "direct_mlp" else
+                self.mach_net[0].out_features
+            ),
+            "depth": (
+                sum(isinstance(m, nn.Linear) for m in self.direct_net) - 1
+                if self.architecture == "direct_mlp" else
+                sum(isinstance(m, nn.Linear) for m in self.mach_net)
+            ),
             "parameters": sum(p.numel() for p in self.parameters()),
             "time_reference_s": self.time_reference_s,
             "time_input": self.time_input_mode,
@@ -1019,6 +1166,19 @@ class ShockNet(nn.Module):
             ),
             "similarity_input_divisor": self.similarity_input_divisor,
         }
+        if self.architecture == "direct_mlp":
+            description["parameterization"] = (
+                "R_s = R0 * MLP(t,R0); D_s = dR_s/dt by autograd"
+            )
+            description["direct_radius_init"] = self.direct_radius_init
+            description["direct_time_slope"] = self.direct_time_slope
+        else:
+            description["parameterization"] = (
+                "R_s = R0 + R0*softplus(b(R0)) + c_inf*integral(t0,t) "
+                "of (1+softplus(a(tau,R0))) dtau; "
+                "D_s = c_inf*(1+softplus(a))"
+            )
+        return description
 
 
 def closure_from_precursor(precursor: Mapping[str, Any], *, like: torch.Tensor) -> JWLClosure:

@@ -78,4 +78,46 @@ fig.savefig(FIG / "图13c_守恒残差_对数版.png", dpi=400, bbox_inches="tig
             facecolor="white")
 fig.savefig(FIG / "图13c_守恒残差_对数版.pdf", bbox_inches="tight", facecolor="white")
 plt.close(fig)
+
+# ------------------------------------- 2) nine panels, three models, log colour
+MODELS = [("data_only", "普通网络"), ("no_pde", "无 PDE 约束"), ("full", "完整 PINN")]
+
+fig2 = plt.figure(figsize=(10.4, 8.8))
+gs2 = GridSpec(4, 3, figure=fig2, height_ratios=[1, 1, 1, 0.05],
+               hspace=0.12, wspace=0.10, top=0.955, bottom=0.075,
+               left=0.135, right=0.985)
+first_ax = {}
+for i, (mkey, mlabel) in enumerate(MODELS):
+    for j, (ekey, elabel) in enumerate(EQS):
+        ax = fig2.add_subplot(gs2[i, j])
+        mesh = ax.pcolormesh(zeta, t_us, field(mkey, ekey), cmap="jet",
+                             norm=LogNorm(VMIN[ekey], VMAX[ekey], clip=True),
+                             shading="nearest", rasterized=True)
+        ax.set_xlim(0.05, 0.95)
+        ax.set_ylim(t_us[0], t_us[-1])
+        ax.set_xticks([0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9])
+        if i == 2:
+            ax.set_xlabel("相似坐标 ζ")
+        if j == 0:
+            ax.set_ylabel(f"{mlabel}\n时间 t (μs)", fontsize=9.5, labelpad=14)
+        ax.tick_params(direction="in", length=3, width=0.7, labelsize=8,
+                       labelleft=(j == 0), labelbottom=(i == 2))
+        for s in ax.spines.values():
+            s.set_linewidth(0.8)
+        if i == 0:
+            ax.set_title(elabel, fontsize=10, pad=6)
+        if i == 2:
+            cax = fig2.add_subplot(gs2[3, j])
+            cb = plt.colorbar(mesh, cax=cax, orientation="horizontal",
+                              extend="both", extendfrac=0.02)
+            cb.outline.set_linewidth(0.6)
+            cb.ax.tick_params(labelsize=7.5, direction="in", length=2.5, width=0.6)
+            cb.set_label("残差幅值 / %（对数）", fontsize=7.8, labelpad=1)
+
+fig2.savefig(FIG / "图13d_三模型残差云图_对数版.png", dpi=400,
+             bbox_inches="tight", facecolor="white")
+fig2.savefig(FIG / "图13d_三模型残差云图_对数版.pdf",
+             bbox_inches="tight", facecolor="white")
+plt.close(fig2)
 print("saved")
+

@@ -1,0 +1,22 @@
+# Parameter-only tuning candidate for the paper-style three-network model.
+# Architecture, direct-radius outputs and detached parameter ownership are
+# inherited unchanged from r50_direct_boundary_detached.yaml.
+inherits: r50_direct_boundary_detached.yaml
+
+contact_air:
+  output_dir: outputs/r50_direct_boundary_detached/tune_a_2200
+
+  training:
+    loops: 2200
+    n_schedule: 1100
+    boundary_warmup_loops: 1000
+    contact_learning_rate: 1.0e-5
+    shock_learning_rate: 5.0e-6
+    contact_data_weight: 25.0
+    shock_data_weight: 20.0
+    shock_speed_weight: 25.0
+    shock_monotonicity_weight: 500.0
+    shock_speed_floor_margin: 100.0
+    log_every: 25
+    checkpoint_every: 100
+    validate_every: 100

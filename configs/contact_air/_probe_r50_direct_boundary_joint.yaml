@@ -1,0 +1,12 @@
+# Short coupled-training probe for the direct-boundary model.
+inherits: r50_direct_boundary_detached.yaml
+
+contact_air:
+  output_dir: outputs/r50_direct_boundary_detached/probe_joint/train
+  training:
+    loops: 2200
+    boundary_warmup_loops: 2000
+    boundary_warmup_learning_rate: 1.0e-3
+    boundary_warmup_shock_learning_rate: 5.0e-4
+  experiments:
+    output_root: outputs/r50_direct_boundary_detached/probe_joint/experiment

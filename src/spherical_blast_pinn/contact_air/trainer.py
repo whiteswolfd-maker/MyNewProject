@@ -49,6 +49,8 @@ from .losses import (
     schedule_weights,
     shock_data_loss,
     shock_ic_loss,
+    shock_monotonicity_loss,
+    shock_speed_loss,
 )
 from .mapping import build_geometry
 from .models import (
@@ -253,12 +255,17 @@ class TrainConfig:
     n_shock_data: int = 0
     loops: int = 2000
     learning_rate: float = 1.0e-4
+    air_learning_rate: float | None = None
+    contact_learning_rate: float | None = None
     shock_learning_rate: float | None = None
     autonomous_shock: bool = False
     shock_ic_weight: float = 1.0
     shock_data_weight: float = 1.0
     shock_rh_weight: float = 1.0
     shock_pde_weight: float = 1.0
+    shock_speed_weight: float = 0.0
+    shock_monotonicity_weight: float = 0.0
+    shock_speed_floor_margin: float = 50.0
     shock_initial_decay_factor: float = 1.0
     time_input_window_s: float | None = None
     n_schedule: int = 2000
@@ -309,6 +316,9 @@ class TrainConfig:
     contact_target: str = "interval"
     contact_point_scale: str = "separation_radius"
     training_mode: str = "alternating"
+    boundary_warmup_loops: int = 0
+    boundary_warmup_learning_rate: float | None = None
+    boundary_warmup_shock_learning_rate: float | None = None
     pressure_data_loss: str = "linear"
     physics_terms: str = "full"
     # Fair data-weight control for the ordinary-network ablation.  The old
@@ -327,17 +337,35 @@ class TrainConfig:
                 raise TrainingError(f"{name} must be non-negative")
         if self.loops < 0:
             raise TrainingError("loops must be non-negative")
+        if int(self.boundary_warmup_loops) < 0:
+            raise TrainingError("boundary_warmup_loops must be non-negative")
+        for name in (
+            "boundary_warmup_learning_rate",
+            "boundary_warmup_shock_learning_rate",
+        ):
+            value = getattr(self, name)
+            if value is not None and (
+                not math.isfinite(float(value)) or float(value) <= 0.0
+            ):
+                raise TrainingError(
+                    f"{name} must be finite and positive"
+                )
         if self.learning_rate <= 0.0:
             raise TrainingError("learning_rate must be positive")
-        if self.shock_learning_rate is not None:
-            if not math.isfinite(float(self.shock_learning_rate)) or float(
-                self.shock_learning_rate
-            ) <= 0.0:
-                raise TrainingError("shock_learning_rate must be finite and positive")
+        for name in (
+            "air_learning_rate", "contact_learning_rate",
+            "shock_learning_rate",
+        ):
+            value = getattr(self, name)
+            if value is not None and (
+                not math.isfinite(float(value)) or float(value) <= 0.0
+            ):
+                raise TrainingError(f"{name} must be finite and positive")
         for name in (
             "shock_ic_weight", "shock_data_weight",
             "shock_rh_weight", "shock_pde_weight",
-            "shock_initial_decay_factor",
+            "shock_speed_weight", "shock_monotonicity_weight",
+            "shock_speed_floor_margin", "shock_initial_decay_factor",
         ):
             value = float(getattr(self, name))
             if not math.isfinite(value) or value < 0.0:
@@ -429,9 +457,12 @@ class TrainConfig:
             raise TrainingError(
                 "contact_point_scale must be 'separation_radius' or 'cell_width'"
             )
-        if self.training_mode not in ("alternating", "joint"):
+        if self.training_mode not in (
+            "alternating", "joint", "joint_detached",
+        ):
             raise TrainingError(
-                "training_mode must be 'alternating' or 'joint'"
+                "training_mode must be 'alternating', 'joint' or "
+                "'joint_detached'"
             )
         if self.pressure_data_loss not in ("linear", "log"):
             raise TrainingError(
@@ -441,19 +472,23 @@ class TrainConfig:
             raise TrainingError(
                 "physics_terms must be 'full' or 'data_only'"
             )
-        if self.physics_terms == "data_only" and self.training_mode != "joint":
+        if (
+            self.physics_terms == "data_only"
+            and self.training_mode not in ("joint", "joint_detached")
+        ):
             raise TrainingError(
-                "physics_terms='data_only' is implemented only for "
-                "training_mode='joint'"
+                "physics_terms='data_only' is implemented only for joint "
+                "training modes"
             )
         if self.autonomous_shock and self.training_mode not in (
-            "alternating", "joint",
+            "alternating", "joint", "joint_detached",
         ):
             raise TrainingError(
                 "autonomous_shock is implemented in the three-stage "
                 "alternating trainer ('alternating') and as an additional "
                 "ShockNet update after the old joint air/contact update "
-                "('joint'); no other training mode exists"
+                "('joint'), plus the cross-detached joint mode "
+                "('joint_detached')"
             )
         if self.autonomous_shock and int(self.n_shock_data) <= 0:
             raise TrainingError(
@@ -501,6 +536,7 @@ def describe_matches(saved: Mapping[str, Any] | None, current: Mapping[str, Any]
         "include_r0": True,
         "time_features": "linear",
         "chebyshev_degree": 0,
+        "architecture": "physics",
     }
     normalized = dict(saved)
     normalized_current = dict(current)
@@ -666,10 +702,20 @@ class AlternatingTrainer:
         self.output_dir = Path(output_dir)
         self.output_dir.mkdir(parents=True, exist_ok=True)
         self.opt_contact = torch.optim.Adam(
-            self.contact_net.parameters(), lr=float(config.learning_rate)
+            self.contact_net.parameters(),
+            lr=float(
+                config.contact_learning_rate
+                if config.contact_learning_rate is not None
+                else config.learning_rate
+            ),
         )
         self.opt_air = torch.optim.Adam(
-            self.air_net.parameters(), lr=float(config.learning_rate)
+            self.air_net.parameters(),
+            lr=float(
+                config.air_learning_rate
+                if config.air_learning_rate is not None
+                else config.learning_rate
+            ),
         )
         self.shock_net = shock_net
         if shock_net is not None:
@@ -711,6 +757,7 @@ class AlternatingTrainer:
         self.last_shock_update_status = "applied"
         self.last_shock_terms: list[dict[str, Any]] = []
         self.last_shock_weights: dict[str, float] = {}
+        self._warmup_rates_active = False
         if fixed_validation is not None:
             fixed_ids = [sample.case_id for sample in fixed_validation]
             expected_ids = [case.case_id for case in validation_cases]
@@ -1343,9 +1390,11 @@ class AlternatingTrainer:
                 total=torch.zeros((), dtype=torch.float64),
                 counts={"contact_data": 0},
             )
+        smooth = self._contact_smooth_loss(case, closure)
         return {
             "pde": pde, "contact_ic": ic,
             "interface": interface, "contact_data": data,
+            "contact_smooth": smooth,
         }
 
     def _combine_contact_plan(
@@ -1354,12 +1403,22 @@ class AlternatingTrainer:
     ) -> TermResult:
         """Assemble only the enabled ContactNet terms."""
         if self.term_plan.name == "full":
-            return combine_contact(
+            combined = combine_contact(
                 pde=terms["pde"], ic=terms["contact_ic"],
                 interface=terms["interface"], data=terms["contact_data"],
                 lambda_pde=lambda_pde, lambda_data=lambda_data,
                 contact_data_weight=self.config.contact_data_weight,
             )
+            smooth = terms.get("contact_smooth")
+            if smooth is not None:
+                smooth_weight = float(self.config.contact_smooth_weight)
+                combined.total = (
+                    combined.total + smooth_weight * smooth.total
+                )
+                combined.counts.update(smooth.counts)
+                combined.parts.update(smooth.parts)
+                combined.parts["contact_smooth_weight"] = smooth_weight
+            return combined
         total = terms["contact_ic"].total
         counts = dict(terms["contact_ic"].counts)
         parts = dict(terms["contact_ic"].parts)
@@ -1379,6 +1438,13 @@ class AlternatingTrainer:
             )
             counts.update(terms["contact_data"].counts)
             parts.update(terms["contact_data"].parts)
+            smooth = terms.get("contact_smooth")
+            if smooth is not None:
+                smooth_weight = float(self.config.contact_smooth_weight)
+                total = total + smooth_weight * smooth.total
+                counts.update(smooth.counts)
+                parts.update(smooth.parts)
+                parts["contact_smooth_weight"] = smooth_weight
         return TermResult(total=total, counts=counts, parts=parts)
 
     def contact_update(
@@ -1490,6 +1556,7 @@ class AlternatingTrainer:
     def shock_stage_terms(
         self, case: CaseData, batch: CaseBatch, *,
         detach_air_contact: bool = True,
+        allow_subcritical_rh: bool = False,
     ) -> dict[str, TermResult | None]:
         """The four shock terms for one case batch.
 
@@ -1559,17 +1626,70 @@ class AlternatingTrainer:
             right_shock = self._shock_fields(
                 case, batch.t_right, detach_parameters=False
             )
-            rh = right_loss(
-                net=self.air_net, batch=batch, case=case, scales=scales,
-                functional=detach_air_contact,
-                shock_speed=right_shock.speed,
-                time_input=self._time_input(case),
-            )
+            c_inf = self._c_inf(case)
+            if (
+                allow_subcritical_rh
+                and not bool((right_shock.speed > c_inf).all())
+            ):
+                rh = TermResult(
+                    total=torch.zeros((), dtype=torch.float64),
+                    counts={"shock_rh": 0},
+                    parts={
+                        "shock_rh": 0.0,
+                        "shock_rh_skipped_subcritical": 1.0,
+                    },
+                )
+            else:
+                rh = right_loss(
+                    net=self.air_net, batch=batch, case=case, scales=scales,
+                    functional=detach_air_contact,
+                    shock_speed=right_shock.speed,
+                    time_input=self._time_input(case),
+                )
         else:
             rh = TermResult(total=torch.zeros((), dtype=torch.float64))
         if "right" in rh.parts:
             rh.parts.setdefault("shock_rh", rh.parts["right"])
-        return {"pde": pde, "shock_ic": ic, "shock_data": data, "rh": rh}
+        if (
+            float(self.config.shock_speed_weight) > 0.0
+            and batch.t_right.numel()
+        ):
+            speed = shock_speed_loss(
+                self._shock_fields(
+                    case, batch.t_right, detach_parameters=False
+                ),
+                batch,
+                case,
+            )
+        else:
+            speed = TermResult(
+                total=torch.zeros((), dtype=torch.float64),
+                counts={"shock_speed": 0},
+            )
+        if (
+            float(self.config.shock_monotonicity_weight) > 0.0
+            and batch.t_pde.numel()
+        ):
+            monotonicity = shock_monotonicity_loss(
+                self._shock_fields(
+                    case, batch.t_pde, detach_parameters=False
+                ),
+                case,
+                margin_m_s=float(self.config.shock_speed_floor_margin),
+            )
+        else:
+            monotonicity = TermResult(
+                total=torch.zeros((), dtype=torch.float64),
+                counts={"shock_monotonicity": 0},
+            )
+        return {
+            "pde": pde,
+            "shock_ic": ic,
+            "shock_data": data,
+            "rh": rh,
+            "shock_speed": speed,
+            "shock_monotonicity": monotonicity,
+        }
 
     def shock_update(self, batches) -> TermResult:
         """ShockNet stage: update only the shock branch.
@@ -1604,6 +1724,12 @@ class AlternatingTrainer:
                 pde_weight=float(lambda_pde) * float(
                     self.config.shock_pde_weight
                 ),
+                speed=terms["shock_speed"],
+                speed_weight=float(self.config.shock_speed_weight),
+                monotonicity=terms["shock_monotonicity"],
+                monotonicity_weight=float(
+                    self.config.shock_monotonicity_weight
+                ),
             ))
         total = _summarise(results, batches[0][1].t_ic)
         if not bool(torch.isfinite(total.total)):
@@ -1628,12 +1754,16 @@ class AlternatingTrainer:
             "shock_pde": float(lambda_pde) * float(
                 self.config.shock_pde_weight
             ),
+            "shock_speed": float(self.config.shock_speed_weight),
+            "shock_monotonicity": float(
+                self.config.shock_monotonicity_weight
+            ),
         }
         return total
 
     def _joint_terms(
         self, case: CaseData, batch: CaseBatch, *, lambda_pde: float,
-        lambda_data: float,
+        lambda_data: float, allow_subcritical_rh: bool = False,
     ) -> tuple[TermResult, TermResult]:
         """Flow and interface terms for one joint backward.
 
@@ -1704,14 +1834,32 @@ class AlternatingTrainer:
                 interface = interface_loss(
                     air_at_contact=air0, contact=c_fields, case=case
                 )
-            if use_right:
+            if use_right and batch.t_right.numel():
                 _r0r, _rsr, _dsr = self._joint_boundary_inputs(
                     case, batch.t_right
                 )
+                if (
+                    allow_subcritical_rh
+                    and not bool((_dsr > self._c_inf(case)).all())
+                ):
+                    right = TermResult(
+                        total=torch.zeros((), dtype=torch.float64),
+                        counts={"right": 0},
+                        parts={
+                            "right": 0.0,
+                            "right_skipped_subcritical": 1.0,
+                        },
+                    )
+                else:
+                    right = right_loss(
+                        net=self.air_net, batch=batch, case=case, scales=scales,
+                        time_input=self._time_input(case),
+                        shock_speed=_dsr,
+                    )
+            elif use_right:
                 right = right_loss(
                     net=self.air_net, batch=batch, case=case, scales=scales,
                     time_input=self._time_input(case),
-                    shock_speed=_dsr,
                 )
         air_ic = zero
         if plan.air_ic and float(self.config.air_ic_weight) > 0.0:
@@ -1869,6 +2017,12 @@ class AlternatingTrainer:
                     pde_weight=float(lambda_pde) * float(
                         self.config.shock_pde_weight
                     ),
+                    speed=terms["shock_speed"],
+                    speed_weight=float(self.config.shock_speed_weight),
+                    monotonicity=terms["shock_monotonicity"],
+                    monotonicity_weight=float(
+                        self.config.shock_monotonicity_weight
+                    ),
                 ))
         flow_total = _summarise(flow_results, batches[0][1].t_ic)
         contact_total = _summarise(contact_results, batches[0][1].t_ic)
@@ -1916,6 +2070,10 @@ class AlternatingTrainer:
                 "shock_rh": float(self.config.shock_rh_weight),
                 "shock_pde": float(lambda_pde) * float(
                     self.config.shock_pde_weight
+                ),
+                "shock_speed": float(self.config.shock_speed_weight),
+                "shock_monotonicity": float(
+                    self.config.shock_monotonicity_weight
                 ),
             }
         self._clip()
@@ -2032,6 +2190,12 @@ class AlternatingTrainer:
                         pde_weight=float(lambda_pde) * float(
                             self.config.shock_pde_weight
                         ),
+                        speed=terms.get("shock_speed"),
+                        speed_weight=float(self.config.shock_speed_weight),
+                        monotonicity=terms.get("shock_monotonicity"),
+                        monotonicity_weight=float(
+                            self.config.shock_monotonicity_weight
+                        ),
                     ))
         like = self._fixed_loss_batches[0][1].t_ic
         flow_total = _summarise(flow_results, like)
@@ -2120,6 +2284,10 @@ class AlternatingTrainer:
             self.on_fixed_loss(fixed_record)
 
     def step(self) -> dict[str, Any]:
+        if self.config.training_mode == "joint_detached":
+            if self.loop < int(self.config.boundary_warmup_loops):
+                return self.boundary_warmup_step()
+            return self.joint_detached_step()
         if self.config.training_mode == "joint":
             return self.joint_step()
         batches = self._batches()
@@ -2200,6 +2368,417 @@ class AlternatingTrainer:
             record["counts"].update(
                 {f"shock.{k}": v for k, v in shock_total.counts.items()}
             )
+        self.history.loops.append(record)
+        return record
+
+    @staticmethod
+    def _set_optimizer_rate(optimizer, rate: float) -> None:
+        for group in optimizer.param_groups:
+            group["lr"] = float(rate)
+
+    def boundary_warmup_step(self) -> dict[str, Any]:
+        """Fit the two directly predicted boundaries before coupled physics."""
+        contact_rate = self.config.boundary_warmup_learning_rate
+        shock_rate = self.config.boundary_warmup_shock_learning_rate
+        if contact_rate is not None:
+            self._set_optimizer_rate(self.opt_contact, contact_rate)
+            self._warmup_rates_active = True
+        if shock_rate is not None:
+            self._set_optimizer_rate(self.opt_shock, shock_rate)
+            self._warmup_rates_active = True
+        batches = self._batches()
+        _, lambda_data = schedule_weights(
+            self.loop, self.config.n_schedule
+        )
+        self.opt_contact.zero_grad(set_to_none=True)
+        self.opt_air.zero_grad(set_to_none=True)
+        self.opt_shock.zero_grad(set_to_none=True)
+        contact_results: list[TermResult] = []
+        shock_results: list[TermResult] = []
+        shock_terms_by_case: list[dict[str, Any]] = []
+        zero_like = batches[0][1].t_ic
+        zero = TermResult(total=torch.zeros(
+            (), dtype=zero_like.dtype, device=zero_like.device
+        ))
+        for case, batch in batches:
+            closure = self._closures[case.case_id]
+            t_contact = batch.t_contact.reshape(-1, 1)
+            r0, rs, ds, _shock = self._boundary_inputs(
+                case, batch.t_contact, detach_parameters=True
+            )
+            contact = self.contact_net(
+                t_contact, r0, rs, ds, closure,
+                time_input=self._time_input(case), create_graph=True,
+            )
+            data = contact_data_loss(
+                contact, batch, case,
+                normalization=self.config.contact_normalization,
+                loss_shape=self.config.contact_loss_shape,
+                beta=self.config.contact_loss_beta,
+                delta=self.config.contact_smooth_l1_delta,
+            )
+            t0 = torch.full(
+                (1, 1), float(case.t0), dtype=torch.float64
+            )
+            r0i, rsi, dsi, _ = self._boundary_inputs(
+                case, t0.reshape(-1), detach_parameters=True
+            )
+            contact_ic = contact_ic_loss(
+                self.contact_net(
+                    t0, r0i, rsi, dsi, closure,
+                    time_input=self._time_input(case), create_graph=True,
+                ),
+                case,
+            )
+            ic_weight = self._contact_ic_weight()
+            contact_total = (
+                float(lambda_data)
+                * float(self.config.contact_data_weight)
+                * data.total
+                + float(ic_weight) * contact_ic.total
+            )
+            contact_results.append(TermResult(
+                total=contact_total,
+                counts={**data.counts, **contact_ic.counts},
+                parts={
+                    **data.parts,
+                    **contact_ic.parts,
+                    "contact_ic_weight": float(ic_weight),
+                },
+            ))
+
+            t_shock = batch.t_shock_data.reshape(-1)
+            shock_data = shock_data_loss(
+                self._shock_fields(
+                    case, t_shock, detach_parameters=False
+                ),
+                batch,
+                case,
+            )
+            t_ic = batch.t_ic.reshape(-1)
+            shock_ic = shock_ic_loss(
+                self._shock_fields(
+                    case, t_ic, detach_parameters=False
+                ),
+                case,
+            )
+            speed = TermResult(total=torch.zeros(
+                (), dtype=torch.float64
+            ), counts={"shock_speed": 0})
+            if (
+                float(self.config.shock_speed_weight) > 0.0
+                and batch.t_right.numel()
+            ):
+                speed = shock_speed_loss(
+                    self._shock_fields(
+                        case, batch.t_right, detach_parameters=False
+                    ),
+                    batch,
+                    case,
+                )
+            if float(self.config.shock_monotonicity_weight) > 0.0:
+                floor_times = torch.linspace(
+                    float(case.t0), float(case.t_end), 1024,
+                    dtype=torch.float64,
+                )
+                monotonicity = shock_monotonicity_loss(
+                    self._shock_fields(
+                        case, floor_times, detach_parameters=False
+                    ),
+                    case,
+                    margin_m_s=float(self.config.shock_speed_floor_margin),
+                )
+            else:
+                monotonicity = TermResult(
+                    total=torch.zeros((), dtype=torch.float64),
+                    counts={"shock_monotonicity": 0},
+                )
+            shock_total = combine_shock(
+                ic=shock_ic,
+                data=shock_data,
+                rh=zero,
+                pde=zero,
+                ic_weight=float(self.config.shock_ic_weight),
+                data_weight=float(lambda_data)
+                * float(self.config.shock_data_weight),
+                rh_weight=0.0,
+                pde_weight=0.0,
+                speed=speed,
+                speed_weight=float(self.config.shock_speed_weight),
+                monotonicity=monotonicity,
+                monotonicity_weight=float(
+                    self.config.shock_monotonicity_weight
+                ),
+            )
+            shock_results.append(shock_total)
+            shock_terms_by_case.append({
+                "case_id": case.case_id,
+                "terms": {
+                    "shock_ic": shock_ic,
+                    "shock_data": shock_data,
+                    "rh": zero,
+                    "pde": zero,
+                    "shock_speed": speed,
+                    "shock_monotonicity": monotonicity,
+                },
+            })
+
+        contact_total = _summarise(contact_results, zero_like)
+        shock_total = _summarise(shock_results, zero_like)
+        total = contact_total.total + shock_total.total
+        if not bool(torch.isfinite(total)):
+            raise TrainingError("boundary warmup loss is not finite")
+        total.backward()
+        for net, name in (
+            (self.contact_net, "ContactNet"),
+            (self.shock_net, "ShockNet"),
+        ):
+            grads = [p.grad for p in net.parameters() if p.grad is not None]
+            if not grads:
+                raise TrainingError(f"boundary warmup: {name} has no gradient")
+            if not all(bool(torch.isfinite(g).all()) for g in grads):
+                raise TrainingError(
+                    f"boundary warmup: non-finite {name} gradient"
+                )
+        if any(p.grad is not None for p in self.air_net.parameters()):
+            raise TrainingError(
+                "boundary warmup leaked gradients into AirNet"
+            )
+        self._clip()
+        self.opt_contact.step()
+        self.opt_shock.step()
+        self.loop += 1
+        self.last_shock_terms = shock_terms_by_case
+        self.last_shock_weights = {
+            "shock_ic": float(self.config.shock_ic_weight),
+            "shock_data": float(lambda_data)
+            * float(self.config.shock_data_weight),
+            "shock_rh": 0.0,
+            "shock_pde": 0.0,
+            "shock_speed": float(self.config.shock_speed_weight),
+            "shock_monotonicity": float(
+                self.config.shock_monotonicity_weight
+            ),
+        }
+        record = {
+            "loop": self.loop,
+            "training_mode": "joint_detached",
+            "training_phase": "boundary_warmup",
+            "lambda_data": float(lambda_data),
+            "air_loss": 0.0,
+            "contact_loss": float(contact_total.total.detach()),
+            "shock_loss": float(shock_total.total.detach()),
+            "total_loss": float(total.detach()),
+            "air_parts": {},
+            "contact_parts": dict(contact_total.parts),
+            "shock_parts": dict(shock_total.parts),
+            "counts": {
+                **{f"contact.{k}": v for k, v in contact_total.counts.items()},
+                **{f"shock.{k}": v for k, v in shock_total.counts.items()},
+            },
+        }
+        self.history.loops.append(record)
+        return record
+
+    def joint_detached_terms(
+        self,
+        case: CaseData,
+        batch: CaseBatch,
+        *,
+        lambda_pde: float,
+        lambda_data: float,
+    ) -> tuple[TermResult, TermResult, TermResult, dict[str, Any]]:
+        """Return the three parameter-isolated loss terms for one case."""
+        flow, _unused_contact = self._joint_terms(
+            case, batch,
+            lambda_pde=lambda_pde, lambda_data=lambda_data,
+            allow_subcritical_rh=True,
+        )
+        contact_terms = self.contact_stage_terms(case, batch)
+        contact = self._combine_contact_plan(
+            terms=contact_terms,
+            lambda_pde=lambda_pde,
+            lambda_data=lambda_data,
+        )
+        shock_terms = self.shock_stage_terms(
+            case, batch, detach_air_contact=True,
+            allow_subcritical_rh=True,
+        )
+        shock = combine_shock(
+            ic=shock_terms["shock_ic"],
+            data=shock_terms["shock_data"],
+            rh=shock_terms["rh"],
+            pde=shock_terms["pde"],
+            ic_weight=float(self.config.shock_ic_weight),
+            data_weight=float(lambda_data)
+            * float(self.config.shock_data_weight),
+            rh_weight=float(self.config.shock_rh_weight),
+            pde_weight=float(lambda_pde)
+            * float(self.config.shock_pde_weight),
+            speed=shock_terms["shock_speed"],
+            speed_weight=float(self.config.shock_speed_weight),
+            monotonicity=shock_terms["shock_monotonicity"],
+            monotonicity_weight=float(
+                self.config.shock_monotonicity_weight
+            ),
+        )
+        return flow, contact, shock, shock_terms
+
+    def joint_detached_step(self) -> dict[str, Any]:
+        """One backward with parameter-isolated Air/Contact/Shock losses.
+
+        Cross-network values remain available to every physical residual, but
+        their parameters are detached in the loss that belongs to another
+        network.  Consequently this is equivalent to
+
+            theta_air     <- L_air
+            theta_contact <- L_contact
+            theta_shock   <- L_shock
+
+        while still allowing all terms to share one total backward pass.
+        """
+        if self.shock_net is None or self.opt_shock is None:
+            raise TrainingError(
+                "joint_detached requires an autonomous ShockNet"
+            )
+        if self._warmup_rates_active:
+            self._set_optimizer_rate(
+                self.opt_contact,
+                float(
+                    self.config.learning_rate
+                    if self.config.contact_learning_rate is None
+                    else self.config.contact_learning_rate
+                ),
+            )
+            self._set_optimizer_rate(
+                self.opt_shock,
+                float(
+                    self.config.learning_rate
+                    if self.config.shock_learning_rate is None
+                    else self.config.shock_learning_rate
+                ),
+            )
+            self._warmup_rates_active = False
+        batches = self._batches()
+        lambda_pde, lambda_data = schedule_weights(
+            self.loop, self.config.n_schedule
+        )
+        self.opt_contact.zero_grad(set_to_none=True)
+        self.opt_air.zero_grad(set_to_none=True)
+        self.opt_shock.zero_grad(set_to_none=True)
+
+        flow_results: list[TermResult] = []
+        contact_results: list[TermResult] = []
+        shock_results: list[TermResult] = []
+        shock_terms_by_case: list[dict[str, Any]] = []
+        for case, batch in batches:
+            flow, contact, shock, terms = self.joint_detached_terms(
+                case, batch,
+                lambda_pde=lambda_pde,
+                lambda_data=lambda_data,
+            )
+            flow_results.append(flow)
+            contact_results.append(contact)
+            shock_results.append(shock)
+            shock_terms_by_case.append({
+                "case_id": case.case_id,
+                "terms": terms,
+            })
+
+        flow_total = _summarise(flow_results, batches[0][1].t_ic)
+        contact_total = _summarise(contact_results, batches[0][1].t_ic)
+        shock_total = _summarise(shock_results, batches[0][1].t_ic)
+        total = flow_total.total + contact_total.total + shock_total.total
+        if not bool(torch.isfinite(total)):
+            raise TrainingError("detached joint loss is not finite")
+        total.backward()
+
+        tag = "joint_detached"
+        for net, name in (
+            (self.air_net, "AirNet"),
+            (self.contact_net, "ContactNet"),
+            (self.shock_net, "ShockNet"),
+        ):
+            grads = [p.grad for p in net.parameters() if p.grad is not None]
+            if not grads:
+                raise TrainingError(f"{tag}: {name} has no gradient")
+            if not all(bool(torch.isfinite(g).all()) for g in grads):
+                raise TrainingError(f"{tag}: non-finite {name} gradient")
+
+        self._clip()
+        self.opt_air.step()
+        self.opt_contact.step()
+        self.opt_shock.step()
+        self.loop += 1
+
+        self.last_shock_terms = shock_terms_by_case
+        self.last_shock_weights = {
+            "shock_ic": float(self.config.shock_ic_weight),
+            "shock_data": float(lambda_data)
+            * float(self.config.shock_data_weight),
+            "shock_rh": float(self.config.shock_rh_weight),
+            "shock_pde": float(lambda_pde)
+            * float(self.config.shock_pde_weight),
+            "shock_speed": float(self.config.shock_speed_weight),
+            "shock_monotonicity": float(
+                self.config.shock_monotonicity_weight
+            ),
+        }
+        self.last_shock_update_status = "applied"
+        parts = {
+            **flow_total.parts,
+            **contact_total.parts,
+            **shock_total.parts,
+        }
+        counts = {
+            **flow_total.counts,
+            **contact_total.counts,
+            **shock_total.counts,
+        }
+        record = {
+            "loop": self.loop,
+            "training_mode": "joint_detached",
+            "physics_terms": self.config.physics_terms,
+            "phase_weighting": "uniform",
+            "contact_normalization": self.config.contact_normalization,
+            "contact_loss_shape": self.config.contact_loss_shape,
+            "contact_loss_beta": float(self.config.contact_loss_beta),
+            "contact_smooth_l1_delta": float(
+                self.config.contact_smooth_l1_delta
+            ),
+            "contact_target": self.config.contact_target,
+            "contact_point_scale": self.config.contact_point_scale,
+            "lambda_pde": float(lambda_pde),
+            "lambda_data": float(lambda_data),
+            "unified_loss": True,
+            "cross_network_detached": True,
+            "total_loss": float(total.detach()),
+            "air_loss": float(flow_total.total.detach()),
+            "contact_loss": float(contact_total.total.detach()),
+            "shock_loss": float(shock_total.total.detach()),
+            "air_learning_rate": float(
+                self.opt_air.param_groups[0]["lr"]
+            ),
+            "contact_learning_rate": float(
+                self.opt_contact.param_groups[0]["lr"]
+            ),
+            "shock_learning_rate": float(
+                self.opt_shock.param_groups[0]["lr"]
+            ),
+            "air_parts": dict(flow_total.parts),
+            "contact_parts": dict(contact_total.parts),
+            "shock_parts": dict(shock_total.parts),
+            "shock_weights": dict(self.last_shock_weights),
+            "counts": counts,
+            "scales_by_case": {
+                case.case_id: case.scale_dict()
+                for case, _ in batches
+            },
+            "event_alignment_by_case": {
+                case.case_id: dict(case.event_alignment)
+                for case, _ in batches
+            },
+        }
         self.history.loops.append(record)
         return record
 

@@ -1,0 +1,145 @@
+{"kind":"deck","id":"pr/9ice0a","name":"Deck"}
+{"kind":"layout","layoutId":"7d00a0bc-cff3-447e-8ae5-8eee666c3db8","name":"Master","type":"master"}
+{"kind":"layout","layoutId":"fc8fa2e7-5228-4f82-b8aa-6d375a5362d7","name":"Title Slide","type":"title"}
+{"kind":"slide","id":"sl/wbqhyx","slide":1,"title":"三网络 PINN 架构","textShapes":38}
+{"kind":"textbox","id":"sh/pwzm9cnq","slide":1,"name":"main-title","text":"三网络 PINN 架构","textPreview":"三网络 PINN 架构","textChars":11,"textLines":1,"bbox":[38,18,680,42]}
+{"kind":"textbox","id":"sh/2tonyxof","slide":1,"name":"air-title","text":"① AirNet｜流场网络：输入 (ζ, τ)，输出 (ρ, u, p)","textPreview":"① AirNet｜流场网络：输入 (ζ, τ)，输出 (ρ, u, p)","textChars":36,"textLines":1,"bbox":[38,76,880,34]}
+{"kind":"textbox","id":"sh/3uh47250","slide":1,"name":"air-input","text":"ζ\n\nτ(t)","textPreview":"ζ |  | τ(t)","textChars":7,"textLines":3,"bbox":[55,150,125,125]}
+{"kind":"shape","id":"sh/czq54rmh","slide":1,"name":"air-container","bbox":[225,118,360,205]}
+{"kind":"textbox","id":"sh/d0zmdcn2","slide":1,"name":"air-label","text":"AirNet：10 个隐藏层 × 64","textPreview":"AirNet：10 个隐藏层 × 64","textChars":19,"textLines":1,"bbox":[237,126,336,30]}
+{"kind":"shape","id":"sh/qx8n2h4b","slide":1,"name":"air-n0-0","bbox":[285,170,24,24]}
+{"kind":"shape","id":"sh/byh4bm5w","slide":1,"name":"air-n0-1","bbox":[285,205.33,24,24]}
+{"kind":"shape","id":"sh/s36lsn6d","slide":1,"name":"air-n0-2","bbox":[285,240.67,24,24]}
+{"kind":"shape","id":"sh/t4fm1sni","slide":1,"name":"air-n0-3","bbox":[285,276,24,24]}
+{"kind":"shape","id":"sh/l4bq183q","slide":1,"name":"air-n1-0","bbox":[515,170,24,24]}
+{"kind":"shape","id":"sh/k32983m5","slide":1,"name":"air-n1-1","bbox":[515,205.33,24,24]}
+{"kind":"shape","id":"sh/j2t8zylk","slide":1,"name":"air-n1-2","bbox":[515,240.67,24,24]}
+{"kind":"shape","id":"sh/y1076t4z","slide":1,"name":"air-n1-3","bbox":[515,276,24,24]}
+{"kind":"shape","id":"sh/t8bq583m","slide":1,"bbox":[0,0,0,0]}
+{"kind":"shape","id":"sh/8729c3m1","slide":1,"bbox":[0,0,0,0]}
+{"kind":"shape","id":"sh/76t83ylg","slide":1,"bbox":[0,0,0,0]}
+{"kind":"shape","id":"sh/65krat4v","slide":1,"bbox":[0,0,0,0]}
+{"kind":"shape","id":"sh/hwvq9s3i","slide":1,"bbox":[0,0,0,0]}
+{"kind":"shape","id":"sh/gvm9gnmd","slide":1,"bbox":[0,0,0,0]}
+{"kind":"shape","id":"sh/0futcru9","slide":1,"bbox":[0,0,0,0]}
+{"kind":"shape","id":"sh/103alwbu","slide":1,"bbox":[0,0,0,0]}
+{"kind":"shape","id":"sh/edcbahc3","slide":1,"bbox":[0,0,0,0]}
+{"kind":"shape","id":"sh/felsjmto","slide":1,"bbox":[0,0,0,0]}
+{"kind":"shape","id":"sh/o3utgral","slide":1,"bbox":[0,0,0,0]}
+{"kind":"shape","id":"sh/p4napwb6","slide":1,"bbox":[0,0,0,0]}
+{"kind":"shape","id":"sh/21cbe1sf","slide":1,"bbox":[0,0,0,0]}
+{"kind":"shape","id":"sh/n2lsn6t0","slide":1,"bbox":[0,0,0,0]}
+{"kind":"shape","id":"sh/47a947u1","slide":1,"bbox":[0,0,0,0]}
+{"kind":"shape","id":"sh/58jadcbm","slide":1,"bbox":[0,0,0,0]}
+{"kind":"textbox","id":"sh/7e94zehg","slide":1,"name":"air-ellipsis","text":"⋮","textPreview":"⋮","textChars":1,"textLines":1,"bbox":[390,205.5,30,40]}
+{"kind":"textbox","id":"sh/6d0n69gv","slide":1,"name":"air-output","text":"ρ\n\n u\n\n p","textPreview":"ρ |  |  u |  |  p","textChars":9,"textLines":5,"bbox":[630,150,110,125]}
+{"kind":"textbox","id":"sh/tgrm14zm","slide":1,"name":"air-autodiff","text":"自动微分\n\n∂/∂t\n∂/∂ζ","textPreview":"自动微分 |  | ∂/∂t | ∂/∂ζ","textChars":15,"textLines":4,"bbox":[785,153,125,120]}
+{"kind":"textbox","id":"sh/8fi58zy1","slide":1,"name":"air-physics","text":"Euler 方程\n质量 / 动量 / 能量\n\n界面条件 · 激波边界","textPreview":"Euler 方程 | 质量 / 动量 / 能量 |  | 界面条件 · 激波边界","textChars":34,"textLines":4,"bbox":[955,125,225,155]}
+{"kind":"textbox","id":"sh/ja94vuhk","slide":1,"name":"air-loss","text":"L_air\nλdL_data + λpL_PDE\n+ L_interface + L_shock","textPreview":"L_air | λdL_data + λpL_PDE | + L_interface + L_shock","textChars":48,"textLines":3,"bbox":[1225,150,205,125]}
+{"kind":"textbox","id":"sh/y90n2p0z","slide":1,"name":"air-data","text":"ALE 数据\nρ, u, p","textPreview":"ALE 数据 | ρ, u, p","textChars":14,"textLines":2,"bbox":[1480,120,175,76]}
+{"kind":"shape","id":"sh/lcrmx4za","slide":1,"bbox":[0,0,0,0]}
+{"kind":"shape","id":"sh/kbi54zip","slide":1,"bbox":[0,0,0,0]}
+{"kind":"shape","id":"sh/b6p4rah8","slide":1,"bbox":[0,0,0,0]}
+{"kind":"shape","id":"sh/a5g3yp0n","slide":1,"bbox":[0,0,0,0]}
+{"kind":"shape","id":"sh/qd0r2dw7","slide":1,"bbox":[0,0,0,0]}
+{"kind":"shape","id":"sh/re98vids","slide":1,"bbox":[0,0,0,0]}
+{"kind":"textbox","id":"sh/cf294ned","slide":1,"name":"contact-title","text":"② ContactNet｜直接预测内侧边界：与 ShockNet 使用同构 MLP","textPreview":"② ContactNet｜直接预测内侧边界：与 ShockNet 使用同构 MLP","textChars":41,"textLines":1,"bbox":[38,390,880,34]}
+{"kind":"textbox","id":"sh/dgbqxsvy","slide":1,"name":"contact-input","text":"τ(t)","textPreview":"τ(t)","textChars":4,"textLines":1,"bbox":[55,535,125,95]}
+{"kind":"shape","id":"sh/2p07ydwb","slide":1,"name":"contact-container","bbox":[225,465,360,220]}
+{"kind":"textbox","id":"sh/3q98ridw","slide":1,"name":"contact-label","text":"同构边界 MLP","textPreview":"同构边界 MLP","textChars":8,"textLines":1,"bbox":[237,473,336,30]}
+{"kind":"shape","id":"sh/4rip03eh","slide":1,"name":"contact-n0-0","bbox":[285,517,24,24]}
+{"kind":"shape","id":"sh/psrqt8v2","slide":1,"name":"contact-n0-1","bbox":[285,557.33,24,24]}
+{"kind":"shape","id":"sh/ulg7utwf","slide":1,"name":"contact-n0-2","bbox":[285,597.67,24,24]}
+{"kind":"shape","id":"sh/fmp8nydk","slide":1,"name":"contact-n0-3","bbox":[285,638,24,24]}
+{"kind":"shape","id":"sh/xgfutwf2","slide":1,"name":"contact-n1-0","bbox":[515,517,24,24]}
+{"kind":"shape","id":"sh/wf6t0ryx","slide":1,"name":"contact-n1-1","bbox":[515,557.33,24,24]}
+{"kind":"shape","id":"sh/vedsr6xc","slide":1,"name":"contact-n1-2","bbox":[515,597.67,24,24]}
+{"kind":"shape","id":"sh/ad4by1gr","slide":1,"name":"contact-n1-3","bbox":[515,638,24,24]}
+{"kind":"shape","id":"sh/9cvapwf6","slide":1,"bbox":[0,0,0,0]}
+{"kind":"shape","id":"sh/8bmtwryl","slide":1,"bbox":[0,0,0,0]}
+{"kind":"shape","id":"sh/nadsnmx0","slide":1,"bbox":[0,0,0,0]}
+{"kind":"shape","id":"sh/m94buhgf","slide":1,"bbox":[0,0,0,0]}
+{"kind":"shape","id":"sh/l8valcfa","slide":1,"bbox":[0,0,0,0]}
+{"kind":"shape","id":"sh/07mts7yp","slide":1,"bbox":[0,0,0,0]}
+{"kind":"shape","id":"sh/sr6t8r6l","slide":1,"bbox":[0,0,0,0]}
+{"kind":"shape","id":"sh/dszuhcnq","slide":1,"bbox":[0,0,0,0]}
+{"kind":"shape","id":"sh/qpob6hof","slide":1,"bbox":[0,0,0,0]}
+{"kind":"shape","id":"sh/rqxcfm50","slide":1,"bbox":[0,0,0,0]}
+{"kind":"shape","id":"sh/4n6t4769","slide":1,"bbox":[0,0,0,0]}
+{"kind":"shape","id":"sh/5ofadcnu","slide":1,"bbox":[0,0,0,0]}
+{"kind":"shape","id":"sh/i1ob2xo3","slide":1,"bbox":[0,0,0,0]}
+{"kind":"shape","id":"sh/32xsb25o","slide":1,"bbox":[0,0,0,0]}
+{"kind":"shape","id":"sh/ojqtgb6d","slide":1,"bbox":[0,0,0,0]}
+{"kind":"shape","id":"sh/9kjupwny","slide":1,"bbox":[0,0,0,0]}
+{"kind":"textbox","id":"sh/jelwfapg","slide":1,"name":"contact-ellipsis","text":"⋮","textPreview":"⋮","textChars":1,"textLines":1,"bbox":[390,560,30,40]}
+{"kind":"textbox","id":"sh/ydcf658v","slide":1,"name":"contact-radius","text":"Rc","textPreview":"Rc","textChars":2,"textLines":1,"bbox":[630,535,110,95]}
+{"kind":"textbox","id":"sh/lg3eh076","slide":1,"name":"contact-derivative","text":"自动微分\n\nRcd = dRc/dt","textPreview":"自动微分 |  | Rcd = dRc/dt","textChars":18,"textLines":3,"bbox":[780,535,185,95]}
+{"kind":"textbox","id":"sh/kfux8vql","slide":1,"name":"contact-data","text":"接触区间标签\n[Rc⁻, Rc⁺]","textPreview":"接触区间标签 | [Rc⁻, Rc⁺]","textChars":17,"textLines":2,"bbox":[1000,455,180,78]}
+{"kind":"textbox","id":"sh/7ilwjapc","slide":1,"name":"contact-loss","text":"L_contact\nL_interval + L_interface_eq\n+ L_IC","textPreview":"L_contact | L_interval + L_interface_eq | + L_IC","textChars":44,"textLines":3,"bbox":[1210,500,245,125]}
+{"kind":"shape","id":"sh/6hcfa58r","slide":1,"bbox":[0,0,0,0]}
+{"kind":"shape","id":"sh/tknelk7i","slide":1,"bbox":[0,0,0,0]}
+{"kind":"shape","id":"sh/8jexcfqx","slide":1,"bbox":[0,0,0,0]}
+{"kind":"shape","id":"sh/nm1w7qp8","slide":1,"bbox":[0,0,0,0]}
+{"kind":"shape","id":"sh/mlsvyl8n","slide":1,"bbox":[0,0,0,0]}
+{"kind":"textbox","id":"sh/qxo3ipcn","slide":1,"name":"shock-title","text":"③ ShockNet｜外侧边界：与 ContactNet 使用同构 MLP","textPreview":"③ ShockNet｜外侧边界：与 ContactNet 使用同构 MLP","textChars":37,"textLines":1,"bbox":[38,775,880,34]}
+{"kind":"textbox","id":"sh/byx4bud8","slide":1,"name":"shock-input","text":"τ(t)","textPreview":"τ(t)","textChars":4,"textLines":1,"bbox":[55,920,125,95]}
+{"kind":"shape","id":"sh/czq5kzut","slide":1,"name":"shock-container","bbox":[225,850,360,220]}
+{"kind":"textbox","id":"sh/d0zmd4vy","slide":1,"name":"shock-label","text":"同构边界 MLP","textPreview":"同构边界 MLP","textChars":8,"textLines":1,"bbox":[237,858,336,30]}
+{"kind":"shape","id":"sh/y18nm9cj","slide":1,"name":"shock-n0-0","bbox":[285,902,24,24]}
+{"kind":"shape","id":"sh/z2h4fed4","slide":1,"name":"shock-n0-1","bbox":[285,942.33,24,24]}
+{"kind":"shape","id":"sh/03q5ozup","slide":1,"name":"shock-n0-2","bbox":[285,982.67,24,24]}
+{"kind":"shape","id":"sh/l4zmh4va","slide":1,"name":"shock-n0-3","bbox":[285,1023,24,24]}
+{"kind":"shape","id":"sh/e543a5wf","slide":1,"name":"shock-n1-0","bbox":[515,902,24,24]}
+{"kind":"shape","id":"sh/f6d43ad0","slide":1,"name":"shock-n1-1","bbox":[515,942.33,24,24]}
+{"kind":"shape","id":"sh/x03698fi","slide":1,"name":"shock-n1-2","bbox":[515,982.67,24,24]}
+{"kind":"shape","id":"sh/wzupg3ex","slide":1,"name":"shock-n1-3","bbox":[515,1023,24,24]}
+{"kind":"shape","id":"sh/vylo7yxc","slide":1,"bbox":[0,0,0,0]}
+{"kind":"shape","id":"sh/axs7edwr","slide":1,"bbox":[0,0,0,0]}
+{"kind":"shape","id":"sh/5o3qdsfe","slide":1,"bbox":[0,0,0,0]}
+{"kind":"shape","id":"sh/knupknet","slide":1,"bbox":[0,0,0,0]}
+{"kind":"shape","id":"sh/j2lobixo","slide":1,"bbox":[0,0,0,0]}
+{"kind":"shape","id":"sh/i1c7idw3","slide":1,"bbox":[0,0,0,0]}
+{"kind":"shape","id":"sh/lsj61ofa","slide":1,"bbox":[0,0,0,0]}
+{"kind":"shape","id":"sh/0rap8jep","slide":1,"bbox":[0,0,0,0]}
+{"kind":"shape","id":"sh/54b69sf2","slide":1,"bbox":[0,0,0,0]}
+{"kind":"shape","id":"sh/kj25gnex","slide":1,"bbox":[0,0,0,0]}
+{"kind":"shape","id":"sh/jito72xc","slide":1,"bbox":[0,0,0,0]}
+{"kind":"shape","id":"sh/yhknexwr","slide":1,"bbox":[0,0,0,0]}
+{"kind":"shape","id":"sh/t8v6dcfe","slide":1,"bbox":[0,0,0,0]}
+{"kind":"shape","id":"sh/s7m5k7et","slide":1,"bbox":[0,0,0,0]}
+{"kind":"shape","id":"sh/76tob2x8","slide":1,"bbox":[0,0,0,0]}
+{"kind":"shape","id":"sh/65knixwn","slide":1,"bbox":[0,0,0,0]}
+{"kind":"textbox","id":"sh/9crm18fu","slide":1,"name":"shock-ellipsis","text":"⋮","textPreview":"⋮","textChars":1,"textLines":1,"bbox":[390,945,30,40]}
+{"kind":"textbox","id":"sh/obi583ep","slide":1,"name":"shock-output","text":"Rs","textPreview":"Rs","textChars":2,"textLines":1,"bbox":[630,920,110,95]}
+{"kind":"textbox","id":"sh/e5wbmp8b","slide":1,"name":"shock-derivative","text":"自动微分\n\nDs = dRs/dt","textPreview":"自动微分 |  | Ds = dRs/dt","textChars":17,"textLines":3,"bbox":[785,900,185,135]}
+{"kind":"textbox","id":"sh/f65cvu9g","slide":1,"name":"shock-data","text":"ALE 激波轨迹\nRs(t)","textPreview":"ALE 激波轨迹 | Rs(t)","textChars":14,"textLines":2,"bbox":[1015,830,185,78]}
+{"kind":"textbox","id":"sh/07etozq1","slide":1,"name":"shock-physics","text":"激波约束\n初值 / 单调性 / RH / PDE","textPreview":"激波约束 | 初值 / 单调性 / RH / PDE","textChars":24,"textLines":2,"bbox":[1015,930,205,115]}
+{"kind":"textbox","id":"sh/18nuxkrm","slide":1,"name":"shock-loss","text":"L_shock\nL_data + L_IC\n+ L_RH + L_PDE","textPreview":"L_shock | L_data + L_IC | + L_RH + L_PDE","textChars":36,"textLines":3,"bbox":[1260,895,225,145]}
+{"kind":"shape","id":"sh/29wbqp87","slide":1,"bbox":[0,0,0,0]}
+{"kind":"shape","id":"sh/napczu9s","slide":1,"bbox":[0,0,0,0]}
+{"kind":"shape","id":"sh/obytszqd","slide":1,"bbox":[0,0,0,0]}
+{"kind":"shape","id":"sh/pc7u14ry","slide":1,"bbox":[0,0,0,0]}
+{"kind":"shape","id":"sh/idcbe583","slide":1,"bbox":[0,0,0,0]}
+{"kind":"shape","id":"sh/3elsna9o","slide":1,"bbox":[0,0,0,0]}
+{"kind":"textbox","id":"sh/7ih8v6pg","slide":1,"name":"geometry-map","text":"ζ = (r − Rc) / (Rs − Rc)\ndetach(Rc), detach(Rs)","textPreview":"ζ = (r − Rc) / (Rs − Rc) | detach(Rc), detach(Rs)","textChars":47,"textLines":2,"bbox":[965,760,275,72]}
+{"kind":"shape","id":"sh/6h8rm1ov","slide":1,"bbox":[0,0,0,0]}
+{"kind":"shape","id":"sh/tkjqxw76","slide":1,"bbox":[0,0,0,0]}
+{"kind":"shape","id":"sh/8jq9ob6l","slide":1,"bbox":[0,0,0,0]}
+{"kind":"textbox","id":"sh/jeh8rmp4","slide":1,"name":"total-loss","text":"L = L_air + L_contact + L_shock；跨网络值 detach，三个常驻 Adam 分别更新","textPreview":"L = L_air + L_contact + L_shock；跨网络值 detach，三个常驻 Adam 分别更新","textChars":58,"textLines":1,"bbox":[55,1284,1350,32]}
+{"kind":"textbox","id":"sh/yt87ihoj","slide":1,"name":"gradient-contract","text":"θ_air ← L_air；θ_contact ← L_contact；θ_shock ← L_shock","textPreview":"θ_air ← L_air；θ_contact ← L_contact；θ_shock ← L_shock","textChars":53,"textLines":1,"bbox":[55,1318,1450,28]}
+{"kind":"textbox","id":"sh/lgzqtw7a","slide":1,"name":"legend-title","text":"图例","textPreview":"图例","textChars":2,"textLines":1,"bbox":[1668,110,180,32]}
+{"kind":"shape","id":"sh/kfq9kr6p","slide":1,"name":"legend-neuron","bbox":[1668,165,27,27]}
+{"kind":"textbox","id":"sh/3a183qp8","slide":1,"name":"legend-neuron-label","text":"神经元","textPreview":"神经元","textChars":3,"textLines":1,"bbox":[1716,162,180,34]}
+{"kind":"shape","id":"sh/ipsrulo3","slide":1,"name":"legend-data","bbox":[1668,227,32,27]}
+{"kind":"textbox","id":"sh/0vm5onml","slide":1,"name":"legend-data-label","text":"观测 / 标签","textPreview":"观测 / 标签","textChars":7,"textLines":1,"bbox":[1716,224,180,34]}
+{"kind":"shape","id":"sh/1wv6hsnq","slide":1,"name":"legend-input","bbox":[1668,289,32,27]}
+{"kind":"textbox","id":"sh/et4nmd4f","slide":1,"name":"legend-input-label","text":"网络输入","textPreview":"网络输入","textChars":4,"textLines":1,"bbox":[1716,286,180,34]}
+{"kind":"shape","id":"sh/fudofi50","slide":1,"name":"legend-prediction","bbox":[1668,351,32,27]}
+{"kind":"textbox","id":"sh/ozm5snmh","slide":1,"name":"legend-prediction-label","text":"网络预测","textPreview":"网络预测","textChars":4,"textLines":1,"bbox":[1716,348,180,34]}
+{"kind":"shape","id":"sh/pkv6lsn2","slide":1,"name":"legend-derivative","bbox":[1668,413,32,27]}
+{"kind":"textbox","id":"sh/2x4nqd4b","slide":1,"name":"legend-derivative-label","text":"自动微分 / 约束","textPreview":"自动微分 / 约束","textChars":9,"textLines":1,"bbox":[1716,410,180,34]}
+{"kind":"shape","id":"sh/nydoji5w","slide":1,"name":"legend-equation","bbox":[1668,475,32,27]}
+{"kind":"textbox","id":"sh/cn65w7md","slide":1,"name":"legend-equation-label","text":"方程 / 边界 / 初值","textPreview":"方程 / 边界 / 初值","textChars":12,"textLines":1,"bbox":[1716,472,180,34]}
+{"kind":"shape","id":"sh/xof6pcny","slide":1,"name":"legend-loss","bbox":[1668,537,32,27]}
+{"kind":"textbox","id":"sh/xknepon2","slide":1,"name":"legend-loss-label","text":"损失函数","textPreview":"损失函数","textChars":4,"textLines":1,"bbox":[1716,534,180,34]}
+{"kind":"notes","id":"nt/wbqhyx","slide":1,"text":"本页所有矩形、圆形、连接线、箭头和文字均为原生 PowerPoint 对象，未嵌入位图。可直接选中删除、移动、修改文字或改颜色。"}

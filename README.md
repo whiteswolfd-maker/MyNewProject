@@ -12,6 +12,29 @@ ContactNet 与 AirNet 交替训练。旧 ProductNet/FrontNet、旧三维球壳�
 验证和已知限制）见
 [docs/contact_air_model_design.md](docs/contact_air_model_design.md)。
 
+### 2026-12-11 三网络直接边界论文候选
+
+论文候选配置
+[r50_direct_boundary_paper_final.yaml](configs/contact_air/r50_direct_boundary_paper_final.yaml)
+使用三个参数独立的网络：
+
+```text
+AirNet:     (ζ, τ) -> (ρ, u, p)
+ContactNet: τ -> Rc = R0 f_c(τ)
+ShockNet:   τ -> Rs = R0 f_s(τ)
+Ds = dRs/dt
+```
+
+`R0` 只作为半径输出尺度，不是网络输入。ContactNet 与 ShockNet 结构相同，
+不使用 `sigmoid` 上界或 `Rc<Rs` 排序惩罚。跨网络边界值在损失中 `detach`，
+三个常驻 Adam 分别更新各自网络。自主验证和测试使用 ShockNet 的预测
+`Rs/Ds`；旧 `evaluate-split` 的实测激波条件评价仍单独保留。
+
+完整参数、正式验证/测试指标、几何审计、可编辑架构图和复现命令见
+[docs/contact_air_direct_boundary_paper_final.md](docs/contact_air_direct_boundary_paper_final.md)。
+下文默认公式描述的是未显式选择 `contact_output: direct_radius` 和
+`training_mode: joint_detached` 的历史配置，不用于本文候选模型。
+
 ---
 
 ## 1. 几何与网络

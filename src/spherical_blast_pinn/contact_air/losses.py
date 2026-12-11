@@ -395,9 +395,75 @@ def shock_data_loss(
     )
 
 
+def shock_speed_loss(
+    shock: ShockFields, batch: CaseBatch, case: CaseData,
+) -> TermResult:
+    """Supervise predicted shock speed on the physical RH support."""
+    t = getattr(batch, "t_right", None)
+    if t is None or t.numel() == 0:
+        return TermResult(total=_zero(shock.speed), counts={"shock_speed": 0})
+    reference_trajectory = getattr(case, "shock_supervision", None)
+    if reference_trajectory is None:
+        reference_trajectory = case.shock
+    _, reference_speed = reference_trajectory.position_and_derivative_torch(
+        t.reshape(-1)
+    )
+    reference_speed = reference_speed.reshape(-1, 1)
+    if reference_speed.numel() != shock.speed.numel():
+        raise LossError(
+            f"shock-speed batch has {reference_speed.numel()} labels but the "
+            f"prediction has {shock.speed.numel()} values"
+        )
+    c_inf = math.sqrt(
+        float(case.gamma_air) * float(case.ambient_pressure)
+        / float(case.ambient_density)
+    )
+    valid = torch.isfinite(reference_speed) & (reference_speed > c_inf)
+    if not bool(valid.any()):
+        return TermResult(
+            total=_zero(shock.speed), counts={"shock_speed": 0}
+        )
+    term = _mse(
+        shock.speed[valid] - reference_speed[valid],
+        float(case.u_scale),
+    )
+    return TermResult(
+        total=term,
+        counts={"shock_speed": int(valid.sum())},
+        parts={"shock_speed": float(term.detach())},
+    )
+
+
+def shock_monotonicity_loss(
+    shock: ShockFields, case: CaseData, *, margin_m_s: float = 50.0,
+) -> TermResult:
+    """Penalize super-critical shock speeds that violate outward monotonicity."""
+    if not math.isfinite(float(margin_m_s)) or float(margin_m_s) < 0.0:
+        raise LossError("shock monotonicity margin must be finite and non-negative")
+    c_inf = math.sqrt(
+        float(case.gamma_air) * float(case.ambient_pressure)
+        / float(case.ambient_density)
+    )
+    floor = float(c_inf + margin_m_s)
+    deficit = torch.clamp(floor - shock.speed.reshape(-1), min=0.0)
+    term = _mse(deficit, float(case.u_scale))
+    return TermResult(
+        total=term,
+        counts={"shock_monotonicity": int(deficit.numel())},
+        parts={
+            "shock_monotonicity": float(term.detach()),
+            "shock_speed_min": float(shock.speed.detach().min()),
+            "shock_speed_floor": floor,
+        },
+    )
+
+
 def combine_shock(
     *, ic: TermResult, data: TermResult, rh: TermResult, pde: TermResult,
     ic_weight: float, data_weight: float, rh_weight: float, pde_weight: float,
+    speed: TermResult | None = None, speed_weight: float = 0.0,
+    monotonicity: TermResult | None = None,
+    monotonicity_weight: float = 0.0,
 ) -> TermResult:
     """Weighted four-term shock-stage loss with traceable contributions."""
     terms = {
@@ -406,6 +472,12 @@ def combine_shock(
         "shock_rh": (rh, float(rh_weight)),
         "shock_pde": (pde, float(pde_weight)),
     }
+    if speed is not None:
+        terms["shock_speed"] = (speed, float(speed_weight))
+    if monotonicity is not None:
+        terms["shock_monotonicity"] = (
+            monotonicity, float(monotonicity_weight)
+        )
     total = _zero(ic.total)
     counts: dict[str, int] = {}
     parts: dict[str, float] = {}
@@ -859,4 +931,6 @@ __all__ = [
     "schedule_weights",
     "shock_data_loss",
     "shock_ic_loss",
+    "shock_monotonicity_loss",
+    "shock_speed_loss",
 ]

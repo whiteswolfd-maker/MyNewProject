@@ -401,6 +401,12 @@ def _networks(section: Mapping[str, Any]):
         include_r0_feature=bool(
             contact_section.get("include_r0_feature", True)
         ),
+        direct_radius_init=float(
+            contact_section.get("direct_radius_init", 2.25)
+        ),
+        direct_time_slope=float(
+            contact_section.get("direct_time_slope", 6.0)
+        ),
     )
     air = AirNet(
         width=int(air_section.get("width", 32)),
@@ -450,6 +456,13 @@ def _shock_network(section: Mapping[str, Any]):
         quadrature_nodes=int(
             shock_section.get("quadrature_nodes", 32)
         ),
+        architecture=str(shock_section.get("architecture", "physics")),
+        direct_radius_init=float(
+            shock_section.get("direct_radius_init", 2.75)
+        ),
+        direct_time_slope=float(
+            shock_section.get("direct_time_slope", 8.0)
+        ),
     )
 
 
@@ -468,6 +481,14 @@ def _train_config(
         "n_shock_data": int(sampling.get("n_shock_data", 0)),
         "loops": int(training.get("loops", 2000)),
         "learning_rate": float(training.get("learning_rate", 1.0e-4)),
+        "air_learning_rate": (
+            None if training.get("air_learning_rate") is None
+            else float(training["air_learning_rate"])
+        ),
+        "contact_learning_rate": (
+            None if training.get("contact_learning_rate") is None
+            else float(training["contact_learning_rate"])
+        ),
         "shock_learning_rate": (
             None if training.get("shock_learning_rate") is None
             else float(training["shock_learning_rate"])
@@ -477,6 +498,15 @@ def _train_config(
         "shock_data_weight": float(training.get("shock_data_weight", 1.0)),
         "shock_rh_weight": float(training.get("shock_rh_weight", 1.0)),
         "shock_pde_weight": float(training.get("shock_pde_weight", 1.0)),
+        "shock_speed_weight": float(
+            training.get("shock_speed_weight", 0.0)
+        ),
+        "shock_monotonicity_weight": float(
+            training.get("shock_monotonicity_weight", 0.0)
+        ),
+        "shock_speed_floor_margin": float(
+            training.get("shock_speed_floor_margin", 50.0)
+        ),
         "shock_initial_decay_factor": float(
             training.get("shock_initial_decay_factor", 1.0)
         ),
@@ -544,6 +574,21 @@ def _train_config(
             training.get("contact_point_scale", "separation_radius")
         ),
         "training_mode": str(training.get("training_mode", "alternating")),
+        "boundary_warmup_loops": int(
+            training.get("boundary_warmup_loops", 0)
+        ),
+        "boundary_warmup_learning_rate": (
+            None
+            if training.get("boundary_warmup_learning_rate") is None
+            else float(training["boundary_warmup_learning_rate"])
+        ),
+        "boundary_warmup_shock_learning_rate": (
+            None
+            if training.get("boundary_warmup_shock_learning_rate") is None
+            else float(
+                training["boundary_warmup_shock_learning_rate"]
+            )
+        ),
         "pressure_data_loss": str(
             training.get("pressure_data_loss", "linear")
         ),
