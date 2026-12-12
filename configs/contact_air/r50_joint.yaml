@@ -3,8 +3,8 @@
 #   ContactNet: t -> R_c = R0 + (R_s(t) - R0) * sigmoid(raw(t))
 #   AirNet:     (zeta, tau) -> (rho, u, p)
 #
-# ContactNet uses 30 Chebyshev time features.  The air field is conditioned on
-# the dimensionless (zeta, similarity-time) pair.
+# ContactNet uses normalized time directly. AirNet receives (zeta, tau).
+# Cosine scheduling applies to air-data and PDE weights, not the Adam LR.
 #
 # Training is two legs of 3300 loops:
 #   1) 0 -> 3300 from scratch (n_schedule = 3300)
@@ -29,16 +29,15 @@ contact_air:
       depth: 10
       width: 64
     contact:
-      chebyshev_degree: 30
       depth: 6
-      time_features: chebyshev
+      time_features: linear
       width: 100
     contact_output: bounded_rs
     dtype: float64
     similarity_input_divisor: 64.0
     time_input: similarity
     time_reference_s: 0.01
-  output_dir: outputs/r50_joint_split
+  output_dir: outputs/r50_joint_linear_time
   precursor:
     air:
       density: 1.225
@@ -105,7 +104,7 @@ contact_air:
   experiments:
     split_on_train: true
     allow_joint: true
-    output_root: outputs/r50_joint_split
+    output_root: outputs/r50_joint_linear_time
     split_seed: 20261201
     block_frames: 10
     n_strata: 3

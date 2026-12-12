@@ -324,24 +324,15 @@ TimeInput(self.t0, self.time_scale, window=self.t_end - self.t0)
 
 ### 5.1 ContactNet
 
-输入特征：
+主配置使用 `time_features: linear`。ContactNet 将单个归一化时间
+`τ` 直接输入 6 个隐藏层、每层 100 个神经元的全连接网络。隐藏层使用
+`tanh`，计算精度为 `float64`。这里的 `linear` 只描述输入特征的变换。
+网络仍然可以拟合非线性曲线。
 
-```text
-x = [T_1(2τ-1), T_2(2τ-1), ..., T_30(2τ-1)]
-```
-
-- `T_k` 是 Chebyshev 多项式，`T_1(x)=x`，递推 `T_k=2xT_{k-1}-T_{k-2}`；
-- 输入维度 `30`；
-- MLP：6 个隐藏层 × 100 神经元，`tanh`，`float64`；
-- 另有一条同输入的线性 skip `poly`，初始化为零；
-- 实际输出 `raw = MLP(features) + poly(features)`；
-- 实现上先把 `τ` 截断到 `[0,1]`（`clamp`），再计算 `2τ-1`；训练窗口内与上式
-  完全一致，窗口外特征不再随真实时间变化。做时间外推时必须先说明这一点。
-
-Chebyshev 的作用：接触面 `R_c(τ)` 是一条很光滑、但早期变化很快的曲线。
-普通 tanh MLP 在单半径上会停在 5–7 个单元的误差平台；30 阶 Chebyshev 加
-零初始化线性 skip 给网络一条直接的多项式路径，能把接触误差压到 1 个单元
-左右。
+这次去掉了 30 阶 Chebyshev 展开、相应的线性旁路和特征展开前的时间截断。
+旧配置使用两条路径时有 53,732 个参数。早期试验曾记录普通 MLP 的接触误差
+在 5 至 7 个单元附近停滞，加入多项式特征和旁路后约为 1 个单元。
+这些记录来自旧版训练，不能归因于单一改动，也不能代表当前划分上的表现。
 
 输出：
 
@@ -355,11 +346,8 @@ R_c_dot = D_s(t) * s + (R_s(t) - R0) * s * (1-s) * d(raw)/dt
 
 - 下界是 `R0`，对应论文里的装药半径下界；
 - 上界是数据激波 `R_s(t)`，保证 `L=R_s-R_c>0`；
-- 没有硬 cap，没有分段截断，没有零梯度分支；
+- 输出由平滑映射得到。Sigmoid 接近两端时梯度会变小。
 - 速度用完整乘积法则，`D_s` 和 `d(raw)/dt` 都进入。
-
-注意：这里的“没有分段截断”只描述输出 `R_c`；时间特征 `τ` 在 5.1 节另有
-`[0,1]` 截断，那是输入侧的操作，两者不是同一处。
 
 产物压力由 JWL 闭合：
 
@@ -377,9 +365,7 @@ p_c = A exp(-R1 V) + B exp(-R2 V) + C / V^(1+omega)
 参数量：
 
 ```text
-MLP:   30*100+100 + 5*(100*100+100) + 100+1 = 53,701
-skip:  30+1 = 31
-合计:  53,732
+MLP: 1*100+100 + 5*(100*100+100) + 100+1 = 50,801
 ```
 
 ### 5.2 AirNet
@@ -408,7 +394,7 @@ e   = p / ((gamma_a - 1) * rho)
 参数量：
 
 ```text
-3*64+64 + 9*(64*64+64) + 3*(64+1) = 37,891
+2*64+64 + 9*(64*64+64) + 3*(64+1) = 37,827
 ```
 
 ---
@@ -536,7 +522,10 @@ beta = 1.0
 旧版联合训练配置省略该选项时使用 `observations`，将首帧观测并入数据项。
 不同初值来源的检查点不能混合续训。交替训练的行为保持原样。
 
-### 7.2 权重 schedule
+### 7.2 损失权重的余弦调度
+
+主配置中 `lambda_data` 乘空气观测损失，`lambda_pde` 分别乘两个分支的方程残差。
+接触区间损失有独立系数，两个初值项也不参与这组调度。Adam 学习率单独设置。
 
 ```text
 progress = min(max(loop / n_schedule, 0), 1)
@@ -617,13 +606,18 @@ L_RH = mean(((rho_air - rho_rh)/rho_scale)^2)
 ```text
 rho: mean_valid(((rho-rho_data)/rho_scale)^2)
 u:   mean_valid(((u-u_data)/u_scale)^2)
-p:   mean_valid((ln(max(p,p_amb)) - ln(max(p_data,p_amb)))^2)
+p:   mean_valid((ln(max(p,1 Pa)) - ln(max(p_data,p_amb)))^2)
 ```
 
-压力用 log 损失的原因：线性损失按 `p_scale=7.12e7 Pa` 归一化，而晚期数据
-压力只有 `1e5–1e6 Pa`；模型把压力塌到 `1e2 Pa` 时线性损失仍然很小。改成
-以环境压力 `p_amb=101320 Pa` 为下限的 log 损失后，压力误差从 0.013 降到
-约 0.001，同时没有改变 pressure 的正性约束。
+旧版训练曾出现晚期压力预测明显偏低但归一化线性损失仍很小的现象。
+当固定压力尺度远大于观测值时，同样的相对误差在小数值样本上贡献很小。
+对数差比较的是预测与标签的比值。这里仅压力观测项使用自然对数，
+网络仍然输出绝对压力。初值、方程残差和报告中的压力 RMSE 各自保留原定义。
+
+根据 `losses.py::air_data_loss`，预测值的对数下限为 1 Pa，标签的
+下限为环境压力。二者不同。如果标签低于环境压力，该观测项会丢失低于
+环境压力的差异。旧项目记录中压力误差曾由 0.013 降至约 0.001，
+这些数字没有在当前配置和数据划分下重新验证。
 
 ### 7.6 接触损失
 
@@ -687,10 +681,10 @@ validate_every : 100
 3. 接触分支对空气量及其导数截断梯度，用接触损失反传。
 4. 检查两侧梯度后更新两个 Adam 优化器。
 
-新结果写入 `outputs/r50_joint_split`。每 100 轮使用固定验证集评价；
+新结果写入 `outputs/r50_joint_linear_time`。每 100 轮使用固定验证集评价；
 仅当满足覆盖率要求且分数改进时保存 `best.pt`。`last.pt` 用于续训。
 恢复时核对划分清单、训练配置、数据及检查点身份，旧版全数据训练
-的权重不能用于这组独立评价。
+的权重不能用于这组独立评价。使用 30 维时间特征的检查点与当前输入层不兼容。
 
 训练分两段：
 
@@ -710,12 +704,12 @@ PYTHONPATH=src python -m spherical_blast_pinn.contact_air.cli train \
   --config configs/contact_air/r50_joint.yaml --cases all
 
 # 保存 3300 快照（保留该阶段末尾状态）
-cp outputs/r50_joint_split/last.pt outputs/r50_joint_split/last_3300.pt
+cp outputs/r50_joint_linear_time/last.pt outputs/r50_joint_linear_time/last_3300.pt
 
 # 第二段：3300 -> 6600；resume 的目标是绝对总轮数
 PYTHONPATH=src python -m spherical_blast_pinn.contact_air.cli train \
   --config configs/contact_air/r50_joint.yaml --cases all \
-  --resume outputs/r50_joint_split/last_3300.pt --max-loops 6600
+  --resume outputs/r50_joint_linear_time/last_3300.pt --max-loops 6600
 ```
 
 `training.loops` 记录总计划 6600 轮。`first_stage_loops` 设置首次暂停位置，

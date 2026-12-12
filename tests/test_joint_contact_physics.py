@@ -1,4 +1,4 @@
-"""Gradient paths for the joint objective, using synthetic data only."""
+"""Joint configuration and gradient paths, using synthetic data only."""
 from dataclasses import replace
 from pathlib import Path
 
@@ -230,3 +230,22 @@ def test_r50_frame_split_and_ordinary_train_entry(tmp_path, monkeypatch):
     assert cli.main(test) == 0
     assert cli.main(test[:-2]) == 0
     assert read("test_report.json")["split"] == "test"
+
+def test_main_joint_direct_time_and_cosine_weights():
+    from spherical_blast_pinn.contact_air.losses import schedule_weights
+
+    path = Path(__file__).resolve().parents[1] / "configs/contact_air/r50_joint.yaml"
+    section = cli._section(cli.load_config(path))
+    config = cli._train_config(section, loops=None)
+    contact, _ = cli._networks(section)
+    assert contact.time_features == "linear" and contact.chebyshev_degree == 0
+    assert contact.poly is None and contact.net[0].in_features == 1
+    tau = torch.tensor([[0.0], [0.25], [0.75], [1.0]], dtype=torch.float64)
+    torch.testing.assert_close(contact._features(tau), tau)
+    # schedule_weights returns (PDE, data). The second stage holds the endpoint.
+    horizon = config.n_schedule
+    assert 0 < horizon <= config.loops
+    assert schedule_weights(0, horizon) == pytest.approx((0.1, 0.9))
+    assert schedule_weights(horizon / 2, horizon) == pytest.approx((0.4, 0.6))
+    assert schedule_weights(horizon, horizon) == pytest.approx((0.7, 0.3))
+    assert schedule_weights(config.loops, horizon) == pytest.approx((0.7, 0.3))
