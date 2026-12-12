@@ -1,9 +1,6 @@
 # ContactNet + AirNet 受控对照实验运行说明
 
-本文说明本轮新增的 `supervised / no_pde / full` 对照实验。它不是第二套物理
-模型，也不是第二套 CLI：数据划分、固定标签池、实验身份、固定验证/测试评价
-和批量编排都接入现有 `contact_air` 代码，训练仍由
-`AlternatingTrainer` 的两个持久 Adam、阶段梯度隔离和现有检查点完成。
+本文适用于 [r50_controlled.yaml](../configs/contact_air/experiments/r50_controlled.yaml) 的交替训练对照实验。R50 联合训练使用[单独的配置和运行步骤](single_radius_r50_design.md)。
 
 ---
 
@@ -23,7 +20,7 @@
 
 ---
 
-## 2. 本轮实际数据状态
+## 2. R50 缓存审计示例
 
 审计命令写入 `outputs/contact_air_experiments/audit/data_audit.json`。
 
@@ -39,22 +36,6 @@
 | 激波有效帧/连续段 | 994 / 1 段 |
 | 空气观测行/帧 | 2,504,713 / 994 |
 | 逐字段有效 | rho/u/p 全部有效，缺失 0 |
-
-判断：现有 R50 全帧缓存可直接复用；缓存记录的 `standard_data_digest` 与当前
-标准文件重新计算的摘要一致，`raw_frame_count == imported_frame_count`，
-`dropped_frame_count = 0`。
-
-说明：
-
-- 用户提到的 `configs/contact_air/r50_real.yaml` 在当前工作副本中不存在；
-  当前 R50 相关配置是 `split_train_r50_500_fullframes*.yaml`、`ideal_r50_no_r0.yaml`
-  及本轮新增的 `experiments/r50_*.yaml`。
-- 当前工作副本不是 git 仓库，无法核对审阅提交 `df5b78b...`。每个 manifest 和
-  运行记录都会写入当前 `src/spherical_blast_pinn/**/*.py` 的内容哈希；在 git
-  克隆中则记录 HEAD、分支、工作区修改和 diff 哈希。
-- 旧的 `_tmp_single_r50_*` 配置是历史实验（其中部分是 joint 训练），已于
-  2026-12-12 清理删除；其有效参数已内联到 `ideal_r50_no_r0.yaml`。本轮对照
-  实验显式要求 `training_mode: alternating`，不会加载旧的 joint 或全标签权重。
 
 ---
 
@@ -155,7 +136,7 @@ air_budget_fraction=1.00     1,751,618 条（完整候选训练池）
 
 - `lambda_data` 仍按现有余弦调度从 0.9 到 0.3；`lambda_pde = 1 - lambda_data`；
 - 初值、界面、右边界权重为 1；
-- 接触数据权重为 `lambda_data * training.contact_data_weight`（本轮 1.0）；
+- 接触数据权重为 `lambda_data * training.contact_data_weight`，此配置的乘数为 1.0。
 - 每个 loop 的 `train_log.jsonl` 写入 `term_plan`、`effective_weights`、
   `air_stage_update`、`contact_stage_update`。
 
@@ -175,7 +156,7 @@ air_budget_fraction=1.00     1,751,618 条（完整候选训练池）
 
 ## 5. 目录与身份
 
-新增输出根目录：
+输出根目录如下。
 
 ```text
 outputs/contact_air_experiments/           # R50 主实验
@@ -209,20 +190,16 @@ runs/<experiment_id>/
 身份包含：case/data/cache 指纹、manifest digest、代码指纹、配置指纹、模式、
 预算、全部种子、网络描述、term plan、初始化参数 SHA-256、循环预算。已有目录
 与身份不符时拒绝覆盖；`--resume` 只接受同一身份、同一数据/划分/预算/模式/网络/
-权重策略/种子及匹配优化器状态的检查点。实验检查点没有身份块时拒绝续训，因此
-不会误用旧的 joint 或全标签权重。
+权重策略、种子及匹配优化器状态的检查点。缺少实验身份的检查点不能续训。
 
 ---
 
 ## 6. Windows PowerShell 逐步命令
 
-以下命令在仓库根目录执行。解释器路径来自本仓库 README 的已验证环境；**不要
-使用 PATH 中其他 Python**（当前机器 PATH 上的默认 `python` 是 Amesim 自带
-解释器，没有 PyTorch）。
+在仓库根目录打开 PowerShell，激活已安装依赖的 Python 环境。
 
 ```powershell
-Set-Location "F:\2-codex-coupled-handoff-pinn\2-codex-coupled-handoff-pinn\2-codex-coupled-handoff-pinn1"
-$PY = "C:\Users\work\AppData\Local\Programs\Python\Python310\python.exe"
+$PY = (Get-Command python).Source
 & $PY -c "import sys, torch, numpy, scipy, yaml; print(sys.executable); print('torch', torch.__version__)"
 $env:PYTHONPATH = "src"
 & $PY -c "import spherical_blast_pinn; print(spherical_blast_pinn.__file__)"
@@ -264,8 +241,7 @@ JSON 中 `frame_split.block_counts = {train:69, validation:15, test:15}`，
 
 成功标志：退出码 0；JSON `"ok": true`；`problems` 为空。
 输出：`outputs/contact_air_experiments/split/split_check.json`。
-若修改过 `src/` 代码，代码指纹会变化，需要重新执行 `build-split`；这是有意
-的，避免用旧划分跑新代码。
+代码指纹变化后，正式训练应使用与当前源码匹配的划分清单。
 
 ### 6.4 生成实验矩阵（先 dry-run）
 
@@ -357,25 +333,23 @@ JSON 中 `frame_split.block_counts = {train:69, validation:15, test:15}`，
 
 ### 6.8 独立验证/测试评价
 
-#### 6.8.1 两种评价协议（默认行为不变）
+#### 6.8.1 评价协议
 
-2026-12-02 用户明确授权新增固定训练预算评价协议；它不是旧规则的替代品，旧
-协议继续保留。评价协议与训练身份分开记录，新增协议不修改、不重写任何历史
-检查点或训练身份。
+评价协议与训练身份分开记录。
 
 | 协议 | 检查点 | 是否按验证误差选最优 | 覆盖率处理 | 报告默认文件 |
 |---|---|---|---|---|
-| `validation_selected`（默认） | `best.pt` | 是；原完全覆盖门槛不变 | 不完全覆盖不生成 `best.pt`，旧主比较仍排除 | 训练期 `validation_report.json`；复查 `validation_reevaluation.json` |
-| `fixed_budget`（新） | 指定训练预算的 `last.pt` | **否**；`selected_by_validation=false` | 不因空气覆盖率不足 100% 拒绝评价；部分覆盖与有效子集误差共同报告 | `validation_fixed_budget.json` / `test_fixed_budget.json` / `gap_fixed_budget.json` |
+| `validation_selected`（默认） | `best.pt` | 是 | 仅完全覆盖时参与选模 | 训练期 `validation_report.json`，复查 `validation_reevaluation.json` |
+| `fixed_budget` | 指定训练预算的 `last.pt` | 否 | 同时报告覆盖率与有效子集误差 | `validation_fixed_budget.json` / `test_fixed_budget.json` / `gap_fixed_budget.json` |
 
 `fixed_budget` 的完整性要求：
 `checkpoint.loop == metadata.loops_completed == target_loops`，并核对计划目标
 轮数、运行身份目标、检查点内部 `loop`/`config.loops`、case/mode/budget/seed、
 数据与划分身份、检查点实际内容 SHA-256。短试跑、未完成训练、损坏检查点、
 身份不匹配都拒绝；空气覆盖率不足是预测/评价事实，不当作训练未完成。
-`--allow-unselected` 是旧诊断逃生口，不能与 `--protocol fixed_budget` 组合。
+`--allow-unselected` 仅用于诊断，不能与 `--protocol fixed_budget` 组合。
 
-报告新增字段包括：`evaluation_protocol`、`evaluation_rule_version`、
+报告字段包括 `evaluation_protocol`、`evaluation_rule_version`、
 `checkpoint_role`、`checkpoint_sha256`、`checkpoint_loop`、`target_loops`、
 `selected_by_validation`、`training_identity`、`split_identity`、
 `config_lineage`、`evaluation_identity`。汇总会重新计算检查点内容 SHA-256；
@@ -421,19 +395,7 @@ non_finite_prediction / evaluation_failure / other_failure / coverage`；没有
 支持集排名。固定接触帧完全可评价时输出配对接触差值；缺失/不完整配对单列。
 共同可评价子集只作补充，依赖当前参与模型，不替代完整固定集合。
 
-本任务的三组已有运行使用原 split manifest，训练配置是
-`r50_contact_cellscale.yaml`；manifest 记录的是原 formal config 指纹。报告中的
-`config_lineage` 明确保存两组指纹及差异，不重写 manifest 或训练身份。若要把
-候选配置纳入可 `check-split` 的正式矩阵，必须另建独立候选 manifest（保留父
-manifest 来源、复用原划分/标签池/评价点并记录当前配置/代码指纹），不能靠
-关闭指纹检查通过。本任务未建立该正式 manifest，也未启动剩余训练矩阵。
-
-本任务修改了 `src/` 中的评价/汇总逻辑，因此原 manifest 记录的代码指纹与当前
-工作树不同；用原 manifest 做只读数据/划分核对时会出现明确的代码指纹警告。
-这不改变任何历史检查点或划分数组，但**正式训练前必须用当前代码重建 manifest**，
-不能把 `--allow-code-change` 当作正式训练许可。
-
-#### 6.8.2 旧协议：验证最优 `best.pt`
+#### 6.8.2 验证最优 `best.pt`
 
 测试集（必须等训练与选模完成；默认只接受 `best.pt`）：
 
@@ -476,7 +438,7 @@ non_finite_prediction / coverage / rmse / mae`，`contact` 的违反量统计和
 
 ### 6.9 汇总完成/失败/缺失
 
-旧 `validation_selected` 协议汇总：
+`validation_selected` 协议汇总
 
 ```powershell
 & $PY -m spherical_blast_pinn.cli.contact_air summarize-experiments `
@@ -576,7 +538,7 @@ validation → best.pt → test evaluation → summary 的工程流程。**smoke
 5. 主指标为 rho/u/p 固定尺度归一化 RMSE、MAE；接触区间违反量 mean/RMSE/max；
    接触区间覆盖率；评价点覆盖率；训练和推理耗时（分别标注范围）。
 6. 域外点计数后排除，不 clamp 成正常预测；非有限预测单独计数。
-7. 旧 `validation_selected` 协议只有完全覆盖的验证/测试/gap 结果进入组均值、
+7. `validation_selected` 协议只有完全覆盖的验证/测试/gap 结果进入组均值、
    标准差和配对差值；部分覆盖结果在 `partial_coverage_runs` 中单独列出，禁止
    与完整覆盖结果直接排名。`fixed_budget` 协议保留所有预期运行和部分覆盖结果，
    空气条件误差标注支持集随模型变化，不做跨支持集排名；固定接触帧完全可
@@ -584,7 +546,7 @@ validation → best.pt → test evaluation → summary 的工程流程。**smoke
    `supplementary_common_evaluable_subset` 中标注为补充，不替代固定集合。
 8. PDE 残差只在独立固定配点上作为补充诊断，不替代真实留出误差。
 9. 汇总会核对每份报告的 experiment_id、manifest digest、split、checkpoint
-   （旧协议的测试/gap 必须是 `best.pt` 且 `selected_by_validation=true`；
+   （`validation_selected` 的测试/gap 必须是 `best.pt` 且 `selected_by_validation=true`，
    `fixed_budget` 必须是 `last.pt`、`checkpoint_role=last`、
    `selected_by_validation=false` 且 loop/target 与计划一致）、固定评价点
    数量和 gap 移除数量；还会重新计算 `checkpoint_sha256`，并核对文件内部
@@ -599,32 +561,3 @@ validation → best.pt → test evaluation → summary 的工程流程。**smoke
    静默跳过。正式计划的 4000 轮不会被同目录下 `--max-loops 2` 的短试跑冒充。
 11. 三个训练种子的波动称为“固定划分下的训练波动”，不是独立工况不确定性。
 12. 本流程不预设 PINN 优势；结果可以是无优势、局部优势或训练失败。
-
----
-
-## 10. 当前已运行与待运行
-
-已实际运行（工程验证）：
-
-- 真实 R50 数据审计；
-- R50、R50-gap、R50-smoke split manifest 生成与 `check-split`；
-- 真实数据上的 R50 smoke：9 个 `supervised/no_pde/full × 1%/10%/100%` 2-loop
-  run、固定测试评价、汇总；
-- 真实数据上的 gap smoke：2-loop supervised run 与 gap-test 评价；
-- 全量测试套件（当前 309 passed）与新进程 CLI 链路；新增测试覆盖缺口验证排除、
-  完全覆盖选模、报告身份/checkpoint/split/固定评价点核验、完成状态健康检查、
-  计划 target_loops 与身份/metadata/检查点内部轮数核对、损坏检查点拒绝、
-  检查点内容 SHA-256 变化后旧报告拒绝，以及 gap 报告缺失/错配拒绝。
-- 2026-12-02 固定预算评价协议：`validation_selected` 默认行为保持；新增
-  `fixed_budget`，要求检查点 loop == metadata 完成轮数 == 计划 target_loops，
-  不要求 best.pt，保留部分覆盖并报告条件误差/覆盖率/失败数；三组已完成的
-  cellscale 10% × seed 20261211 运行通过只读复用审计并生成验证集固定预算
-  报告（未读取测试集）。
-
-尚未运行（已配置、等待正式执行）：
-
-- R50 正式 27 次（pilot 2 次 + batch1 18 次 + batch2 9 次）；
-- R50 gap 正式 9 次；
-- 正式验证/测试评价与最终汇总。
-
-这些命令都在上面给出；正式训练前先确认 `check-split` 的 `"ok": true`。

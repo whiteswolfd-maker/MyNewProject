@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import math
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -94,8 +95,10 @@ def test_data_only_target_is_weighted_contact_data_and_air_is_frozen(tmp_path):
     finally:
         handle.remove()
     raw = ablation._term_values(terms_out)["contact_data"]["raw_mean"]
-    assert float(total.total.detach()) == (
-        lambda_data * trainer.config.contact_data_weight * raw
+    # Weighting before or after averaging can differ by a few float64 ULPs.
+    assert math.isclose(
+        float(total.total.detach()), lambda_data * trainer.config.contact_data_weight * raw,
+        rel_tol=1e-14, abs_tol=0.0,
     )
     assert torch.allclose(captured["gradient"], expected, rtol=1e-10, atol=1e-12)
     assert all(

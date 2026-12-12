@@ -72,7 +72,7 @@ def _mass_values(trainer, case, labels, batch):
 
 
 def _mass_mean(trainer, case, labels, batch):
-    return float(_mass_values(trainer, case, labels, batch).mean())
+    return float(_mass_values(trainer, case, labels, batch).mean().detach())
 
 
 def test_full_contact_loss_is_per_case_mean_then_equal_case_mean(tmp_path):

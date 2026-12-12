@@ -698,33 +698,8 @@ def command_run_experiment(args) -> int:
         raise ExperimentCommandError(
             f"--resume requested but {last_path} does not exist"
         )
-    _write_json(identity_path, identity)
-    effective_values = copy.deepcopy(config.values)
-    effective_values["contact_air"] = copy.deepcopy(training_section)
-    effective_config = Config.from_mapping(
-        effective_values, path=config.path, root=config.root
-    )
-    effective_config.save(run_dir / "expanded_config.yaml")
-    _write_json(run_dir / "run_overrides.json", {
-        "mode": mode,
-        "budget_fraction": budget,
-        "gap": gap,
-        "train_seed": train_seed,
-        "init_seed": init_seed,
-        "train_sampling_seed": sampling_seed,
-        "max_loops": getattr(args, "stop_at", args.max_loops),
-        "manifest": str(args.manifest),
-        "output_dir": str(run_dir),
-    })
     started_utc = _now()
     started = time.perf_counter()
-    _write_json(
-        run_dir / "run_status.json",
-        _status_payload(
-            experiment=identifier, state="running", started=started_utc,
-            loops=int(train_config.loops),
-        ),
-    )
     try:
         tracker = LabelAccessTracker(
             case_id, case.observations.size, case.contact.times.size,
@@ -752,7 +727,21 @@ def command_run_experiment(args) -> int:
             output_dir=run_dir,
             external_validation_cases=[val_case],
         )
+        start_loop = 0
+        if args.resume:
+            info = trainer.load(last_path)
+            start_loop = int(info["loop"])
+            print(f"resumed {identifier} at loop {start_loop}")
+        if train_options is not None:
+            _cli()._apply_lr_overrides(trainer, train_options)
+        stop_at = getattr(args, "stop_at", None)
+        if stop_at is not None and stop_at < start_loop:
+            raise ExperimentCommandError(
+                f"requested stop {stop_at} is below checkpoint loop {start_loop}"
+            )
     except Exception as error:
+        if args.resume:
+            raise
         _write_json(
             run_dir / "run_status.json",
             _status_payload(
@@ -765,6 +754,31 @@ def command_run_experiment(args) -> int:
             ),
         )
         raise
+    _write_json(identity_path, identity)
+    effective_values = copy.deepcopy(config.values)
+    effective_values["contact_air"] = copy.deepcopy(training_section)
+    effective_config = Config.from_mapping(
+        effective_values, path=config.path, root=config.root
+    )
+    effective_config.save(run_dir / "expanded_config.yaml")
+    _write_json(run_dir / "run_overrides.json", {
+        "mode": mode,
+        "budget_fraction": budget,
+        "gap": gap,
+        "train_seed": train_seed,
+        "init_seed": init_seed,
+        "train_sampling_seed": sampling_seed,
+        "max_loops": getattr(args, "stop_at", args.max_loops),
+        "manifest": str(args.manifest),
+        "output_dir": str(run_dir),
+    })
+    _write_json(
+        run_dir / "run_status.json",
+        _status_payload(
+            experiment=identifier, state="running", started=started_utc,
+            loops=int(train_config.loops),
+        ),
+    )
     log_mode = "a" if args.resume else "w"
     train_log = (run_dir / "train_log.jsonl").open(log_mode, encoding="utf-8")
     validation_log = (run_dir / "validation_history.jsonl").open(
@@ -799,14 +813,7 @@ def command_run_experiment(args) -> int:
 
     trainer.on_loop = on_loop
     trainer.on_validation = on_validation
-    start_loop = 0
     try:
-        if args.resume:
-            info = trainer.load(last_path)
-            start_loop = int(info["loop"])
-            print(f"resumed {identifier} at loop {start_loop}")
-        if train_options is not None:
-            _cli()._apply_lr_overrides(trainer, train_options)
         result = trainer.train(loops=getattr(args, "stop_at", None))
         validation = result["last_validation"]
         validation["task_statement"] = (
@@ -858,6 +865,11 @@ def command_run_experiment(args) -> int:
                 "gap": bool(gap),
                 "allowed_unique_rows": int(allowed_rows.size),
                 "common_initial_rows": int(common_rows.size),
+                "initial_observations_in_pool": train_config.joint_air_ic_source == "observations",
+                "valid_rows_for_field_statistics": (
+                    {key: item["n"] for key, item in trainer.field_statistics.items()}
+                    if trainer.field_statistics is not None else None
+                ),
                 "per_field_valid_allowed": {
                     field: access.get(f"allowed_valid_{field}")
                     for field in ("rho", "u", "p")
@@ -881,7 +893,10 @@ def command_run_experiment(args) -> int:
                 "right_boundary": external.get("right_boundary"),
                 "initial_conditions": external.get("initial_conditions"),
             },
-            "normalisation": external.get("normalisation"),
+            "normalisation": {
+                **identity["core"]["normalisation"],
+                "physical_reference": external.get("normalisation"),
+            },
         }
         wall = time.perf_counter() - started
         best_score_value = (

@@ -278,6 +278,10 @@ def test_r50_frame_split_and_ordinary_train_entry(tmp_path, monkeypatch):
         torch.testing.assert_close(derivative, torch.full_like(t, 1 / times.std()))
     metadata = read("run_metadata.json")
     assert metadata["contact_ic_normalization"] == metadata["contact_normalization"] == "charge_radius"
+    normalization = metadata["data_accounting"]["normalisation"]
+    assert normalization["air_fields"] == normalization["time_input"] == "zscore"
+    assert normalization["contact_interval"] == normalization["contact_ic"] == "charge_radius"
+    assert not metadata["data_accounting"]["air_labels"]["initial_observations_in_pool"]
     assert read("run_status.json")["state"] == "paused"
     assert read("validation_report.json")["split"] == "validation"
     assert not (run / "test_report.json").exists()
@@ -296,6 +300,12 @@ def test_r50_frame_split_and_ordinary_train_entry(tmp_path, monkeypatch):
     assert cli.main(test) == 0
     assert cli.main(test[:-2]) == 0
     assert read("test_report.json")["split"] == "test"
+    # Refusing a backwards resume must leave the completed run intact.
+    protected = ["run_status.json", "run_overrides.json", "last.pt", "train_log.jsonl"]
+    before = {name: (run / name).read_bytes() for name in protected}
+    assert cli.main(train + ["--resume", str(run / "last.pt"), "--max-loops", "1"]) != 0
+    assert before == {name: (run / name).read_bytes() for name in protected}
+
 
 def test_main_joint_direct_time_and_cosine_weights():
     from spherical_blast_pinn.contact_air.losses import schedule_weights
@@ -413,3 +423,14 @@ def test_r50_mse_refuses_log_pressure_resume(tmp_path):
     path = legacy.save(tmp_path / "log_pressure.pt")
     with pytest.raises(TrainingError, match="pressure_data_loss"):
         _joint(tmp_path).load(path)
+
+
+@pytest.mark.parametrize("limit", [1, 3])
+def test_contact_frame_limit_includes_first_without_overflow(tmp_path, limit):
+    trainer = _joint(tmp_path)
+    trainer.config = replace(trainer.config, n_contact=limit)
+    for _ in range(12):
+        case, batch = trainer._batches()[0]
+        assert batch.t_contact.numel() == limit
+        assert batch.t_contact.unique().numel() == limit
+        assert batch.t_contact.min().item() == pytest.approx(case.t0)

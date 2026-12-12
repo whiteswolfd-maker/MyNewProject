@@ -1,4 +1,4 @@
-"""Optional AirNet R0 input gate: none, similarity_time and compatibility."""
+"""Two-input AirNet contract, gradients and rejection of radius-gated checkpoints."""
 from __future__ import annotations
 
 from types import SimpleNamespace
@@ -15,7 +15,6 @@ from spherical_blast_pinn.contact_air.losses import (
 from spherical_blast_pinn.contact_air.models import (
     AirNet,
     ContactNet,
-    ModelError,
     TimeInput,
     air_fields_with_derivatives,
     scales_from_precursor,
@@ -43,26 +42,25 @@ def _field_loss(fields):
     return fields.density.sum() + fields.velocity.sum() + fields.pressure.sum()
 
 
-def _manual_none(net, zeta, t, r0, scales, time_input):
+def _manual_inputs(net, zeta, t, scales, time_input):
     hidden = net.trunk(torch.cat(
-        [zeta, net.scaled_time(t, time_input), r0], dim=-1
+        [zeta, net.scaled_time(t, time_input)], dim=-1
     ))
     return net._heads(hidden, scales)
 
 
-def test_none_mode_matches_historical_output_and_parameter_gradient():
+def test_two_input_network_matches_manual_output_and_parameter_gradient():
     torch.manual_seed(31)
     net = AirNet(
         width=8, depth=2, time_input_mode="similarity",
-        similarity_input_divisor=64.0, r0_input_gate="none",
+        similarity_input_divisor=64.0,
     )
     scales = _scales()
     ti = TimeInput(origin=1.0e-4, scale=2.0e-5)
     zeta = torch.tensor([[0.2], [0.7]], dtype=torch.float64)
     t = torch.full_like(zeta, ti.origin)
-    r0 = torch.full_like(zeta, 0.5)
-    fields = net(zeta, t, r0, scales, time_input=ti)
-    manual = _manual_none(net, zeta, t, r0, scales, ti)
+    fields = net(zeta, t, scales, time_input=ti)
+    manual = _manual_inputs(net, zeta, t, scales, ti)
     for a, b in (
         (fields.density, manual.density),
         (fields.velocity, manual.velocity),
@@ -81,27 +79,22 @@ def test_none_mode_matches_historical_output_and_parameter_gradient():
             assert a is b
         else:
             assert torch.equal(a, b)
-    assert net.describe()["r0_input_gate"] == "none"
+    assert net.trunk[0].in_features == 2
+    assert net.describe()["inputs"] == ["zeta", "t_s"]
 
 
-def test_gate_is_zero_at_t0_and_soft_ic_remains_nonzero_and_trainable():
+def test_time_window_starts_at_zero_and_soft_ic_remains_trainable():
     torch.manual_seed(37)
     net = AirNet(
         width=8, depth=2, time_input_mode="similarity",
-        similarity_input_divisor=64.0, r0_input_gate="similarity_time",
+        similarity_input_divisor=64.0,
     )
     scales = _scales()
     ti = TimeInput(origin=2.0e-4, scale=5.0e-5)
     zeta = torch.tensor([[0.1], [0.5], [0.9]], dtype=torch.float64)
     t = torch.full_like(zeta, ti.origin)
-    first = net(zeta, t, torch.full_like(zeta, 0.1), scales, time_input=ti)
-    second = net(zeta, t, torch.full_like(zeta, 1.0), scales, time_input=ti)
-    for a, b in (
-        (first.density, second.density),
-        (first.velocity, second.velocity),
-        (first.pressure, second.pressure),
-    ):
-        assert torch.equal(a, b)
+    features = net._network_inputs(zeta, t, ti)
+    torch.testing.assert_close(features, torch.cat([zeta, torch.zeros_like(t)], dim=-1))
     batch = SimpleNamespace(
         zeta_ic=zeta, t_ic=torch.full_like(zeta, ti.origin)
     )
@@ -115,38 +108,37 @@ def test_gate_is_zero_at_t0_and_soft_ic_remains_nonzero_and_trainable():
         term.total, list(net.parameters()), allow_unused=True
     )
     assert any(g is not None and float(g.abs().sum()) > 0.0 for g in grads)
-    assert net.describe()["r0_input_gate"] == "similarity_time"
+    assert "r0_input_gate" not in net.describe()
 
 
-def test_gate_physical_time_derivative_matches_finite_difference_at_t0_and_early():
+def test_air_physical_time_derivative_matches_finite_difference_at_t0_and_early():
     torch.manual_seed(41)
     net = AirNet(
         width=8, depth=2, time_input_mode="similarity",
-        similarity_input_divisor=64.0, r0_input_gate="similarity_time",
+        similarity_input_divisor=64.0,
     )
     scales = _scales()
     ti = TimeInput(origin=1.0e-4, scale=2.0e-5)
     zeta = torch.tensor([[0.4]], dtype=torch.float64)
-    r0 = torch.tensor([[0.5]], dtype=torch.float64)
     for theta in (0.0, 0.25, 1.0):
         t_value = ti.origin + theta * ti.scale
         t = torch.tensor([[t_value]], dtype=torch.float64, requires_grad=True)
         fields, derivatives = air_fields_with_derivatives(
-            net, zeta, t, r0, scales, create_graph=False, time_input=ti,
+            net, zeta, t, scales, create_graph=False, time_input=ti,
         )
         h = 1.0e-8 * ti.scale
         with torch.no_grad():
             plus = net(
                 zeta, torch.tensor([[t_value + h]], dtype=torch.float64),
-                r0, scales, time_input=ti,
+                scales, time_input=ti,
             )
             if theta == 0.0:
-                minus = net(zeta, t, r0, scales, time_input=ti)
+                minus = net(zeta, t, scales, time_input=ti)
                 denominator = h
             else:
                 minus = net(
                     zeta, torch.tensor([[t_value - h]], dtype=torch.float64),
-                    r0, scales, time_input=ti,
+                    scales, time_input=ti,
                 )
                 denominator = 2.0 * h
         for name, auto, plus_v, minus_v in (
@@ -160,22 +152,21 @@ def test_gate_physical_time_derivative_matches_finite_difference_at_t0_and_early
             ), name
 
 
-def test_ordinary_and_functional_gate_paths_agree_and_functional_is_frozen():
+def test_air_paths_agree_and_functional_parameters_are_frozen():
     torch.manual_seed(43)
     net = AirNet(
         width=8, depth=2, time_input_mode="similarity",
-        similarity_input_divisor=64.0, r0_input_gate="similarity_time",
+        similarity_input_divisor=64.0,
     )
     scales = _scales()
     ti = TimeInput(origin=1.0e-4, scale=2.0e-5)
     zeta = torch.tensor([[0.2], [0.8]], dtype=torch.float64)
     t = torch.full_like(zeta, ti.origin + 0.25 * ti.scale)
-    r0 = torch.full_like(zeta, 0.5)
     fields, derivatives = air_fields_with_derivatives(
-        net, zeta, t, r0, scales, create_graph=False, time_input=ti,
+        net, zeta, t, scales, create_graph=False, time_input=ti,
     )
     func_fields, func_derivatives = air_fields_with_derivatives(
-        net, zeta, t, r0, scales, create_graph=False, functional=True,
+        net, zeta, t, scales, create_graph=False, functional=True,
         time_input=ti,
     )
     for a, b in (
@@ -193,36 +184,32 @@ def test_ordinary_and_functional_gate_paths_agree_and_functional_is_frozen():
     assert all(g is None or float(g.abs().sum()) == 0.0 for g in grads)
 
 
-def test_gate_checkpoint_metadata_is_rejected_by_none_and_old_none_is_accepted():
-    none_net = AirNet(width=8, depth=1, time_input_mode="similarity")
-    gate_net = AirNet(
-        width=8, depth=1, time_input_mode="similarity",
-        r0_input_gate="similarity_time",
-    )
-    assert describe_matches(none_net.describe(), none_net.describe())
-    assert describe_matches(gate_net.describe(), gate_net.describe())
-    assert not describe_matches(gate_net.describe(), none_net.describe())
-    old = dict(none_net.describe())
-    old.pop("r0_input_gate")
-    old.pop("r0_gate_rule")
-    assert describe_matches(old, none_net.describe())
+def test_unsupported_gate_metadata_is_rejected():
+    net = AirNet(width=8, depth=1, time_input_mode="similarity")
+    assert describe_matches(net.describe(), net.describe())
+    gated = dict(net.describe(), r0_input_gate="similarity_time")
+    assert not describe_matches(gated, net.describe())
 
 
-def test_gate_requires_similarity_mode():
-    with pytest.raises(ModelError, match="requires time_input='similarity'"):
-        AirNet(time_input_mode="legacy", r0_input_gate="similarity_time")
-    with pytest.raises(ModelError, match="R0 input gate must be one of"):
-        AirNet(r0_input_gate="other")
+def test_cli_rejects_unsupported_radius_features_instead_of_ignoring_them():
+    from spherical_blast_pinn.contact_air import cli
+
+    for settings in ({"r0_input_gate": "similarity_time"}, {"air": {"include_r0": True}},
+                     {"contact": {"include_r0_feature": True}}):
+        with pytest.raises(cli.CommandError, match="R0"):
+            cli._networks({"networks": settings})
+    _, net = cli._networks({"networks": {"r0_input_gate": "none"}})
+    assert net.trunk[0].in_features == 2
 
 
-def test_right_loss_uses_the_gated_airnet_path():
+def test_right_loss_uses_the_same_airnet_inputs():
     torch.manual_seed(47)
     case = synthetic_case_for(
         0.05, case_id="r050", n_frames=11, n_radial=800
     )
     net = AirNet(
         width=8, depth=2, time_input_mode="similarity",
-        similarity_input_divisor=64.0, r0_input_gate="similarity_time",
+        similarity_input_divisor=64.0,
     )
     scales = _scales()
     span = float(case.t_end) - float(case.t0)
@@ -242,9 +229,8 @@ def test_right_loss_uses_the_gated_airnet_path():
         ambient_pressure=case.ambient_pressure,
     )
     zeta = torch.ones_like(t_right).reshape(-1, 1)
-    r0 = torch.full_like(zeta, float(case.charge_radius_m))
     fields = net(
-        zeta, t_right.reshape(-1, 1), r0, scales,
+        zeta, t_right.reshape(-1, 1), scales,
         time_input=case.time_input,
     )
     manual = (
@@ -255,7 +241,7 @@ def test_right_loss_uses_the_gated_airnet_path():
     assert torch.allclose(term.total, manual, rtol=1.0e-12, atol=1.0e-15)
 
 
-def _small_trainer(tmp_path, *, gate=False):
+def _small_trainer(tmp_path):
     case = synthetic_case_for(
         0.05, case_id="r050", n_frames=11, n_radial=800
     )
@@ -271,27 +257,28 @@ def _small_trainer(tmp_path, *, gate=False):
         ),
         air_net=AirNet(
             width=8, depth=1, time_input_mode="similarity",
-            r0_input_gate="similarity_time" if gate else "none",
         ),
         config=cfg, output_dir=tmp_path,
     )
 
 
-def test_trainer_load_rejects_gate_checkpoint_in_none_mode(tmp_path):
-    gate_trainer = _small_trainer(tmp_path / "gate", gate=True)
-    checkpoint = gate_trainer.save(tmp_path / "gate.pt")
-    none_trainer = _small_trainer(tmp_path / "none", gate=False)
+def test_trainer_load_rejects_gate_checkpoint(tmp_path):
+    trainer = _small_trainer(tmp_path)
+    checkpoint = trainer.save(tmp_path / "two_inputs.pt")
+    other = _small_trainer(tmp_path / "other")
+    other.load(checkpoint)
+    payload = torch.load(checkpoint, weights_only=False)
+    payload["air_net_describe"]["r0_input_gate"] = "similarity_time"
+    torch.save(payload, checkpoint)
     with pytest.raises(TrainingError, match="model metadata"):
-        none_trainer.load(checkpoint)
-    # The same checkpoint is accepted by the matching gate model.
-    gate_again = _small_trainer(tmp_path / "gate_again", gate=True)
-    gate_again.load(checkpoint)
-    assert gate_again.air_net.r0_input_gate == "similarity_time"
+        other.load(checkpoint)
 
 
-def test_contact_stage_interface_uses_the_gated_functional_path(tmp_path):
-    trainer = _small_trainer(tmp_path, gate=True)
+def test_contact_stage_interface_uses_the_two_input_functional_path(tmp_path):
+    trainer = _small_trainer(tmp_path)
     case, batch = trainer._batches()[0]
+    from scripts.benchmark_sampling import _contact_stage_forward
+    assert torch.isfinite(_contact_stage_forward(trainer, case, batch))
     terms = trainer.contact_stage_terms(case, batch)
     closure = trainer._closures[case.case_id]
     scales = trainer._scales[case.case_id]
@@ -302,7 +289,7 @@ def test_contact_stage_interface_uses_the_gated_functional_path(tmp_path):
     )
     air0 = trainer.air_net.forward_functional(
         torch.zeros_like(batch.t_pde).reshape(-1, 1),
-        batch.t_pde.reshape(-1, 1), r0.reshape(-1, 1), scales,
+        batch.t_pde.reshape(-1, 1), scales,
         detach_parameters=True, time_input=case.time_input,
     )
     manual = interface_loss(
@@ -322,3 +309,17 @@ def test_checkpoint_fields_have_distinct_path_and_checks():
     assert isinstance(fields["checkpoint_checks"], dict)
     with pytest.raises(TypeError):
         _checkpoint_fields("outputs/example.pt", "not-a-dict")
+
+
+def test_input_audit_and_initial_helpers(tmp_path):
+    from scripts.check_airnet_initial_inputs import _case_record, ZETAS
+    from scripts.check_r0_gate_design import inspect_inputs, ROOT
+
+    checks = inspect_inputs(ROOT / "configs/contact_air/r50_joint.yaml")
+    assert checks["ok"]
+    trainer = _small_trainer(tmp_path)
+    zeta = torch.as_tensor(ZETAS, dtype=torch.float64).reshape(-1, 1)
+    record = _case_record(trainer, trainer.cases[0], zeta)
+    assert max(record["ordinary_minus_functional_frozen_max_abs"].values()) == 0
+    for diff in record["evaluation_minus_direct_rmse"].values():
+        assert diff == pytest.approx(0, abs=1e-12)

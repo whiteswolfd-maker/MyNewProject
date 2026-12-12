@@ -287,13 +287,10 @@ def sample_case_batch(
                 contact_indices.size, generator=gen_contact
             ).cpu().numpy()
             chosen = contact_indices[order[: int(n_contact)]]
-        # Keep the first in-window contact frame in every batch: it is the
-        # model's initial contact interval at t0.
-        first = int(contact_indices[0])
-        if first not in set(int(value) for value in chosen):
-            chosen = np.unique(
-                np.concatenate([chosen, np.asarray([first], dtype=chosen.dtype)])
-            )
+            # Reserve one of the requested slots for the first eligible frame.
+            # Keep the same permutation draw, even for a one-frame budget.
+            if contact_indices[0] not in chosen:
+                chosen[-1] = contact_indices[0]
         t_contact = torch.as_tensor(case.contact.times[chosen], dtype=torch.float64)
         low_contact = torch.as_tensor(case.contact.low[chosen], dtype=torch.float64)
         up_contact = torch.as_tensor(case.contact.up[chosen], dtype=torch.float64)

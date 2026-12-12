@@ -1,69 +1,15 @@
 # 一维球对称 TNT 空气爆炸：ContactNet + AirNet PINN
 
-单半径 R50 主配置 [r50_joint.yaml](configs/contact_air/r50_joint.yaml) 使用
-ContactNet 和 AirNet 联合训练。主配置使用 `time_input: zscore`，按有效训练接触帧
-等权计算时间均值和总体标准差。ContactNet 输入标准化时间，AirNet 另输入
-范围为 `[0,1]` 的空间坐标。验证、测试和预测共用保存在检查点中的训练统计量。
+本项目在给定激波轨迹的条件下重构接触面和空气流场。内部量采用 SI 单位，压力为绝对压力。
 
-主配置使用 `networks.air.field_normalization: zscore`。密度、速度、压力分别按
-本次实验可用的有效训练观测点标准化。验证、测试及预测使用同一组训练统计量。
-密度和压力恢复物理单位后保持正值。三个流场变量的观测损失均使用标准化后的均方误差。
-原对数损失检查点不能用于本配置续训。
-旧配置默认使用 `physical`，切换标准化方式需重新训练。详见
-[设计说明第 5.2 节](docs/single_radius_r50_design.md)。
+## 1. 选择配置
 
-R50 主配置将接触面区间误差和初值位置误差都除以原始半径 `R0` 后再平方。
-初始位置的理论目标仍是 `Rc0`。两项设置分别为 `contact_normalization: charge_radius`
-和 `contact_ic_normalization: charge_radius`。旧版使用 `R_sep` 缩放初值误差，
-切换后需从头训练。输出映射与评价指标保持原有定义。
+| 用途 | 配置 | 说明 |
+|---|---|---|
+| R50 联合训练 | [r50_joint.yaml](configs/contact_air/r50_joint.yaml) | [模型设计、划分与运行步骤](docs/single_radius_r50_design.md) |
+| 交替训练对照实验 | [r50_controlled.yaml](configs/contact_air/experiments/r50_controlled.yaml) | [实验矩阵与评价协议](docs/contact_air_experiment_guide.md) |
 
-两个网络分别计算方程残差，固定对方的输出
-及所需导数，各自反传后再更新参数。两个网络均保留独立初值损失。
-
-主配置的 `train` 命令按连续时间块固定划分训练集、验证集、测试集，
-目标占比依次为 70%、15%、15%。每 100 轮验证一次，训练阶段不评价测试集。
-新结果保存在 `outputs/r50_joint_r0_losses`。训练结束后通过 `evaluate-split`
-评价固定测试集。划分细节与取整见[设计说明第 3.1 节](docs/single_radius_r50_design.md)。
-
-下文的默认网络和交替训练说明适用于原有对照配置。联合训练的网络结构、
-损失项、梯度传播与续训约定见[单半径设计第 5 至 9 节](docs/single_radius_r50_design.md)。
-
-所有内部物理量采用 SI：米、秒、kg/m³、m/s、Pa。压力一律为绝对压力；超压只在
-输出诊断时形成，不进入 EOS/PDE/RH。
-
-完整的设计说明（物理假设、几何、数据标签、网络、PDE、边界条件、损失、采样、
-验证和已知限制）见
-[docs/single_radius_r50_design.md](docs/single_radius_r50_design.md)。
-
----
-
-## 1. 几何与网络
-
-```text
-ContactNet: t -> R_c = R_s(t) * sigmoid(raw(t))
-AirNet:     (zeta, t) -> (rho, u, p),  e = p / ((gamma_a-1) rho)
-域:         R_c(t) <= r <= R_s(t)
-            zeta = (r - R_c) / (R_s - R_c)
-            L = R_s - R_c
-            L_dot = D_s - R_c_dot
-            u_hat = (u - R_c_dot - zeta * L_dot) / L
-```
-
-- `R_s` 是**外传空气激波**，由原始径向压力剖面的 `-dp/dr` 识别；不是旧
-  `R_b`，也不是仿真外边界 `R_outer`。
-- ContactNet 默认 5 个隐藏层 × 50 神经元；AirNet 默认 10 × 32。长度单位为米。
-  除主配置的 `zscore` 外，保留两种时间输入模式。`legacy` 使用
-  `x_t = t / time_reference_s`，默认参考时间为 1 秒。`similarity` 在提供时间窗时使用
-  `x_t = (t - case.t0) / (case.t_end - case.t0)`，否则使用
-  `x_t = ((t - case.t0) / case.time_scale) / similarity_input_divisor`。
-  三种模式只改变送入网络的时间特征，自动求导仍以物理秒为自变量。
-- `R_c = R_s sigmoid(raw)` 保证 `0 < R_c < R_s`。完整乘积导数：
-  `R_c_dot = D_s s + R_s s (1-s) raw_t`。有限精度下 `L <= 0` 明确报错，不截断
-  厚度制造可用几何。
-- 产物压力闭合沿用前置释放分支：
-  `V = V_sep (R_c/R_sep)^3`，
-  `p_c = A exp(-R1 V) + B exp(-R2 V) + C / V^(1+omega)`。
-  `V` 是无量纲相对比容，不与有量纲 `1/rho` 混用。ContactNet 没有产物全场 PDE。
+主配置按时间块划分训练、验证和测试集，目标比例为 70%、15%、15%。普通 `train` 使用全部候选训练标签，结果写入 `outputs/r50_joint_r0_losses`。验证和测试标签不参与统计量拟合或参数更新。
 
 ## 2. 一维数据入口
 
@@ -126,8 +72,7 @@ t/mm³，速度 m/s、mm/us、km/s、cm/us，压力 Pa/kPa/MPa/GPa/bar/kbar。
 ### LS-DYNA d3plot ALE1D state 导入（当前数据集）
 
 `scripts/import_lsdyna_d3plot_1d.py` 读取 `*DATABASE_BINARY_D3PLOT` 生成的
-d3plot state 数据库，不再依赖 3 位有效数字的 profile 文件名。状态时间取
-d3plot state header 的全精度值。
+d3plot state 数据库。状态时间取自 state header 的全精度值。
 
 ALE1D 的 beam 数据在 LS-PrePost 中的标签与实际含义不一致；当前读取的是第一个
 （体积平均）层：
@@ -141,9 +86,7 @@ ALE1D 的 beam 数据在 LS-PrePost 中的标签与实际含义不一致；当�
 - 单元速度取梁单元两节点的 x 速度平均；
 - 单元边界取每个 state 的节点坐标，支持固定网格和显式 `--allow-moving-mesh`。
 
-当前生产 deck 使用 `BEAMIP=0`；它仍输出上述 5 个体积平均量，但不写额外的
-ALE 分组层，d3plot 约为 `BEAMIP=10` 的三分之一。导入器仍然兼容 `BEAMIP=10`
-的 d3plot，只读取第一层。
+导入器兼容 `BEAMIP=0` 和 `BEAMIP=10`，只读取第一层。
 
 示例：
 
@@ -154,7 +97,7 @@ python scripts/import_lsdyna_d3plot_1d.py \
   --expected-cells 50000 --expected-outer-radius-m 5.0 \
   --out outputs/fullframes/standard/r50_full.npz
 PYTHONPATH=src python -m spherical_blast_pinn.contact_air.cli build-cache \
-  --config configs/contact_air/split_train_r50_500_fullframes_similarity.yaml \
+  --config configs/contact_air/r50_joint.yaml \
   --case r50_full --source outputs/fullframes/standard/r50_full.npz \
   --out outputs/fullframes/cache/r50_full.npz
 ```
@@ -237,117 +180,9 @@ Rs0     = R_sep + D_s_sep * epsilon
 `epsilon_denominator_factor` 参与计算；固定 `epsilon_s` 输入被明确拒绝。
 硬检查 `factor > 0`、`D_s_sep > u_c_sep`、`epsilon` 有限为正、初始厚度为正。
 
-AirNet 初值在 `t=t0`、**整个** `0 < zeta < 1` 使用分离态
-`(rho_a_sep, u_a_sep, p_a_sep)` 的缩放平方误差；没有未扰动空气子区，也没有
-旧 `zeta_s0` 分段初场。
+## 5. 工程检查
 
-ContactNet 初值只约束位置：`[(R_c(t0) - Rc0)/s_R]^2`。独立初始速度损失已
-删除。
-
-## 5. 损失
-
-### AirNet
-
-```text
-L_a = lambda_PDE L_PDE + lambda_IC L_a_IC
-    + lambda_left L_interface + lambda_right L_a_right
-    + lambda_data L_a_data
-```
-
-- 左边界：
-  `L_interface = mean[((u(0,t)-Rc_dot)/s_u)^2 + ((p(0,t)-p_c(t))/s_p)^2]`。
-- 右边界：有限马赫数 RH 波后极限（`zeta=1-`）：
-  `c_inf = sqrt(gamma_a p_inf/rho_inf)`，`M_s = D_s/c_inf`，
-  `rho_RH = rho_inf (gamma+1)M_s^2 / [(gamma-1)M_s^2+2]`，
-  `u_RH = 2 c_inf/(gamma+1) (M_s^2-1)/M_s`，
-  `p_RH = p_inf [2 gamma M_s^2-(gamma-1)]/(gamma+1)`。
-  只有 `M_s > 1` 的采样进入该项；不再是静止环境 rho_inf/0/p_inf。
-- 数据损失：缓存物理 `r,t` 与逐字段标签/掩码；训练时用**当前预测几何**重算
-  `zeta=(r-R_c)/(R_s-R_c)`，每字段独立有效点归一；域外点计数后排除，不 clamp；
-  整批全被筛掉硬失败。预测/目标/掩码先规范形状再按掩码选择，禁止 `[N,1]` 与
-  `[N]` 广播成 `[N,N]`。
-
-### ContactNet
-
-```text
-L_c = lambda_IC L_c_IC + lambda_data * w_c L_c_data
-    + lambda_PDE L_PDE + lambda_interface L_interface
-
-L_c_IC   = [(R_c(t0)-Rc0)/s_R]^2
-L_c_data = mean_i ell_i
-ell_i    = (ReLU(R_c,low,i-R_c,i)/s_R)^2
-         + (ReLU(R_c,i-R_c,up,i)/s_R)^2
-```
-
-- `w_c = training.contact_data_weight`（默认 1.0）**只乘接触区间监督项**，
-  不动初值、界面、空气数据和 PDE 权重；命令行 `--contact-data-weight`
-  可覆盖。每条 loop 记录实际 `w_c` 与接触分项。
-- 接触标签和空气观测**按帧等权**。抽样仍是帧优先：空气先均匀抽帧、再抽帧内
-  一个单元；接触标签在合法帧中均匀抽取（超过预算时无放回随机子集）。损失对
-  选中的标签/观测做普通均值，不乘 theta 单元权重，也不读 raw 输出节奏。因此
-  每帧的期望损失贡献相同，输出 cadence 不均匀不会改变损失权重。
-  `training.contact_phase_weighting` 键已删除；旧检查点（version 4）及其
-  `contact_weights`/`data_weights` 字段不再兼容，必须重训。验证评分同样使用
-  未加权按帧指标。
-- 接触数据项的默认尺度仍是 `s_R = R_sep`、二次损失。可选的实验开关：
-  `training.contact_normalization: interval_width` 按每个接触标签自己的区间
-  宽度（零宽时取该 case 的一个单元宽）归一化，使残差以“接触单元”为单位；
-  `training.contact_loss_shape: smooth_l1` 使用 Huber 形状（
-  `training.contact_smooth_l1_delta`，默认 1.0），避免远端误差梯度爆炸；
-  `training.contact_loss_beta`（默认 1.0）是固定的损失平衡系数。默认配置
-  不改变旧行为；验证分数仍用 `R_sep` 归一化，另记录
-  `contact_violation_cells` 供诊断。
-
-区间内零罚、区间外距离平方；接触标签在自己的 `t_contact` 上重新计算网络。两个
-网络复用同一组映射空气残差，不复制“接触面 PDE”。
-
-映射 PDE 与单位体积总能量：
-
-```text
-E = p/(gamma_a-1) + rho u^2/2
-f_rho = rho_t + d_zeta(u_hat rho) + 2 rho u/r + (L_dot/L) rho
-f_m   = (rho u)_t + d_zeta(u_hat rho u + p/L)
-        + 2 rho u^2/r + (L_dot/L) rho u
-f_E   = E_t + d_zeta(u_hat E + u p/L)
-        + 2 u(E+p)/r + (L_dot/L) E
-
-s_E  = s_p/(gamma_a-1) + 0.5 s_rho s_u^2
-s_fE = s_E / T_star
-```
-
-`tests/test_contact_air_mapping.py` 用光滑构造场对照物理坐标 Euler 残差。
-
-## 6. 交替训练与检查点
-
-- 两个持久 Adam；空气阶段只更新 AirNet，接触面阶段只更新 ContactNet。
-- 空气阶段 ContactNet 几何 detached；接触面阶段 AirNet 参数冻结但
-  `zeta/t` 导数与计算图保留（`AirNet.forward_functional`，detached 参数）。
-  不用 `no_grad`/整体 detach 包住物理残差。
-- 每次反传检查目标网络有非零有限梯度、非目标网络无梯度、参数未移动。
-- 每条 loop 日志在原有字段后追加空气阶段三个**归一化** PDE 分项
-  （`pde_mass_normalised` / `pde_momentum_normalised` /
-  `pde_energy_normalised`）；它们只是同一 `pde_loss` 总和的三个分量，用于
-  记录，不改变损失、采样或梯度，且不消耗训练随机数。历史记录保留原有未加权
-  分项。
-- 算例间均衡采样；空气数据先抽帧再抽帧内点；接触标签用自己的时刻；只在有效
-  轨迹段采样；先不加激波附近额外权重。
-- 缓存 schema **version 7**；检查点 **version 6**。旧格式明确拒绝并要求重建。
-- 检查点保存两个网络、两个优化器、阶段状态、RNG、配置、数据身份、固定验证
-  样本；恢复先核对再应用。网络元数据中的 `time_reference_s`、`time_input`
-  模式、输入原点/尺度规则和 `similarity_input_divisor` 也参与核对；模式或
-  divisor 与当前网络不一致就拒绝续训（预测路径同样检查）。检查点保存的
-  `contact_data_weight` 必须与当前配置一致，否则拒绝续训。
-- 训练/验证/测试由配置中的显式 `role` 决定；没有固定半径禁令。`role: test`
-  不能进入训练。验证有两个来源：训练算例末尾的连续帧组
-  （`validation.holdout_fraction > 0`），以及配置中整例 `role: validation`
-  的算例。后者每 `validate_every` 步评分并可决定 `best.pt`，但绝不进入训练
-  采样，且不能与训练算例共用 `case_id`。两者可同时使用。
-
-## 7. 命令
-
-本机验证使用的解释器是
-`C:/Users/work/AppData/Local/Programs/Python/Python310/python.exe`（带 PyTorch）。
-下面用 `python` 代指，并设置 `PYTHONPATH=src`。
+在已安装依赖的环境中从仓库根目录运行。以下示例使用合成数据，只检查程序链路。
 
 ```bash
 # 0. 前置量表；base.yaml 没有配置算例时明确报告待接入项
@@ -374,13 +209,6 @@ PYTHONPATH=src python -m spherical_blast_pinn.cli.contact_air train \
   --max-loops 3 --output-dir outputs/contact_air_smoke \
   --resume outputs/contact_air_smoke/last.pt
 
-# 学习率覆盖顺序：配置 < --learning-rate（两个优化器）<
-# --contact-learning-rate（只覆盖 ContactNet）。两者都在 --resume 恢复
-# Adam 状态之后应用，避免被检查点里的旧学习率覆盖。每个 loop 的 history
-# 和日志记录两个优化器的实际 `contact_learning_rate`/`air_learning_rate`；
-# 旧的 `learning_rate` 字段保留，含义等同 ContactNet 的值。输出目录还写
-# `run_metadata.json`，保存原配置值、CLI 覆盖和最终有效值。
-
 # 4. 预测（给定测得的 R_s 轨迹）
 PYTHONPATH=src python -m spherical_blast_pinn.cli.contact_air predict \
   --config configs/contact_air/smoke_cached.yaml --case tnt_50mm \
@@ -393,110 +221,18 @@ PYTHONPATH=src python -m spherical_blast_pinn.cli.contact_air evaluate \
   --prediction outputs/contact_air_smoke/prediction.npz \
   --output outputs/contact_air_smoke/evaluation.json
 
-# 6. 全帧基线记录、采样基准与接触梯度诊断（均只读）
-PYTHONPATH=src python scripts/record_baseline.py \
-  --config configs/contact_air/split_train_r50_500_fullframes_similarity.yaml \
-  --checkpoint-dir outputs/contact_air_time_input_similarity_4000 \
-  --output outputs/fullframes/baseline_manifest.json
-PYTHONPATH=src python scripts/benchmark_sampling.py \
-  --config configs/contact_air/split_train_r50_500_fullframes_similarity.yaml \
-  --case r50_full --full-step --output outputs/fullframes/sampling_benchmark_full.json
-PYTHONPATH=src python scripts/diagnose_contact_gradients.py \
-  --config configs/contact_air/split_train_r50_500_fullframes_similarity.yaml \
-  --checkpoint outputs/contact_air_time_input_similarity_4000/best.pt \
-  --mode training --batches 100 --batch-seed 20261114 \
-  --output outputs/fullframes/contact_training_diagnostics_fixed/static_best_seed20261114.json
-PYTHONPATH=src python scripts/diagnose_contact_gradients.py \
-  --config configs/contact_air/split_train_r50_500_fullframes_similarity.yaml \
-  --checkpoint outputs/contact_air_time_input_similarity_4000/best.pt \
-  --mode training --batches 1 --adam-trials 100 --adam-seed 20261115 \
-  --output outputs/fullframes/contact_training_diagnostics_fixed/adam_best_seed20261115.json
-PYTHONPATH=src python scripts/summarize_contact_training_diagnostics.py \
-  --directory outputs/fullframes/contact_training_diagnostics_fixed
-# 汇总按目录中的 diagnostic_manifest.json 核对检查点/模式/种子/文件；
-# 清单缺项、记录数与 metadata 不符、重复试验、混用检查点或配置都会非零退出。
-PYTHONPATH=src python scripts/contact_fullcontact_pair.py \
-  --config configs/contact_air/split_train_r50_500_fullframes_similarity.yaml \
-  --checkpoint outputs/contact_air_time_input_similarity_4000/best.pt \
-  --trials 100 --seed 20261115 --tag best \
-  --output outputs/fullframes/contact_fullcontact_pair/pair_best_seed20261115.json
-PYTHONPATH=src python scripts/summarize_contact_fullcontact_pair.py \
-  --directory outputs/fullframes/contact_fullcontact_pair
-# 实际 Adam 方向分析：每个检查点/种子 20 个独立配对单步，B 全标签
-PYTHONPATH=src python scripts/contact_fullcontact_pair.py \
-  --config configs/contact_air/split_train_r50_500_fullframes_similarity.yaml \
-  --checkpoint outputs/contact_air_time_input_similarity_4000/last.pt \
-  --tag last --seed 20261115 --trials 20 --analysis direction \
-  --output outputs/fullframes/contact_adam_direction/direction_last_seed20261115.json
-PYTHONPATH=src python scripts/summarize_contact_adam_direction.py \
-  --directory outputs/fullframes/contact_adam_direction
+# 6. 检查主配置的 AirNet 输入，可用 --checkpoint 指定检查点
+python scripts/check_r0_gate_design.py --config configs/contact_air/r50_joint.yaml
 
 # 7. 测试
 python -m pytest -q
 ```
 
-也可使用等价的 `python -m spherical_blast_pinn.contact_air.cli ...`。`cli/contact_air.py`
-只是转发入口，没有第二套参数解析。
+接触阈值和激波识别参数由配置指定，尚未通过独立实验确认。
 
-`configs/contact_air/smoke.yaml` 是纯内存合成检查；`smoke_cached.yaml` 走真实
-文件读取、缓存和预测加载链路。两者都是工程检查，不是数据划分或精度结果。
+交替训练的独立诊断工具包括 [采样计时](scripts/benchmark_sampling.py)、[接触梯度检查](scripts/diagnose_contact_gradients.py)和[配对分析](scripts/contact_fullcontact_pair.py)。各工具的参数见对应脚本的 `--help`。
 
-全帧观测在加载时建立“帧号 → 行范围”索引；`AirObservationStore.sample()`
-仍按“先抽帧、再抽帧内点”的顺序调用相同的 `torch.randint`/`torch.bincount`，
-只是不再扫描全部观测。非单调数组走原扫描分支 `_sample_scan()`；回归测试要求
-同一随机种子下 100 次抽样与旧实现逐值一致，并要求真实缓存上一步训练的损失和
-参数完全一致。当前 `_networks()` 显式把网络建在 CPU 上；本机 PyTorch 2.5.1
-（cu121）不支持 RTX 5060 Ti 的 sm_120，因此基准记录的是 CPU 计时。实测
-r50 单次采样从约 0.98 s 降到约 0.00089 s，完整交替步从约 6.97 s 降到约
-0.27 s；这是本机工程测量，不是收敛或精度结果。
-
-接触训练诊断有两种模式：`training` 使用正式 10 算例预算和采样顺序，仅用于判断
-整体更新；`stratified` 把 PDE/界面点和接触标签限制在早、中、晚窗口，初值仍在
-`t0`，没有标签的窗口明确标为不可评估，不得回退到全时段。静态梯度先对 10 个
-训练算例的损失取平均，再对 ContactNet 参数求加权梯度；单步 Adam 试验从同一
-检查点的内存副本重新开始，先更新 AirNet，再记录接触阶段各项、聚合梯度与
-固定训练参考点，随后执行一次原始 ContactNet 更新并重算同一批次和参考点。
-检查点文件在试验前后做 SHA-256 校验；验证算例不进入训练梯度。参考指标使用
-metric v3：算例等权 `macro_mse = sum(M_k)/K`、帧数加权
-`pooled_mse = sum(n_k M_k)/sum(n_k)`，覆盖率用逐例整数 `covered_count` 累加，
-不再由 `int(coverage*n)` 恢复；时间三分位为 `[t0,b1)`、`[b1,b2)`、
-`[b2,t_end]`，边界不重复。静态批次、Adam 试验、非有限值或检查点哈希变化任一
-失败都会让诊断命令返回非零；汇总也会在源诊断不完整时返回非零并加显著标记。
-修复版结果在 `outputs/fullframes/contact_training_diagnostics_fixed/`，旧目录
-`outputs/fullframes/contact_training_diagnostics/`（空目录）已于 2026-12-12 清理
-删除。报告由 `scripts/summarize_contact_training_diagnostics.py` 生成。
-
-配对 A/B 实验（`scripts/contact_fullcontact_pair.py`）从同一检查点、同一非接触
-批次和同一 AirNet 更新开始：A 使用正式随机接触标签，B 只用全部合法训练接触标签
-替换 `contact_data` 的标签集合（每例先均值，再算例等权）。两组各做一次
-ContactNet Adam 更新，在同一固定参考集上比较；每个 A/B 对彼此独立，检查点
-SHA-256 前后校验。汇总脚本要求实验清单，核对预期文件/检查点/配置/种子/试验数、
-逐例全标签非空、运行级配对条件（初始参数与 Adam 状态、AirNet 更新、非接触采样）
-全部成立；缺失、重复、混用或任一条件失败都会非零退出。参考帧数从实际记录计算
-并同时报告“每次独立试验”和“跨试验累计”，不再写死。共同 A 标签只作补充定位，
-不作为 B 优劣的独立否决条件。
-
-实际 Adam 方向分析（`--analysis direction`，汇总脚本
-`scripts/summarize_contact_adam_direction.py`）沿用 B 全标签路径，每个检查点/
-种子 20 个固定配对单步：记录四项加权梯度及其和、真实 Adam 更新、`gC·δ`/
-`gJ·δ`、实际 C/J 变化，并在内存副本上评估 `θ+aδ`（a=1,1/2,1/4,1/8）与中心
-差分。若需要，按实际 Adam 公式重构 δ，并把分子拆成历史一阶矩与当前四项贡献；
-只对当前二阶矩缩放做代数拆分，不是删除某项重跑的因果实验。参数插值后必须
-恢复网络、优化器、AirNet 和 RNG；检查点哈希必须不变。当前结果保存在
-`outputs/fullframes/contact_adam_direction/`。
-
-## 8. 数据状态与未解决项
-
-- 当前使用 1 个真实 d3plot state 算例：R50，共 1002 个 state；标准与缓存位于
-  `outputs/fullframes/standard/r50_full.npz` 与
-  `outputs/fullframes/cache/r50_full.npz`。
-- 二进制 ALE1D 读取已实现（`scripts/import_lsdyna_d3plot_1d.py`），读取
-  d3plot 第一个体积平均层；`BEAMIP=10` 的逐 ALE 组层不进入训练。
-- 接触阈值、激波 prominence/距离参数仍是配置值，尚未由独立实验确认。
-- 材料卡来自 R50 的 v4 deck（`G:/50-500/50/R50_d3plot_v4.k`），
-  `material_source_verified: true`。
-
-## 9. 仓库布局
+## 6. 仓库布局
 
 ```text
 src/spherical_blast_pinn/
@@ -522,27 +258,23 @@ scripts/make_synthetic_standard_1d.py   合成标准一维夹具生成器
 tests/             当前方案测试与端到端流水线
 ```
 
-## 10. 测试
+## 7. 测试范围
 
 当前测试覆盖：单位与必填语义、节点约定、逐字段掩码、空间缺口/重叠、接触区间
 实际边界、非均匀压力梯度、重复峰 plateau、真正回退拒绝、PCHIP/Torch 导数与
 `R_c` 完整乘积导数、事件平移与帧距、epsilon 因子、有限马赫数 RH 三条守恒、
 初值范围、数据坐标跟随预测 Rc、域外计数、映射/物理 PDE 一致、两阶段梯度隔离、
 检查点恢复与不匹配拒绝、删除内部参考数组后的预测、任意半径按 role 隔离，以及
-标准 `.npz → build-cache → train → resume → predict → evaluate` 新进程全链路，
-以及帧索引采样与旧扫描路径的同种子逐值一致、同步训练损失/参数一致、接触梯度
-零方向处理。受控实验另覆盖：划分互斥与时间分层的块覆盖、三档预算嵌套与精确
+标准 `.npz → build-cache → train → resume → predict → evaluate` 新进程全链路。
+受控实验另覆盖划分互斥与时间分层的块覆盖、三档预算嵌套与精确
 数量、固定池外不可抽样、同种子不同模式初始化/监督批次一致、禁用项不构建计算
 图、初值/界面不被 PDE 关闭误删、两优化器阶段隔离、训练不调用测试评价、标签
 过滤不缩短求解域、域外/非有限预测显式计数、不匹配检查点拒绝、分段续训与连续
 训练一致、日志/验证不改变训练 RNG、gap 只移除内部空气标签。
 
-测试数量不是完成标准；以实际工作树、实际解释器和实际命令的输出为准。
-
-## 11. 已知相容性差异
+## 8. 已知相容性差异
 
 - 理论 `R_s0` 与事件帧测得 `R_s(t0)` 不一定相等；差值、`zeta_s0`、事件帧激波
   状态和 RH 诊断保存在 `CaseData.initial_compatibility()`。
 - `p_c(t0)`（JWL）与 `p_a_sep` 的差值按实际大小报告，不强行相等。
 - 若理论 `R_c0 >= R_s_data(t0)`，硬几何无法容纳初始接触位置，明确报错。
-- 这些差异不会被“加入虚构轨迹点”或“静默改理论参数”消除。

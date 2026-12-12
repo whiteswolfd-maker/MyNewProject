@@ -371,6 +371,10 @@ def _networks(section: Mapping[str, Any]):
     dtype = getattr(torch, dtype_name, torch.float64)
     contact_section = net_section.get("contact", {})
     air_section = net_section.get("air", {})
+    if (net_section.get("r0_input_gate", "none") != "none"
+            or air_section.get("include_r0", False)
+            or contact_section.get("include_r0_feature", False)):
+        raise CommandError("R0 is a geometry bound, not a supported network input")
     time_reference_s = float(net_section.get("time_reference_s", 1.0))
     time_input_mode = str(net_section.get("time_input", "legacy"))
     similarity_input_divisor = float(

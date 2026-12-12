@@ -41,19 +41,7 @@ from spherical_blast_pinn.contact_air.cli import (  # noqa: E402
     _train_config,
 )
 from spherical_blast_pinn.contact_air.data import AirObservationStore  # noqa: E402
-from spherical_blast_pinn.contact_air.losses import (  # noqa: E402
-    contact_data_loss,
-    contact_ic_loss,
-    interface_loss,
-    pde_loss,
-    schedule_weights,
-)
-from spherical_blast_pinn.contact_air.mapping import build_geometry  # noqa: E402
-from spherical_blast_pinn.contact_air.models import (  # noqa: E402
-    air_fields_with_derivatives,
-    closure_from_precursor,
-    scales_from_precursor,
-)
+from spherical_blast_pinn.contact_air.losses import schedule_weights  # noqa: E402
 from spherical_blast_pinn.contact_air.sampling import (  # noqa: E402
     sample_case_batch,
 )
@@ -85,61 +73,16 @@ def _timed(function, repeats: int) -> dict:
     }
 
 
-def _contact_inputs(case, t):
-    t_flat = t.reshape(-1)
-    r0 = torch.full_like(t_flat, float(case.charge_radius_m)).reshape(-1, 1)
-    rs, ds = case.shock_tensors(t_flat)
-    return r0, rs.reshape(-1, 1).to(torch.float64), ds.reshape(-1, 1).to(torch.float64)
-
-
 def _contact_stage_forward(trainer, case, batch):
-    closure = trainer._closures[case.case_id]
-    scales = trainer._scales[case.case_id]
-    r0, rs, ds = _contact_inputs(case, batch.t_pde)
-    contact = trainer.contact_net
-    air = trainer.air_net
-    c_fields = contact(
-        batch.t_pde.reshape(-1, 1), r0, rs, ds, closure,
-        time_input=case.time_input, create_graph=True,
-    )
-    geometry = build_geometry(
-        c_fields.radius, c_fields.speed, rs, ds, batch.zeta_pde.reshape(-1, 1)
-    )
-    fields, derivatives = air_fields_with_derivatives(
-        air, batch.zeta_pde, batch.t_pde, scales,
-        create_graph=True, functional=True, time_input=case.time_input,
-    )
-    pde = pde_loss(fields=fields, derivatives=derivatives, geometry=geometry,
-                   case=case)
-    t0 = torch.full_like(batch.t_pde, float(case.t0))
-    r00, rs0, ds0 = _contact_inputs(case, t0)
-    c0 = contact(
-        t0.reshape(-1, 1), r00, rs0, ds0, closure,
-        time_input=case.time_input, create_graph=True,
-    )
-    ic = contact_ic_loss(c0, case)
-    air0 = air.forward_functional(
-        torch.zeros_like(batch.t_pde).reshape(-1, 1),
-        batch.t_pde.reshape(-1, 1), r0.reshape(-1, 1), scales,
-        detach_parameters=True, time_input=case.time_input,
-    )
-    interface = interface_loss(air_at_contact=air0, contact=c_fields, case=case)
-    if batch.t_contact.numel():
-        r0c, rsc, dsc = _contact_inputs(case, batch.t_contact)
-        c_contact = contact(
-            batch.t_contact.reshape(-1, 1), r0c, rsc, dsc, closure,
-            time_input=case.time_input, create_graph=True,
-        )
-        data = contact_data_loss(c_contact, batch, case)
-    else:
-        data = None
-    lambda_pde, lambda_data = schedule_weights(
-        trainer.loop, trainer.config.n_schedule
-    )
-    total = lambda_pde * pde.total + ic.total + interface.total
-    if data is not None:
-        total = total + lambda_data * trainer.config.contact_data_weight * data.total
-    return total
+    """Benchmark the exact loss used by the trainer for this case."""
+    pde, data = schedule_weights(trainer.loop, trainer.config.n_schedule)
+    if trainer.config.training_mode == "joint":
+        _, contact = trainer._joint_terms(case, batch, lambda_pde=pde, lambda_data=data)
+        return contact.total
+    terms = trainer.contact_stage_terms(case, batch)
+    return trainer._combine_contact_plan(
+        terms=terms, lambda_pde=pde, lambda_data=data,
+    ).total
 
 
 def main(argv=None) -> int:

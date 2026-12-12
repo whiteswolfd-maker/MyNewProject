@@ -1111,8 +1111,8 @@ def build_manifest(
                 },
                 "normalisation": {
                     "source": (
-                        "fixed precursor physical scales (rho_a_sep, u_a_sep, "
-                        "p_a_sep, R_sep); never fitted on validation/test labels"
+                        "Physical reference scales for residuals and reporting. "
+                        "Network scaling is recorded separately for each training pool."
                     ),
                     "scales": case.scale_dict(),
                 },
@@ -1966,7 +1966,15 @@ def build_identity(
         "training_signature": dict(signature),
         "term_plan": dict(term_plan),
         "initial_parameter_sha256": initial_parameter_sha256,
-        "normalisation": "fixed precursor physical scales; not fitted on held-out labels",
+        "normalisation": {
+            "time_input": signature.get("time_input", {}).get("mode", "legacy"),
+            "air_fields": signature.get("networks", {}).get("air", {}).get(
+                "describe", {}
+            ).get("field_normalization", "physical"),
+            "contact_interval": signature.get("train_config", {}).get("contact_normalization"),
+            "contact_ic": signature.get("train_config", {}).get("contact_ic_normalization"),
+            "statistics_source": "training subset only for zscore",
+        },
         "ratio_note": (
             "air_budget_fraction refers only to the air-field training labels; "
             "contact labels, the given shock trajectory and boundary data are "

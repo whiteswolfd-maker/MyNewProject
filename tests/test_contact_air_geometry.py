@@ -82,7 +82,7 @@ def test_torch_pchip_derivative_matches_scipy_and_autograd():
         leaf = point.clone().requires_grad_(True)
         radius, speed = shock.position_and_derivative_torch(leaf)
         autograd = torch.autograd.grad(radius.sum(), leaf)[0]
-        assert float(autograd) == pytest.approx(float(speed), rel=1e-12)
+        assert float(autograd) == pytest.approx(float(speed.detach()), rel=1e-12)
 
 
 def test_contact_speed_contains_the_shock_speed_term():
