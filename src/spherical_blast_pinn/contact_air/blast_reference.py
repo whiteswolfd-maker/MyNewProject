@@ -24,18 +24,12 @@ must not be spliced onto this one.
 
 Kingery-Bulmash
 ---------------
-Incident pressure for a **spherical free-air burst** is implemented from the
-Kingery & Bulmash (1984) polynomial as reproduced in IATG 01.80:2015 Table 9:
-
-.. math::
-    U = K_0 + K_1 \log_{10} Z
-    \log_{10}(P/\mathrm{kPa}) = \sum_{n=0}^{8} C_n U^n
-
-with ``0.05 <= Z <= 40`` m/kg^(1/3).  The result is converted to MPa.
-
-Arrival time, positive-phase duration and impulse are still not implemented:
-their coefficient tables are separate and must not be inferred from the
-pressure fit.  Those functions raise :class:`ReferenceUnavailable`.
+Not implemented.  The KB polynomials (incident pressure, arrival time,
+positive-phase duration, impulse) need the full coefficient tables from
+UFC 3-340-02 / the original report.  No verified copy is present here, so the
+KB functions raise :class:`ReferenceUnavailable` instead of guessing.  The
+pressure range of a KB pressure fit must never be assumed to apply to its
+arrival-time or impulse fits, so a partial implementation is not provided.
 """
 from __future__ import annotations
 
@@ -61,33 +55,11 @@ HENRYCH_SOURCE = (
     "in this repository."
 )
 
-KB_RANGE = (0.05, 40.0)
-KB_UNITS = {"input": "Z in m/kg^(1/3)", "output": "MPa"}
-KB_STATUS = "iagt_01.80_table9"
-KB_SOURCE = (
-    "Kingery & Bulmash (1984), Airblast Parameters from TNT Spherical Air "
-    "Burst and Hemispherical Surface Burst, ARBRL-TR-02555; spherical "
-    "free-air incident-pressure polynomial as reproduced in IATG "
-    "01.80:2015 Table 9 (0.05 <= Z <= 40 m/kg^(1/3))."
-)
+KB_STATUS = "unavailable"
 KB_REASON = (
-    "Only the spherical free-air incident-pressure polynomial is implemented. "
-    "Arrival time, positive-phase duration and impulse use separate "
-    "coefficient tables that are not present in a verified form here; they "
-    "are not inferred from the pressure fit."
-)
-KB_K0 = -0.214362789151
-KB_K1 = 1.35034249993
-KB_COEFFS = (
-    2.611368669,
-    -1.69012801396,
-    0.00804973591951,
-    0.336743114941,
-    -0.00516226351334,
-    -0.0809228619858,
-    -0.00478507266747,
-    0.00793030472242,
-    0.0007684469735,
+    "Kingery-Bulmash coefficient tables (incident pressure, arrival time, "
+    "positive-phase duration, impulse) are not present in a verified form; "
+    "the relation is not guessed or replaced by another correlation."
 )
 
 
@@ -169,54 +141,8 @@ def henrych_reference(scaled_distance_m_kg13: float) -> ReferenceValue:
     )
 
 
-def kb_incident_overpressure_mpa(scaled_distance_m_kg13: float) -> float:
-    """Kingery-Bulmash spherical free-air incident overpressure in MPa.
-
-    Coefficients: IATG 01.80:2015 Table 9 (Kingery & Bulmash 1984).
-    Raises :class:`ReferenceRangeError` outside ``0.05 <= Z <= 40``.
-    """
-    z = float(scaled_distance_m_kg13)
-    if not math.isfinite(z):
-        raise ReferenceRangeError("scaled distance must be finite")
-    low, high = KB_RANGE
-    if not (low <= z <= high):
-        raise ReferenceRangeError(
-            f"scaled distance Z={z!r} is outside the Kingery-Bulmash "
-            f"spherical free-air range [{low!r}, {high!r}] m/kg^(1/3)"
-        )
-    u = KB_K0 + KB_K1 * math.log10(z)
-    log10_p_kpa = sum(c * u ** n for n, c in enumerate(KB_COEFFS))
-    return (10.0 ** log10_p_kpa) / 1000.0
-
-
-def kb_incident_overpressure_pa(scaled_distance_m_kg13: float) -> float:
-    return 1.0e6 * kb_incident_overpressure_mpa(scaled_distance_m_kg13)
-
-
-def kb_incident_overpressure(scaled_distance_m_kg13: float) -> float:
-    """Backward-compatible name; returns MPa."""
-    return kb_incident_overpressure_mpa(scaled_distance_m_kg13)
-
-
-def kb_reference(scaled_distance_m_kg13: float) -> ReferenceValue:
-    """Kingery-Bulmash incident value plus provenance."""
-    z = float(scaled_distance_m_kg13)
-    low, high = KB_RANGE
-    if not (low <= z <= high):
-        return ReferenceValue(
-            value=None, unit="MPa", status="not_comparable",
-            source=KB_SOURCE,
-            range_note=f"Z outside [{low}, {high}] m/kg^(1/3)",
-            reason="scaled distance outside the relation's stated range",
-        )
-    return ReferenceValue(
-        value=kb_incident_overpressure_mpa(z), unit="MPa",
-        status=KB_STATUS, source=KB_SOURCE,
-        range_note=(
-            "spherical free-air burst, incident pressure, "
-            f"{low} <= Z <= {high}"
-        ),
-    )
+def kb_incident_overpressure(scaled_distance_m_kg13: float) -> None:
+    raise ReferenceUnavailable(KB_REASON)
 
 
 def kb_arrival_time(scaled_distance_m_kg13: float) -> None:
@@ -233,13 +159,10 @@ def kb_positive_impulse(scaled_distance_m_kg13: float) -> None:
 
 __all__ = [
     "HENRYCH_RANGE", "HENRYCH_SOURCE", "HENRYCH_STATUS",
-    "HENRYCH_UNITS", "KB_RANGE", "KB_REASON", "KB_SOURCE", "KB_STATUS",
-    "KB_UNITS",
+    "HENRYCH_UNITS", "KB_REASON", "KB_STATUS",
     "ReferenceRangeError", "ReferenceUnavailable", "ReferenceValue",
     "charge_mass_kg", "henrych_incident_overpressure_mpa",
     "henrych_incident_overpressure_pa", "henrych_reference",
-    "kb_arrival_time", "kb_incident_overpressure",
-    "kb_incident_overpressure_mpa", "kb_incident_overpressure_pa",
-    "kb_positive_duration", "kb_positive_impulse", "kb_reference",
-    "scaled_distance",
+    "kb_arrival_time", "kb_incident_overpressure", "kb_positive_duration",
+    "kb_positive_impulse", "scaled_distance",
 ]

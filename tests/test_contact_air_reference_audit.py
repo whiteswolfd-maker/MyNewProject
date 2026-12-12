@@ -58,25 +58,9 @@ def test_henrych_is_incident_mpa_and_rejects_out_of_range():
         henrych_incident_overpressure_mpa(20.0)
 
 
-def test_kingery_bulmash_incident_pressure_uses_iagt_table9():
-    # IATG 01.80:2015 Table 9, spherical free-air burst.
-    assert kb_incident_overpressure(1.0) == pytest.approx(
-        0.9348613649117946, rel=1.0e-12
-    )
-    assert kb_incident_overpressure(0.12) == pytest.approx(
-        26.141988087953557, rel=1.0e-12
-    )
-    with pytest.raises(ReferenceRangeError):
-        kb_incident_overpressure(0.01)
-    with pytest.raises(ReferenceRangeError):
-        kb_incident_overpressure(50.0)
-
-
-def test_kingery_bulmash_time_and_impulse_are_not_guessed():
-    # Only the incident-pressure polynomial is implemented; the other
-    # parameters need separate coefficient tables and must not be inferred.
-    for function in (kb_arrival_time, kb_positive_duration,
-                     kb_positive_impulse):
+def test_kingery_bulmash_is_not_guessed():
+    for function in (kb_incident_overpressure, kb_arrival_time,
+                     kb_positive_duration, kb_positive_impulse):
         with pytest.raises(ReferenceUnavailable):
             function(1.0)
 
