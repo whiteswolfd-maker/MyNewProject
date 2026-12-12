@@ -266,8 +266,13 @@ class TrainConfig:
     pressure_data_loss: str = "linear"
     physics_terms: str = "full"
     joint_contact_physics: bool = False
+    joint_air_ic_source: str = "observations"
 
     def __post_init__(self) -> None:
+        if self.joint_air_ic_source not in ("observations", "precursor"):
+            raise TrainingError("joint_air_ic_source must be 'observations' or 'precursor'")
+        if self.joint_air_ic_source == "precursor" and self.training_mode != "joint":
+            raise TrainingError("joint_air_ic_source='precursor' requires joint training")
         if not isinstance(self.joint_contact_physics, bool):
             raise TrainingError("joint_contact_physics must be a boolean")
         if self.joint_contact_physics and self.training_mode != "joint":
@@ -601,6 +606,7 @@ class AlternatingTrainer:
                 streams=self.sampling_streams,
                 pde_time_range=pde_time_range,
                 contact_time_range=contact_time_range,
+                include_initial_observations=cfg.joint_air_ic_source == "observations",
             )
             if self.access_tracker is not None:
                 self.access_tracker.record_batch(case, batch)
@@ -1098,8 +1104,18 @@ class AlternatingTrainer:
                 right = right_loss(
                     net=self.air_net, batch=batch, case=case, scales=scales
                 )
+        air_ic = zero
+        if (
+            self.config.joint_air_ic_source == "precursor"
+            and not legacy_data_only and plan.air_ic
+        ):
+            if not batch.zeta_ic.numel():
+                raise TrainingError(
+                    f"{case.case_id}: precursor air IC requires n_ic >= 1 per case"
+                )
+            air_ic = air_ic_loss(self.air_net, batch, case, scales)
         flow = combine_air(
-            pde=pde, ic=zero, interface=interface, right=right, data=data,
+            pde=pde, ic=air_ic, interface=interface, right=right, data=data,
             lambda_pde=(0.0 if not use_pde else lambda_pde),
             lambda_data=(
                 1.0 if (legacy_data_only or plan.name == "data_only")
@@ -1191,6 +1207,8 @@ class AlternatingTrainer:
             "loop": self.loop,
             "training_mode": "joint",
             "joint_contact_physics": self.config.joint_contact_physics,
+            "joint_air_ic_source": self.config.joint_air_ic_source,
+            "air_ic_active": "ic" in flow_total.parts,
             "shared_pde": (
                 self.config.joint_contact_physics and self.term_plan.pde
                 and self.config.physics_terms != "data_only"
@@ -1727,6 +1745,11 @@ class AlternatingTrainer:
                 "validation frames would change"
             )
         saved_config = payload.get("config", {})
+        if saved_config.get("joint_air_ic_source", "observations") != self.config.joint_air_ic_source:
+            raise TrainingError(
+                f"{path}: checkpoint joint_air_ic_source differs from the current "
+                "objective. Start a fresh run or use the original configuration."
+            )
         if saved_config.get("joint_contact_physics", False) != self.config.joint_contact_physics:
             raise TrainingError(
                 f"{path}: checkpoint joint_contact_physics differs from the "

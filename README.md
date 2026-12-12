@@ -3,7 +3,9 @@
 单半径 R50 主配置 [r50_joint.yaml](configs/contact_air/r50_joint.yaml) 使用
 ContactNet 和 AirNet 联合训练。`training.joint_contact_physics: true` 使
 ContactNet 接收接触区间、独立位置初值和共享方程残差的梯度。两个网络只计算
-一次共享残差。新结果写入 `outputs/r50_joint_shared_pde_ic`，请勿混用旧结果。
+一次共享残差。主配置还启用 `training.joint_air_ic_source: precursor`，
+将前置模块给出的空气状态作为独立初值目标，按均匀近似处理。普通空气观测
+只使用初始时刻之后的数据。新结果写入 `outputs/r50_joint_dual_ic`。
 
 下文的默认网络和交替训练说明适用于原有对照配置。联合训练的网络结构、
 损失项、梯度传播与续训约定见[单半径设计第 5 至 9 节](docs/single_radius_r50_design.md)。

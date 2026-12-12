@@ -68,6 +68,7 @@ def test_initial_position_is_independent_of_interval_data_and_pde(tmp_path):
 def test_joint_data_only_has_no_physics(tmp_path, mode, physics):
     record = _joint(tmp_path, mode, physics_terms=physics).step()
     assert not record["shared_pde"]
+    assert not record["air_ic_active"] and "ic" not in record["air_parts"]
     assert "contact_ic" not in record["contact_parts"]
     assert "air.pde_points" not in record["counts"]
 
@@ -89,3 +90,59 @@ def test_joint_checkpoint_preserves_objective_and_rejects_mismatch(tmp_path):
     torch.save(legacy, path)
     with pytest.raises(TrainingError, match="joint_contact_physics"):
         resumed.load(path)
+
+
+def test_joint_air_ic_matches_precursor_and_only_updates_air(tmp_path):
+    trainer = _joint(tmp_path)
+    assert trainer.config.joint_air_ic_source == "precursor"
+    case, batch = trainer._batches()[0]
+    assert batch.t_data.numel() == trainer.config.n_data
+    assert torch.all(batch.t_data > case.t0)
+    assert torch.all(batch.t_ic == case.t0)
+    flow, _ = trainer._joint_terms(case, batch, lambda_pde=0.4, lambda_data=0.6)
+    # Same networks and same batch. Only the independent IC term changes.
+    trainer.config = replace(trainer.config, joint_air_ic_source="observations")
+    baseline, _ = trainer._joint_terms(case, batch, lambda_pde=0.4, lambda_data=0.6)
+    assert "ic" not in baseline.parts
+    assert flow.counts["ic"] == trainer.config.n_ic
+    fields = trainer.air_net(
+        batch.zeta_ic[:, None], batch.t_ic[:, None], trainer._scales[case.case_id],
+        time_input=case.time_input,
+    )
+    expected = sum(
+        ((pred / case.precursor[key] - 1) ** 2).mean()
+        for pred, key in ((fields.density, "rho_a_sep"), (fields.velocity, "u_a_sep"),
+                          (fields.pressure, "p_a_sep"))
+    )
+    delta = flow.total - baseline.total
+    assert delta.item() == pytest.approx(expected.item())
+    assert flow.parts["ic"] == pytest.approx(expected.item())
+    grad = _gradient(delta, trainer.air_net)
+    assert torch.isfinite(grad).all() and grad.count_nonzero() > 0
+    torch.testing.assert_close(grad, _gradient(expected, trainer.air_net))
+    assert _gradient(delta, trainer.contact_net).count_nonzero() == 0
+
+
+def test_air_ic_source_checkpoint_and_first_frame_sampling(tmp_path):
+    trainer = _joint(tmp_path)
+    record = trainer.step()
+    assert record["air_ic_active"] and record["air_parts"]["ic"] > 0
+    assert record["counts"]["air.ic"] == trainer.config.n_ic
+    old = _joint(tmp_path, joint_air_ic_source="observations")
+    case, batch = old._batches()[0]
+    assert batch.t_data.numel() == old.config.n_data + old.config.n_ic
+    assert (batch.t_data == case.t0).sum() >= old.config.n_ic
+    path = old.save(tmp_path / "legacy.pt")
+    payload = torch.load(path, weights_only=False)
+    del payload["config"]["joint_air_ic_source"]
+    torch.save(payload, path)
+    old.load(path)
+    with pytest.raises(TrainingError, match="joint_air_ic_source"):
+        trainer.load(path)
+
+
+def test_joint_air_ic_cannot_silently_disappear(tmp_path):
+    with pytest.raises(TrainingError, match="n_ic"):
+        _joint(tmp_path, n_ic=0).step()
+    with pytest.raises(TrainingError, match="joint_air_ic_source"):
+        _joint(tmp_path, joint_air_ic_source="invalid")

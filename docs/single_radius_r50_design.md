@@ -10,7 +10,7 @@
 R_c = R0 + (R_s - R0) * sigmoid(raw)
 联合训练：一次 backward，两个 Adam 同时 step
 接触网络的梯度来自区间监督、独立位置初值和共享 PDE 残差
-空气初值：用 t0 时刻的实测数据，不用均匀分离态
+空气初值由前置模块提供，按均匀近似单独计算损失
 没有 cap，没有 holdout，只训练单半径 R50
 ```
 
@@ -22,7 +22,7 @@ R_c = R0 + (R_s - R0) * sigmoid(raw)
 外激波 `R_s(t)` 和空气场 `(rho,u,p)`；用前置解给出 `t0, Rc0, R_sep` 和
 归一化尺度；用 ContactNet 预测 `R_c(t)`，用 AirNet 在移动坐标
 `ζ=(r-R_c)/(R_s-R_c)` 上预测空气场；用球对称 Euler 残差、接触界面条件、
-有限马赫 RH 激波条件、空气数据、接触区间数据和接触初值联合训练。`R_s(t)` 和 `D_s(t)`
+有限马赫 RH 激波条件、空气数据、接触区间数据及两个网络各自的初值联合训练。`R_s(t)` 和 `D_s(t)`
 始终是数据，不是网络输出。
 
 ---
@@ -462,6 +462,7 @@ L_total = L_flow + L_contact
 ```text
 L_flow = λ_pde * L_pde
        + λ_data * L_air_data
+       + L_air_ic
        + L_interface
        + L_RH
 ```
@@ -496,6 +497,21 @@ beta = 1.0
 等于 `total_loss`。可在 `contact_parts.contact_ic` 查看初值误差，在
 `shared_pde` 确认是否共享方程残差。`no_pde` 不计算方程残差，`data_only`
 不启用这两项物理约束。
+
+#### 空气初值来源
+
+单半径主配置设置 `training.joint_air_ic_source: precursor`。前置模块计算
+一组空气分离态标量。训练时沿用 `air_ic_loss` 的均匀近似，将这组数值作为
+初始时刻各内部采样位置的共同目标。前置模块没有逐点求解随位置变化的
+初始剖面。此近似和仿真首帧可能存在偏差。
+
+`L_air_ic` 是密度、速度和压力各自归一化均方误差之和，系数为 1。
+它只更新 AirNet，独立于空气观测项的权重和接触面位置初值。
+训练记录中的 `air_ic_active` 表示实际是否启用，`air_parts.ic` 记录数值，
+`counts["air.ic"]` 记录采样点数。`data_only` 禁用该损失。
+
+旧版联合训练配置省略该选项时使用 `observations`，将首帧观测并入数据项。
+不同初值来源的检查点不能混合续训。交替训练的行为保持原样。
 
 ### 7.2 权重 schedule
 
@@ -616,12 +632,9 @@ n_contact = 983
 
 - **PDE**：`t` 在 `[t0,t_end]` 均匀，`ζ` 在 `[1e-4, 1-1e-4]` 均匀；
 - **右边界**：只接受 `D_s>c_inf` 的时间，最多重抽 8 次；
-- **空气数据**：先均匀抽帧，再在帧内抽一个纯空气单元；共 512 个；
-- **t0 数据**：每步额外抽 64 个 `t=t0` 的观测，追加到空气数据；因此**每步**的
-  空气数据预算是 512 个全时段抽样点 + 64 个初始帧抽样点 = 576 个，不是整个
-  训练总共只有 576 个不同标签。6600 步会重新抽样，访问到的不同标签远多于
-  576 个。
-  这就是“初始条件”的来源：不是均匀分离态，而是第一帧实测剖面；
+- **空气数据**从 `t > t0` 的观测中先抽帧再抽单元，每步抽 512 点。
+- **空气初值**在 `t = t0` 采 64 个内部位置，单独计算理论初值损失。普通
+  空气观测池排除首帧，也不再额外追加首帧观测。接触标签和给定轨迹仍保留。
 - **接触**：983 个有效帧全部使用（`n_contact=983`），并强制包含窗口内第一帧。
 
 等权：每帧是采样单元，抽中的点和标签权重相同；没有 `τ` 单元权重，没有
@@ -649,7 +662,7 @@ validate_every : 0
 1. 采样一个 `CaseBatch`；
 2. ContactNet 在 PDE 时刻算 `R_c, R_c_dot`，保留两者的计算图并送入 PDE 几何；
 3. AirNet 在 `(ζ,t)` 上算场和 `t/ζ` 导数；
-4. 组装 `L_pde`、`L_interface`、`L_RH`、`L_air_data`，得到 `L_flow`；
+4. 组装 `L_pde`、`L_air_ic`、`L_interface`、`L_RH`、`L_air_data`，得到 `L_flow`；
 5. ContactNet 在接触标签时刻重新算 `R_c`，计算区间损失，并在初始时刻另算位置初值损失；
 6. `L_total = L_flow + L_contact`，一次 `backward()`；
 7. 检查两个网络都有有限梯度；
@@ -658,12 +671,11 @@ validate_every : 0
 因此：
 
 - PDE 残差同时更新 AirNet 与 ContactNet。
-- 空气数据、界面相容和右边界项只更新 AirNet。空气初始帧仍按观测处理。
+- 空气数据、界面相容和右边界项只更新 AirNet。独立空气初值项也只更新 AirNet。
 - 区间监督和接触位置初值只更新 ContactNet。
 
-新配置单独输出到 `outputs/r50_joint_shared_pde_ic`。未设置该开关的旧配置
-仍沿用原训练路径。恢复训练时会校验开关，旧版区间监督检查点不能接着用于
-本次新目标的训练。
+新配置单独输出到 `outputs/r50_joint_dual_ic`。恢复训练时会核对接触面
+物理约束开关和空气初值来源。请用与当前目标一致的检查点续训。
 
 训练分两段：
 
@@ -683,12 +695,12 @@ PYTHONPATH=src python -m spherical_blast_pinn.contact_air.cli train \
   --config configs/contact_air/r50_joint.yaml --cases all
 
 # 保存 3300 快照（trainer 只写 last.pt）
-cp outputs/r50_joint_shared_pde_ic/last.pt outputs/r50_joint_shared_pde_ic/last_3300.pt
+cp outputs/r50_joint_dual_ic/last.pt outputs/r50_joint_dual_ic/last_3300.pt
 
 # 第二段：3300 -> 6600；resume 的目标是绝对总轮数
 PYTHONPATH=src python -m spherical_blast_pinn.contact_air.cli train \
   --config configs/contact_air/r50_joint.yaml --cases all \
-  --resume outputs/r50_joint_shared_pde_ic/last_3300.pt --max-loops 6600
+  --resume outputs/r50_joint_dual_ic/last_3300.pt --max-loops 6600
 ```
 
 `training.loops: 3300` 是单次命令的绝对目标；第二段必须用 `--max-loops 6600`
@@ -877,7 +889,7 @@ outputs/empirical_comparison_r50/peak_overpressure_vs_Z.png
 | `models.py` | ContactNet、AirNet、JWL 闭合、`TimeInput` |
 | `mapping.py` | `ζ` 映射、三条球对称 Euler 残差 |
 | `losses.py` | PDE、界面、RH、空气数据、接触区间损失 |
-| `sampling.py` | 帧优先采样、t0 数据、右边界资格、接触标签 |
+| `sampling.py` | 帧优先采样、初值配点、右边界资格、接触标签 |
 | `trainer.py` | joint step、优化器、检查点、梯度检查 |
 | `cli.py` | `precheck/build-cache/train/predict/evaluate` |
 

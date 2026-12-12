@@ -156,6 +156,7 @@ def sample_case_batch(
     zeta_floor: float = 1.0e-4,
     pde_time_range: tuple[float, float] | None = None,
     contact_time_range: tuple[float, float] | None = None,
+    include_initial_observations: bool = True,
 ) -> CaseBatch:
     if torch is None:  # pragma: no cover
         raise RuntimeError("PyTorch is required")
@@ -243,15 +244,17 @@ def sample_case_batch(
         if right_parts else torch.zeros(0, dtype=torch.float64)
     )
 
+    # The observation sampler includes the lower endpoint. When t0 has an
+    # independent target, exclude it from both ordinary and extra draws.
+    data_start = t0 if include_initial_observations else math.nextafter(t0, t_end)
     data = case.observations.sample(
-        int(n_data), gen_data, t_min=t0, t_max=t_end
+        int(n_data), gen_data, t_min=data_start, t_max=t_end
     )
+    if not include_initial_observations and n_data > 0 and not data["count"]:
+        raise SamplingError(f"case {case.case_id!r}: no air observations after t0")
     data_rows = np.asarray(data["origin_index"], dtype=np.int64)
-    # The initial air state is the measured first frame, not a fabricated
-    # uniform ambient layer.  Reserve n_ic points at exactly t0 and append
-    # them to the air-data batch so the initial profile enters through the
-    # data term on every loop.
-    if int(n_ic) > 0:
+    # Preserve the original first-frame sampling for observation-based runs.
+    if include_initial_observations and int(n_ic) > 0:
         t0_data = case.observations.sample(
             int(n_ic), gen_data, t_min=t0, t_max=t0
         )

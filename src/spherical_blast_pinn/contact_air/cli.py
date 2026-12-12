@@ -449,6 +449,7 @@ def _train_config(
         ),
         "training_mode": str(training.get("training_mode", "alternating")),
         "joint_contact_physics": training.get("joint_contact_physics", False),
+        "joint_air_ic_source": training.get("joint_air_ic_source", "observations"),
         "pressure_data_loss": str(
             training.get("pressure_data_loss", "linear")
         ),
@@ -722,6 +723,7 @@ def command_train(args) -> int:
         "contact_point_scale": str(train_config.contact_point_scale),
         "training_mode": str(train_config.training_mode),
         "joint_contact_physics": train_config.joint_contact_physics,
+        "joint_air_ic_source": train_config.joint_air_ic_source,
         "physics_terms": str(train_config.physics_terms),
         "phase_weighting": "uniform",
         "n_schedule": int(train_config.n_schedule),
