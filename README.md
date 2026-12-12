@@ -1,16 +1,14 @@
 # 一维球对称 TNT 空气爆炸：ContactNet + AirNet PINN
 
-本仓库只有一个当前方案：直接消费一维球对称径向 ALE 数据，用共享的
-ContactNet 与 AirNet 交替训练。旧 ProductNet/FrontNet、旧三维球壳提取、
-旧平面黎曼启动、旧联合总损失训练器、旧 `R_b` 环境边界和固定 500 mm 规则均已
-删除，不在本仓库保留可执行副本。
+本仓库使用单半径 R50 的一维球对称径向 ALE 数据，用共享的 ContactNet 与
+AirNet 交替训练。
 
 所有内部物理量采用 SI：米、秒、kg/m³、m/s、Pa。压力一律为绝对压力；超压只在
 输出诊断时形成，不进入 EOS/PDE/RH。
 
 完整的设计说明（物理假设、几何、数据标签、网络、PDE、边界条件、损失、采样、
 验证和已知限制）见
-[docs/contact_air_model_design.md](docs/contact_air_model_design.md)。
+[docs/single_radius_r50_design.md](docs/single_radius_r50_design.md)。
 
 ---
 
@@ -138,59 +136,6 @@ PYTHONPATH=src python -m spherical_blast_pinn.contact_air.cli build-cache \
   --case r50_full --source outputs/fullframes/standard/r50_full.npz \
   --out outputs/fullframes/cache/r50_full.npz
 ```
-
-### LS-DYNA ASCII profile 导入（历史路径）
-
-`scripts/import_lsdyna_profiles_1d.py` 保留用于旧 `*DATABASE_PROFILE` ASCII
-数据，不是当前 d3plot 数据集的入口。它只读取 ASCII profile，不解析
-`d3plot`/`d3dump` 二进制槽位。
-
-- 压力、密度、径向速度分别来自 pressure、density、x-velocity profile；
-- 产物体积分数和空气质量分数必须来自两条**按 ALE 材料组**的体积分数请求：
-  `MMG=1`（TNT/产物）和 `MMG=2`（空气）。`MMG=-10`（多材料组列表）输出的是
-  指定组的体积平均，所有单元恒为 1，不能当作 `alpha_product`；
-- 单元边界取速度剖面中的真实节点坐标 `node[i]`、`node[i+1]`，不假设均匀网格；
-- 节点速度按相邻两节点平均到单元代表位置；长度、时间、密度、速度、压力统一
-  换算为 SI；
-- 体积分数不做归一化、填充，也不由密度/压力反推；`alpha_product +
-  alpha_air` 不在 `1 ± 1e-4` 内直接拒绝；若输入只有 `MMG=1` 的产物分数（例如
-  R150–R350 的 deck），用 `--alpha-air-pattern` 省略空气文件，读取器按
-  `1-alpha_product` 隐式空气并记录来源；
-- `.xy` 必须以 `endcurve` 结束；没有结束标记视为求解器尚未写完，整帧拒绝，
-  不能把截断文件当完整数据；
-- 所有导入帧的单元数、节点数必须一致；固定 ALE1D 网格还要求首末径向边界
-  一致，否则拒绝。移动网格必须显式传 `--allow-moving-mesh`；
-- profile 文件只按单元集顺序给值，不含 LS-DYNA 单元 ID；导入器不生成 ID，
-  由读取器生成并在 `generated_cell_id_frames` 中记录为 generated；
-- 剖面文件名只把输出时刻写到 3 位有效数字，文件和 `d3hsp` 中没有该
-  `*DATABASE_PROFILE` 写入的精确时刻。导入器把文件名时间写入 `frame_times`，
-  并在 `source["time_source"] = "profile_filename_3sigfig"` 记录这一限制；
-  不得把它宣称为精确求解器时刻；
-- **所有原始输出时刻都导入**：没有 dense 窗口、stride 或帧数上限。source 中
-  记录 `frame_selection_policy="all_frames"`、`raw_frame_count`、
-  `imported_frame_count`、`dropped_frame_count=0`、完整的
-  `raw_frame_keys`、首末原始时间以及 `raw_input_fingerprint`。
-- 旧的 `--dense-until-s`、`--frame-stride`、`--event-time-s`、
-  `--event-window-s` 已从正式数据路径删除；命令行仍传入这些选项会明确报错，
-  不会静默忽略。文件名 3 位有效数字的限制仍在，全帧导入不等于恢复未输出的
-  求解器内部步。
-- 物理有效性（接触区间、激波、事件对齐、域外点）在缓存和采样阶段处理，并
-  逐帧记录原因；不得把它们与“为省资源抽帧”混为一谈。
-
-示例：
-
-```bash
-PYTHONPATH=src python scripts/import_lsdyna_profiles_1d.py \
-  --source-dir G:/R50_R100_reference_v2/R50_full_alpha_profiles \
-  --case r50_full --radius-m 0.05 \
-  --alpha-product-pattern 'profile4_volume_fraction_x_time*.xy' \
-  --alpha-air-pattern 'profile5_volume_fraction_x_time*.xy' \
-  --out outputs/fullframes/standard/r50_full.npz
-```
-
-全帧数据与缓存的统一编排脚本（`prepare_fullframe_data.py`、
-`summarize_fullframe_data.py`）和旧参考数据审计已于 2026-11-23 从本项目中
-删除。既有的 `build-cache` 命令仍可直接使用。
 
 ## 3. 接触区间、激波与事件对齐
 
@@ -362,7 +307,7 @@ s_fE = s_E / T_star
   `pde_energy_normalised`）；它们只是同一 `pde_loss` 总和的三个分量，用于
   记录，不改变损失、采样或梯度，且不消耗训练随机数。历史记录保留原有未加权
   分项。
-- 多半径均衡采样；空气数据先抽帧再抽帧内点；接触标签用自己的时刻；只在有效
+- 算例间均衡采样；空气数据先抽帧再抽帧内点；接触标签用自己的时刻；只在有效
   轨迹段采样；先不加激波附近额外权重。
 - 缓存 schema **version 7**；检查点 **version 5**。旧格式（包括 version 4 的
   theta 权重检查点）明确拒绝并要求重建。
@@ -376,18 +321,8 @@ s_fE = s_E / T_star
 - 训练/验证/测试由配置中的显式 `role` 决定；没有固定半径禁令。`role: test`
   不能进入训练。验证有两个来源：训练算例末尾的连续帧组
   （`validation.holdout_fraction > 0`），以及配置中整例 `role: validation`
-  的算例（例如一条不重叠的半径带）。后者每 `validate_every` 步评分并可决定
-  `best.pt`，但绝不进入训练采样，且不能与训练算例共用 `case_id`。两者可同时
-  使用；要把验证完全交给半径带，就把 `holdout_fraction` 设为 0。
-
-### 参考数据与实现审计（已删除）
-
-旧的参考数据审计链路（`reference_audit_fullframes.yaml`、
-`audit_reference_data.py`、`prepare_fullframe_data.py`、
-`summarize_fullframe_data.py`、`check_similarity_progress.py`）已于
-2026-11-23 删除，因为它绑定 D:/550-1000 等已不再保留的数据。
-`contact_air/reference_audit.py` 中与路径无关的纯函数仍保留，由
-`tests/test_contact_air_reference_audit.py` 覆盖。
+  的算例。后者每 `validate_every` 步评分并可决定 `best.pt`，但绝不进入训练
+  采样，且不能与训练算例共用 `case_id`。两者可同时使用。
 
 ## 7. 命令
 
@@ -509,8 +444,8 @@ metric v3：算例等权 `macro_mse = sum(M_k)/K`、帧数加权
 `[b2,t_end]`，边界不重复。静态批次、Adam 试验、非有限值或检查点哈希变化任一
 失败都会让诊断命令返回非零；汇总也会在源诊断不完整时返回非零并加显著标记。
 修复版结果在 `outputs/fullframes/contact_training_diagnostics_fixed/`，旧目录
-`outputs/fullframes/contact_training_diagnostics/` 保留但不再作为精确覆盖率
-来源。报告由 `scripts/summarize_contact_training_diagnostics.py` 生成。
+`outputs/fullframes/contact_training_diagnostics/`（空目录）已于 2026-12-12 清理
+删除。报告由 `scripts/summarize_contact_training_diagnostics.py` 生成。
 
 配对 A/B 实验（`scripts/contact_fullcontact_pair.py`）从同一检查点、同一非接触
 批次和同一 AirNet 更新开始：A 使用正式随机接触标签，B 只用全部合法训练接触标签
@@ -533,18 +468,14 @@ SHA-256 前后校验。汇总脚本要求实验清单，核对预期文件/检�
 
 ## 8. 数据状态与未解决项
 
-- 当前保留 2 个真实 d3plot state 算例：R50 与 R100，每例 1002 个 state；
-  标准与缓存位于 `outputs/fullframes/standard|` 与 `outputs/fullframes/cache|`。
-  R150–R1000 的数据已于 2026-11-23 删除。
+- 当前使用 1 个真实 d3plot state 算例：R50，共 1002 个 state；标准与缓存位于
+  `outputs/fullframes/standard/r50_full.npz` 与
+  `outputs/fullframes/cache/r50_full.npz`。
 - 二进制 ALE1D 读取已实现（`scripts/import_lsdyna_d3plot_1d.py`），读取
   d3plot 第一个体积平均层；`BEAMIP=10` 的逐 ALE 组层不进入训练。
 - 接触阈值、激波 prominence/距离参数仍是配置值，尚未由独立实验确认。
 - 材料卡来自 R50 的 v4 deck（`G:/50-500/50/R50_d3plot_v4.k`），
-  `material_source_verified: true`；其余半径只改了输出块，使用同一材料卡。
-- 训练/验证按半径带划分的配置仍在，但 R550–R1000 数据已删除；最终模型为
-  单半径 R50，R100 作为零样本算例。
-- 旧的 `similarity_check_20261118_d3plot_*` 只读诊断已于 2026-11-23 删除；
-  旧 profile 数据和旧结果已删除。
+  `material_source_verified: true`。
 
 ## 9. 仓库布局
 
@@ -568,7 +499,7 @@ src/spherical_blast_pinn/
     experiment_cli.py   受控实验命令，注册在同一个 CLI
     testing.py     小型工程夹具默认值
   cli/contact_air.py   唯一 CLI 的转发入口
-configs/contact_air/experiments/  受控实验配置（R50/R50-gap/R100/smoke）
+configs/contact_air/experiments/  受控实验配置（R50/R50-gap/smoke）
 docs/contact_air_experiment_guide.md  中文实验运行说明
 scripts/make_synthetic_standard_1d.py   合成标准一维夹具生成器
 scripts/run_contact_air_experiment_pipeline.py  薄编排（只调用 CLI）
@@ -632,8 +563,7 @@ tests/             当前方案测试与端到端流水线
 - 固定验证评价点 8,192、测试评价点 16,384；训练/验证/测试互斥；
 - 标签限制不重算 `t_end`，不改变给定 `R_s` 或 PDE 采样范围；不使用
   `subset_frames` 构造训练池；
-- `configs/contact_air/experiments/r100_controlled.yaml` 是后续 R100 独立复现
-  入口，不进入 R50 主矩阵；gap 配置为 `r50_gap.yaml`。
+- gap 配置为 `r50_gap.yaml`。
 
 新增命令（都注册在同一个 `python -m spherical_blast_pinn.cli.contact_air`）：
 

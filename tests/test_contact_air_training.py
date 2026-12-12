@@ -234,12 +234,6 @@ def test_data_pde_schedule_moves_from_data_heavy_to_pde_heavy():
     assert pde100 == pytest.approx(0.7)
 
 
-def test_multi_radius_uses_one_shared_pair_of_networks(tmp_path):
-    trainer = _trainer(tmp_path)
-    assert len(trainer.cases) == 2
-    assert not hasattr(trainer, "models_by_case")
-
-
 _INIT_SCRIPT = """
 import hashlib
 from spherical_blast_pinn.contact_air.cli import _networks

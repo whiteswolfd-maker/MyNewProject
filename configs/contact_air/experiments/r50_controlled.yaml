@@ -7,8 +7,7 @@
 # evidence of autonomous shock prediction.
 #
 # Scope:
-#   - R50 only; no 50->100 mm transfer in this round.
-#   - R100 is reserved for a separate later retraining experiment.
+#   - Single-radius R50 only; no cross-radius transfer.
 #   - No new simulation case and no change to physics, materials, EOS or decks.
 #   - Only the air-field training-label budget changes in the main matrix.
 #     Contact labels, the given trajectory, initial/boundary conditions and the
@@ -20,8 +19,7 @@
 #   no_pde     : the same plus the interface term, minus the two PDE terms
 #   full       : the existing complete physical model
 #
-# This configuration is a NEW output root and never overwrites the historical
-# single-radius or full-frame runs.
+# This configuration uses its own output root.
 inherits: ../base.yaml
 
 contact_air:

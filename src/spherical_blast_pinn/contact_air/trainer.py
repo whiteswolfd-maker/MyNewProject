@@ -506,9 +506,9 @@ class AlternatingTrainer:
                 )
         if not train_cases:
             raise TrainingError("the frame split left no training frames")
-        # External validation cases (for example a disjoint radius band) are
-        # used only for scoring and best-model selection.  They are never
-        # sampled for training and never share an id with a training case.
+        # External validation cases are used only for scoring and best-model
+        # selection.  They are never sampled for training and never share an
+        # id with a training case.
         validation_cases.extend(external)
         self.cases = train_cases
         self.validation_cases = validation_cases

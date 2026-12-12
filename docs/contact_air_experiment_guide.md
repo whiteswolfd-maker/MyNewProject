@@ -25,27 +25,24 @@
 
 ## 2. 本轮实际数据状态
 
-审计命令写入 `outputs/contact_air_experiments/audit/data_audit.json`，同时审计
-R50/R100 的结果写入 `outputs/contact_air_experiments/audit/data_audit_r50_r100.json`。
+审计命令写入 `outputs/contact_air_experiments/audit/data_audit.json`。
 
-| 项目 | R50 | R100 |
-|---|---|---|
-| 缓存 | `outputs/fullframes/cache/r50_full.npz` | `outputs/fullframes/cache/r100_full.npz` |
-| 标准源 | `outputs/fullframes/standard/r50_full.npz` | `outputs/fullframes/standard/r100_full.npz` |
-| 原始/导入/丢帧 | 1002 / 1002 / 0 | 1002 / 1002 / 0 |
-| 缓存版本 | 7 | 7 |
-| 标准摘要与缓存记录 | 一致 | 一致 |
-| 单位/约定 | SI；`radial_r`；`radial_u`；绝对压力 | 同左 |
-| 接触帧 valid / 有 `R_s` 斜率可用 | 1002 / 994 | 1002 / 994 |
-| 激波有效帧/连续段 | 994 / 1 段 | 994 / 1 段 |
-| 空气观测行/帧 | 2,504,713 / 994 | 2,504,713 / 994 |
-| 逐字段有效 | rho/u/p 全部有效，缺失 0 | 同左 |
+| 项目 | R50 |
+|---|---|
+| 缓存 | `outputs/fullframes/cache/r50_full.npz` |
+| 标准源 | `outputs/fullframes/standard/r50_full.npz` |
+| 原始/导入/丢帧 | 1002 / 1002 / 0 |
+| 缓存版本 | 7 |
+| 标准摘要与缓存记录 | 一致 |
+| 单位/约定 | SI；`radial_r`；`radial_u`；绝对压力 |
+| 接触帧 valid / 有 `R_s` 斜率可用 | 1002 / 994 |
+| 激波有效帧/连续段 | 994 / 1 段 |
+| 空气观测行/帧 | 2,504,713 / 994 |
+| 逐字段有效 | rho/u/p 全部有效，缺失 0 |
 
 判断：现有 R50 全帧缓存可直接复用；缓存记录的 `standard_data_digest` 与当前
 标准文件重新计算的摘要一致，`raw_frame_count == imported_frame_count`，
-`dropped_frame_count = 0`，没有发现旧抽帧缓存混入。R100 同样审计通过，但本轮
-**不进入 R50 主实验**；`configs/contact_air/experiments/r100_controlled.yaml`
-只作为后续独立重新训练的入口。
+`dropped_frame_count = 0`。
 
 说明：
 
@@ -55,7 +52,8 @@ R50/R100 的结果写入 `outputs/contact_air_experiments/audit/data_audit_r50_r
 - 当前工作副本不是 git 仓库，无法核对审阅提交 `df5b78b...`。每个 manifest 和
   运行记录都会写入当前 `src/spherical_blast_pinn/**/*.py` 的内容哈希；在 git
   克隆中则记录 HEAD、分支、工作区修改和 diff 哈希。
-- 旧的 `_tmp_single_r50_*` 配置是历史实验（其中部分是 joint 训练）。本轮对照
+- 旧的 `_tmp_single_r50_*` 配置是历史实验（其中部分是 joint 训练），已于
+  2026-12-12 清理删除；其有效参数已内联到 `ideal_r50_no_r0.yaml`。本轮对照
   实验显式要求 `training_mode: alternating`，不会加载旧的 joint 或全标签权重。
 
 ---
@@ -180,9 +178,8 @@ air_budget_fraction=1.00     1,751,618 条（完整候选训练池）
 新增输出根目录：
 
 ```text
-outputs/contact_air_experiments/           # R50 主实验（新目录）
+outputs/contact_air_experiments/           # R50 主实验
 outputs/contact_air_experiments_gap/       # R50 连续缺失观测实验
-outputs/contact_air_experiments_r100/      # R100 后续独立复现
 outputs/contact_air_experiments_smoke/     # 小网络工程 smoke
 outputs/contact_air_experiments_gap_smoke/ # gap 工程 smoke
 outputs/contact_air_experiments_cellscale/evaluations/fixed_budget/
@@ -244,14 +241,6 @@ $env:PYTHONPATH = "src"
 
 成功标志：退出码 0；JSON 顶层 `"ok": true`；`problems` 为空。
 输出：`outputs/contact_air_experiments/audit/data_audit.json`。
-
-同时审计 R100（只读；不会混入 R50）：
-
-```powershell
-& $PY -m spherical_blast_pinn.cli.contact_air audit-data `
-  --config configs/contact_air/split_train_r50_500_fullframes.yaml `
-  --output outputs/contact_air_experiments/audit/data_audit_r50_r100.json
-```
 
 ### 6.2 生成固定 split manifest 与三档标签池
 
@@ -573,22 +562,7 @@ validation → best.pt → test evaluation → summary 的工程流程。**smoke
 
 ---
 
-## 9. R100 后续独立复现（不在本轮主矩阵）
-
-```powershell
-& $PY -m spherical_blast_pinn.cli.contact_air build-split `
-  --config configs/contact_air/experiments/r100_controlled.yaml
-& $PY -m spherical_blast_pinn.cli.contact_air plan-experiments `
-  --config configs/contact_air/experiments/r100_controlled.yaml
-```
-
-R100 使用独立输出根目录 `outputs/contact_air_experiments_r100`，不与 R50 共用
-manifest 或计划。正式训练命令与 R50 相同，只是 `--config` 换成
-`r100_controlled.yaml`；本轮未执行。
-
----
-
-## 10. 解释与报告规则
+## 9. 解释与报告规则
 
 1. 所有结果都在“给定 `R_s(t)`、`dR_s/dt`”条件下解释；`R_s/D_s` 共同给定。
 2. 分别报告空气训练标签、接触训练标签和外部轨迹数量；1% 仅指空气标签。
@@ -628,16 +602,16 @@ manifest 或计划。正式训练命令与 R50 相同，只是 `--config` 换成
 
 ---
 
-## 11. 当前已运行与待运行
+## 10. 当前已运行与待运行
 
 已实际运行（工程验证）：
 
-- 真实 R50/R100 数据审计；
-- R50、R50-gap、R100、R50-smoke split manifest 生成与 `check-split`；
+- 真实 R50 数据审计；
+- R50、R50-gap、R50-smoke split manifest 生成与 `check-split`；
 - 真实数据上的 R50 smoke：9 个 `supervised/no_pde/full × 1%/10%/100%` 2-loop
   run、固定测试评价、汇总；
 - 真实数据上的 gap smoke：2-loop supervised run 与 gap-test 评价；
-- 全量测试套件（当前 319 passed）与新进程 CLI 链路；新增测试覆盖缺口验证排除、
+- 全量测试套件（当前 309 passed）与新进程 CLI 链路；新增测试覆盖缺口验证排除、
   完全覆盖选模、报告身份/checkpoint/split/固定评价点核验、完成状态健康检查、
   计划 target_loops 与身份/metadata/检查点内部轮数核对、损坏检查点拒绝、
   检查点内容 SHA-256 变化后旧报告拒绝，以及 gap 报告缺失/错配拒绝。
@@ -651,7 +625,6 @@ manifest 或计划。正式训练命令与 R50 相同，只是 `--config` 换成
 
 - R50 正式 27 次（pilot 2 次 + batch1 18 次 + batch2 9 次）；
 - R50 gap 正式 9 次；
-- R100 独立正式实验；
 - 正式验证/测试评价与最终汇总。
 
 这些命令都在上面给出；正式训练前先确认 `check-split` 的 `"ok": true`。

@@ -198,11 +198,11 @@ class ContactNet(nn.Module):
         self.time_input_mode = _validate_time_input_mode(time_input_mode)
         self.similarity_input_divisor = _validate_divisor(similarity_input_divisor)
         if contact_output not in (
-            "sigmoid_rs", "softplus_shift", "softplus_scaled", "bounded_rs"
+            "sigmoid_rs", "softplus_shift", "bounded_rs"
         ):
             raise ModelError(
-                "contact_output must be 'sigmoid_rs', 'softplus_shift', "
-                "'softplus_scaled' or 'bounded_rs'"
+                "contact_output must be 'sigmoid_rs', 'softplus_shift' "
+                "or 'bounded_rs'"
             )
         if time_features not in ("linear", "log1p", "sqrt", "chebyshev"):
             raise ModelError(
@@ -336,7 +336,7 @@ class ContactNet(nn.Module):
             # it is scaled by R0 before adding to the physical lower bound.
             radius = r0_in * (1.0 + F.softplus(raw))
             speed = r0_in * s * raw_t
-        elif self.contact_output == "bounded_rs":
+        else:
             # Lower-bounded and upper-bounded moving-domain form:
             #   R0 < R_c < R_s, no hard cap and no zero-gradient branch.
             # The paper's charge-radius lower bound is retained; the upper
@@ -344,11 +344,6 @@ class ContactNet(nn.Module):
             # ends at R_s.
             radius = r0_in + (rs_in - r0_in) * s
             speed = ds_in * s + (rs_in - r0_in) * s * (1.0 - s) * raw_t
-        else:
-            # Scale-aware variant for multi-radius extrapolation; the output
-            # form is the same as softplus_shift.
-            radius = r0_in * (1.0 + F.softplus(raw))
-            speed = r0_in * s * raw_t
         V = closure.V_sep * (radius / closure.R_sep) ** 3
         pressure = closure.pressure(V)
         if not bool(torch.isfinite(radius).all() and torch.isfinite(speed).all()):
@@ -369,7 +364,6 @@ class ContactNet(nn.Module):
             "geometry": {
                 "sigmoid_rs": "R_c = R_s(t) * sigmoid(raw)",
                 "softplus_shift": "R_c = R0 * (1 + softplus(raw))",
-                "softplus_scaled": "R_c = R0 * (1 + softplus(raw))",
                 "bounded_rs": "R_c = R0 + (R_s(t)-R0)*sigmoid(raw)",
             }[self.contact_output],
             "contact_output": self.contact_output,

@@ -1,10 +1,7 @@
 # 单半径 R50：ContactNet + AirNet 完整设计（从头到尾）
 
-本文记录当前实际跑通的**单半径**方案：只用 R50 数据训练。R100 零样本指用
-R50 训练的网络，在给定 R100 激波轨迹及相关元数据的条件下做不重训、不微调的
-跨半径预测；预测入口不读取 R100 内部空气场和接触区间标签。
-对应代码在 `src/spherical_blast_pinn/contact_air/`，最终检查点在
-`outputs/single_r50_bounded_cheb_logp_6600/last.pt`。
+本文记录当前实际跑通的**单半径 R50** 方案：只用 R50 数据训练。
+对应代码在 `src/spherical_blast_pinn/contact_air/`。
 
 这不是旧的交替训练版本。当前版本的关键约定是：
 
@@ -14,7 +11,7 @@ R_c = R0 + (R_s - R0) * sigmoid(raw)
 联合训练：一次 backward，两个 Adam 同时 step
 接触损失：区间 ReLU，按 R0 归一化
 空气初值：用 t0 时刻的实测数据，不用均匀分离态
-没有 cap，没有 holdout，没有多半径
+没有 cap，没有 holdout，只训练单半径 R50
 ```
 
 ---
@@ -35,10 +32,9 @@ R_c = R0 + (R_s - R0) * sigmoid(raw)
 ### 1.1 LS-DYNA 算例
 
 - 一维球对称 ALE1D，TNT 在空气中爆炸。
-- 保留 2 个几何相似算例：R50 与 R100（装药半径 0.05、0.1 m）。
-  R150–R1000 及其数据已于 2026-11-23 删除，本文中的 20 例为历史设计。
-- 每个算例 50,000 个 ALE 单元，外边界 100 R0；R50 外边界 5 m，单元宽
-  `Δr = R0/500 = 1.0e-4 m`；R100 单元宽 `2.0e-4 m`。
+- 使用 R50 算例（装药半径 0.05 m）。
+- 50,000 个 ALE 单元，外边界 100 R0（5 m），单元宽
+  `Δr = R0/500 = 1.0e-4 m`。
 - 本轮数据使用二阶格式 `METH=2`（strict van Leer）和时间步安全系数
   `TSSFAC=0.2`，用于消除旧数据在接触面附近的数值抹平。
 - 材料卡来自 `G:/50-500/50/R50_meth2_tssfac02.k`，`material_source_verified=true`；
@@ -272,8 +268,7 @@ contact frames in [t0,t_end] : 983
 air observations             : 2,504,713
 ```
 
-没有验证集，没有 holdout。983 帧全部用于训练；这是单半径过拟合/可行性实验，
-不是泛化实验。泛化由后面的 R100 零样本测试单独检查。
+没有验证集，没有 holdout。983 帧全部用于训练；这是单半径可行性实验。
 
 ---
 
@@ -775,7 +770,6 @@ W = (4/3) pi R0^3 rho_TNT
 ```
 
 R50：`W=0.853466 kg`，`W^(1/3)=0.948554`，`Z=0.1207–1.3376`。
-R100：`W=6.827728 kg`，`W^(1/3)=1.897108`，几何缩放后 Z 范围相同。
 
 Henrych (1979)，MPa：
 
@@ -801,11 +795,11 @@ ALE 峰值取激波后 5 个纯空气单元内的最大压力；模型取 `ζ=1`
 
 结果：
 
-| 对比 | R50 | R100 零样本 |
-|---|---:|---:|
-| PINN vs ALE 数据 | 13.82% | 13.51% |
-| ALE 数据 vs Henrych | 18.38% | 18.38% |
-| ALE 数据 vs Kinney–Graham | 34.21% | 34.21% |
+| 对比 | R50 |
+|---|---:|
+| PINN vs ALE 数据 | 13.82% |
+| ALE 数据 vs Henrych | 18.38% |
+| ALE 数据 vs Kinney–Graham | 34.21% |
 
 结论：模型与数据的差距（约 14%）小于数据与经验公式的差距（18%/34%）。
 也就是说，当前主要的“模型 vs 公式”差异来自 ALE 数据本身与经验公式的差异，
@@ -815,95 +809,30 @@ ALE 峰值取激波后 5 个纯空气单元内的最大压力；模型取 `ζ=1`
 
 ```text
 outputs/empirical_comparison_r50/peak_overpressure_vs_Z.png
-outputs/empirical_comparison_r100_zero_shot/peak_overpressure_vs_Z.png
 ```
 
 ---
 
-## 13. R100 零样本测试与“等比例采样”
-
-R100 用同一个 R50 checkpoint，不重训、不微调；预测只给定 R100 激波轨迹和
-元数据，不读取 R100 内部空气场和接触区间标签：
-
-```text
-contact mean violation = 0.017533 over R_sep
-                       = 18.67 cell
-coverage               = 0.71% (7/983)
-rho_rmse               = 0.02554
-u_rmse                 = 0.00309
-p_rmse                 = 0.00132
-```
-
-分 τ 区间的接触误差（单位 cell）：
-
-```text
-τ 0.00–0.05   +0.17
-τ 0.05–0.10   +3.08
-τ 0.10–0.20   +7.08
-τ 0.20–0.40   +10.00
-τ 0.40–0.60   +21.75
-τ 0.60–0.80   +27.99
-τ 0.80–1.00   +30.76
-```
-
-误差全为正，且随 τ 增大。`bounded_rs` 把 `s` 的偏差按 `R_s - R0` 放大：
-
-```text
-R_c = R0 + (R_s - R0) * s
-```
-
-网络对 `R0` 的输入是原始米制。训练只见过 `R0=0.05`，R100 输入 `R0=0.10`。
-同一个 τ 下，网络输出的 `s` 有约 `+0.0021 ~ +0.0028` 的正偏差；R100 的
-`R_s-R0` 晚期约 2.4 m，于是
-
-```text
-0.0025 * 2.4 / 2e-4 ≈ 30 cell
-```
-
-量级上与晚期 28–31 cell 的误差一致。
-
-所以：
-
-- 如果“等比例采样”指**时间采样**：时间已经是 `τ∈[0,1]`，不是问题；
-- 如果指**多半径按相同权重采样训练**：这会帮助网络学到 `R0` 依赖，但它不是
-  零样本失败的唯一原因，因为 R100 根本没进训练；
-- **`R0` 输入没有无量纲化**：小 `s` 偏差被 R100 的大半径放大。
-
-最干净的修法是：
-
-```text
-把输入 R0 改成 R0/R_sep（或 R0/R_s(t)）
-```
-
-R50 和 R100 的 `R0/R_sep` 都是 `0.4695`，网络看到的输入完全一致，`s(τ)`
-可以直接迁移；然后重训 R50，再零样本跑 R100。多半径等比例采样是另一条路线，
-用于让网络显式学习半径依赖。
-
----
-
-## 14. 已知限制
+## 13. 已知限制
 
 1. 接触标签只有 0 或 1 个单元宽；`alpha=0.5` 界面不是标签，区间中点也不是。
-2. 单半径训练没有泛化验证；R100 零样本是分布外测试。
-3. `R0` 原始米制输入是跨半径迁移的主要障碍。
-4. 早期接触误差受帧相位影响大；单帧离群可达 20 cell。
-5. 压力数据用 log 损失是为了避免压力塌缩；它改变了损失的数值形状，但没有
+2. 早期接触误差受帧相位影响大；单帧离群可达 20 cell。
+3. 压力数据用 log 损失是为了避免压力塌缩；它改变了损失的数值形状，但没有
    改变压力正性约束。
-6. 激波 `R_s` 和 `D_s` 是数据，不是网络预测；模型是“给定实测激波轨迹求
+4. 激波 `R_s` 和 `D_s` 是数据，不是网络预测；模型是“给定实测激波轨迹求
    空气场和接触面”，不是自主激波预报。
-7. `epsilon` 的 200、接触阈值 0.95、激波 prominence 8 都是配置选择，不是
+5. `epsilon` 的 200、接触阈值 0.95、激波 prominence 8 都是配置选择，不是
    独立实验验证常数。
-8. 产物区用均匀状态 + JWL 等熵线闭合，不解析产物区的粘性、热传导、混合和
+6. 产物区用均匀状态 + JWL 等熵线闭合，不解析产物区的粘性、热传导、混合和
    内部激波；真实膨胀存在熵增。
-9. **joint 模式是单向耦合**：`_joint_terms` 在进入 PDE/界面/RH 前 detach 了
+7. **joint 模式是单向耦合**：`_joint_terms` 在进入 PDE/界面/RH 前 detach 了
    ContactNet 几何，ContactNet 只受接触标签监督；AirNet 才受物理损失监督。
    “两个网络一起 backward”不等于物理损失会修正接触面。交替模式的 ContactNet
-   阶段会用到 PDE/界面，但当前最终配置是 joint，论文不能宣称物理约束帮助
-   接触面外推。
+   阶段会用到 PDE/界面；论文不能宣称物理约束帮助接触面。
 
 ---
 
-## 15. 代码地图与命令
+## 14. 代码地图与命令
 
 | 模块 | 职责 |
 |---|---|
@@ -918,44 +847,9 @@ R50 和 R100 的 `R0/R_sep` 都是 `0.4695`，网络看到的输入完全一致�
 | `trainer.py` | joint step、优化器、检查点、梯度检查 |
 | `cli.py` | `precheck/build-cache/train/predict/evaluate` |
 
-关键配置链：
-
-```text
-_tmp_train_50_500_meth2.yaml
-  -> _tmp_single_r50_paper_joint.yaml
-    -> _tmp_single_r50_bounded_wide.yaml
-      -> _tmp_single_r50_bounded_cheb.yaml
-        -> _tmp_single_r50_bounded_cheb_air64.yaml
-          -> _tmp_single_r50_bounded_cheb_logp.yaml
-```
-
-最终训练：
+当前保留的自包含配置：
 
 ```bash
 PYTHONPATH=src python -m spherical_blast_pinn.contact_air.cli train \
-  --config configs/contact_air/_tmp_single_r50_bounded_cheb_logp.yaml
-```
-
-从 3300 续到 6600：
-
-```bash
-PYTHONPATH=src python -m spherical_blast_pinn.contact_air.cli train \
-  --config configs/contact_air/_tmp_single_r50_bounded_cheb_logp.yaml \
-  --resume outputs/single_r50_bounded_cheb_logp/last_3300.pt
-```
-
-预测与评估：
-
-```bash
-PYTHONPATH=src python -m spherical_blast_pinn.contact_air.cli predict \
-  --config configs/contact_air/_tmp_single_r50_bounded_cheb_logp.yaml \
-  --checkpoint outputs/single_r50_bounded_cheb_logp_6600/last.pt \
-  --case r50_full --output outputs/single_r50_bounded_cheb_logp_6600/pred_r50_full.npz \
-  --n-times 983 --n-zeta 64
-
-PYTHONPATH=src python -m spherical_blast_pinn.contact_air.cli evaluate \
-  --config configs/contact_air/_tmp_single_r50_bounded_cheb_logp.yaml \
-  --case r50_full \
-  --prediction outputs/single_r50_bounded_cheb_logp_6600/pred_r50_full.npz \
-  --output outputs/single_r50_bounded_cheb_logp_6600/eval_r50_full.json
+  --config configs/contact_air/ideal_r50_no_r0.yaml
 ```
