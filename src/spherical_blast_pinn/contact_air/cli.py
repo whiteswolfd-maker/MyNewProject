@@ -391,6 +391,7 @@ def _networks(section: Mapping[str, Any]):
         chebyshev_degree=contact_chebyshev_degree,
     )
     air = AirNet(
+        field_normalization=str(air_section.get("field_normalization", "physical")),
         width=int(air_section.get("width", 32)),
         depth=int(air_section.get("depth", 10)),
         dtype=dtype, device="cpu",
@@ -738,6 +739,7 @@ def command_train(args) -> int:
         "n_schedule": int(train_config.n_schedule),
         "seed": int(train_config.seed),
         "time_statistics": trainer.time_statistics,
+        "field_statistics": trainer.field_statistics,
         "time_input": str(section.get("networks", {}).get("time_input", "legacy")),
         "similarity_input_divisor": float(
             section.get("networks", {}).get("similarity_input_divisor", 64.0)
@@ -789,6 +791,10 @@ def _load_checkpoint(path: Path, contact: ContactNet, air: AirNet) -> dict[str, 
                 f"{path}: {key} model convention/architecture metadata does not "
                 "match the configured network"
             )
+    if air.field_normalization == "zscore" and not air.valid_field_stats(
+        payload["air_net"]["field_stats"]
+    ):
+        raise CommandError(f"{path}: invalid training field statistics")
     if contact.time_input_mode == "zscore":
         stats = payload["contact_net"]["time_stats"]
         if (not torch.isfinite(stats).all() or stats[1] <= 0

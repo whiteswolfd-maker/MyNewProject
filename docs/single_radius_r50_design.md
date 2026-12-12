@@ -20,7 +20,7 @@ R_c = R0 + (R_s - R0) * sigmoid(raw)
 
 用 LS-DYNA ALE1D 的 R50 球对称算例，提取接触面区间 `[R_c,low, R_c,up]`、
 外激波 `R_s(t)` 和空气场 `(rho,u,p)`；用前置解给出 `t0, Rc0, R_sep` 和
-归一化尺度；用 ContactNet 预测 `R_c(t)`，用 AirNet 在移动坐标
+物理残差参考尺度，流场统计量来自训练观测。用 ContactNet 预测 `R_c(t)`，用 AirNet 在移动坐标
 `ζ=(r-R_c)/(R_s-R_c)` 上预测空气场；用球对称 Euler 残差、接触界面条件、
 有限马赫 RH 激波条件、空气数据、接触区间数据及两个网络各自的初值联合训练。`R_s(t)` 和 `D_s(t)`
 始终是数据，不是网络输出。
@@ -238,7 +238,7 @@ Rs0         = 0.1097014411 m
 数据在 `t0` 的激波半径是 `R_s(t0)=0.11445 m`，与理论 `Rs0` 不完全相同；
 这个差异只报告，不强行抹平。
 
-### 2.4 归一化尺度
+### 2.4 物理参考尺度
 
 ```text
 rho_scale    = rho_a_sep      = 7.35 kg/m^3
@@ -249,7 +249,7 @@ length_scale = R_sep          = 0.1065062535 m
 time_scale   = R_sep/u_a_sep  = 1.5300878162e-5 s
 ```
 
-这些尺度用于网络输出缩放、PDE 残差归一化和误差报告。
+这些尺度用于物理约束和误差报告。主配置的流场输出使用第 5.2 节的训练统计量。
 
 ---
 
@@ -375,16 +375,38 @@ MLP: 1*100+100 + 5*(100*100+100) + 100+1 = 50,801
 - 10 个隐藏层 × 64 神经元，`tanh`，`float64`；
 - 三个输出头：`rho_raw, u_raw, p_raw`。
 
-输出：
+主配置使用 `networks.air.field_normalization: zscore`，按水下论文式（3.14）
+对密度、速度、压力分别标准化。对每个变量 q，定义
 
 ```text
-rho = rho_scale * softplus(rho_raw)
-u   = u_scale   * u_raw
-p   = p_scale   * softplus(p_raw)
-e   = p / ((gamma_a - 1) * rho)
+q* = (q - μ_q) / σ_q
+q  = μ_q + σ_q q*
 ```
 
-`softplus` 保证密度和压力为正；速度不约束符号。
+每个变量只统计当前训练池中有效的观测点，每点等权，使用总体标准差
+（`ddof=0`）。训练池已经过划分和标签比例或缺测区间筛选。当前初值来自
+前置模块，因此不纳入首帧观测。统计量在训练开始前确定，不随模型预测的
+域内点、采样批次或训练轮次变化。不同标签比例独立统计。
+若某个变量缺少足够的有效观测或标准差为零，训练会明确报错。
+
+本项目保留密度和压力的正值约束。在标准化坐标中，正物理值对应
+`q* > -μ_q / σ_q`，允许低于均值的负标准分。令 `a = μ_q / σ_q`，
+按以下方式处理各输出头。
+
+```text
+q* = softplus(raw + inverse_softplus(a)) - a     (q = rho, p)
+u* = u_raw
+e  = p / ((gamma_a - 1) * rho)
+```
+
+原始输出为零时还原为训练均值。代码合并了密度和压力反变换中相互抵消的
+均值项。两条计算路径使用相同的反标准化，物理约束使用恢复单位后的变量。
+此处的正值约束和训练池统计规则是本项目的实现选择。
+
+`run_metadata.json` 的 `field_statistics` 记录每个变量的均值、标准差和有效点数。
+这些数量覆盖用于统计的训练池，`label_access.json` 的访问计数仅指训练批次采样。
+AirNet 将统计量存入检查点的 `field_stats`。验证、测试、预测复用训练统计量，
+续训会核对训练池统计量。旧版物理尺度输出的检查点不能直接用于本配置。
 
 参数量：
 
@@ -599,10 +621,12 @@ L_RH = mean(((rho_air - rho_rh)/rho_scale)^2)
 损失：
 
 ```text
-rho: mean_valid(((rho-rho_data)/rho_scale)^2)
-u:   mean_valid(((u-u_data)/u_scale)^2)
+rho: mean_valid(((rho-rho_data)/σ_rho)^2)
+u:   mean_valid(((u-u_data)/σ_u)^2)
 p:   mean_valid((ln(max(p,1 Pa)) - ln(max(p_data,p_amb)))^2)
 ```
+
+预测值与观测值采用相同的标准化，二者相减时均值抵消。压力观测项仍使用还原到物理单位后的对数差。
 
 旧版训练曾出现晚期压力预测明显偏低但归一化线性损失仍很小的现象。
 当固定压力尺度远大于观测值时，同样的相对误差在小数值样本上贡献很小。
@@ -676,7 +700,7 @@ validate_every : 100
 3. 接触分支对空气量及其导数截断梯度，用接触损失反传。
 4. 检查两侧梯度后更新两个 Adam 优化器。
 
-新结果写入 `outputs/r50_joint_zscore`。每 100 轮使用固定验证集评价；
+新结果写入 `outputs/r50_joint_field_zscore`。每 100 轮使用固定验证集评价；
 仅当满足覆盖率要求且分数改进时保存 `best.pt`。`last.pt` 用于续训。
 恢复时核对划分清单、训练配置、数据及检查点身份，旧版全数据训练
 的权重不能用于这组独立评价。使用 30 维时间特征的检查点与当前输入层不兼容。
@@ -699,12 +723,12 @@ PYTHONPATH=src python -m spherical_blast_pinn.contact_air.cli train \
   --config configs/contact_air/r50_joint.yaml --cases all
 
 # 保存 3300 快照（保留该阶段末尾状态）
-cp outputs/r50_joint_zscore/last.pt outputs/r50_joint_zscore/last_3300.pt
+cp outputs/r50_joint_field_zscore/last.pt outputs/r50_joint_field_zscore/last_3300.pt
 
 # 第二段：3300 -> 6600；resume 的目标是绝对总轮数
 PYTHONPATH=src python -m spherical_blast_pinn.contact_air.cli train \
   --config configs/contact_air/r50_joint.yaml --cases all \
-  --resume outputs/r50_joint_zscore/last_3300.pt --max-loops 6600
+  --resume outputs/r50_joint_field_zscore/last_3300.pt --max-loops 6600
 ```
 
 `training.loops` 记录总计划 6600 轮。`first_stage_loops` 设置首次暂停位置，

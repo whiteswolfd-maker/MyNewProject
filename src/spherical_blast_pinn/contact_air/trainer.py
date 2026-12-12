@@ -228,6 +228,29 @@ def _training_time_statistics(cases: Sequence[CaseData]) -> dict[str, float | in
     return {"mean_s": mean, "std_s": std, "n_frames": int(times.size), "ddof": 0}
 
 
+def _training_field_statistics(
+    cases: Sequence[CaseData], *, include_initial: bool,
+) -> dict[str, dict[str, float | int]]:
+    """Fit each channel on valid training rows after budget and gap filtering."""
+    result = {}
+    for key, attr in (("rho", "density"), ("u", "velocity"), ("p", "pressure")):
+        parts = []
+        for case in cases:
+            obs = case.observations
+            start = case.t0 if include_initial else math.nextafter(case.t0, case.t_end)
+            mask = (obs.time >= start) & (obs.time <= case.t_end)
+            mask &= getattr(obs, "valid_" + attr)
+            parts.append(np.asarray(getattr(obs, attr)[mask], dtype=np.float64))
+        values = np.concatenate(parts)
+        if values.size < 2 or not np.isfinite(values).all():
+            raise TrainingError(f"zscore requires finite valid training labels for {key} (n >= 2)")
+        mean, std = float(values.mean()), float(values.std(ddof=0))
+        if not math.isfinite(std) or std <= 0 or values.min() == values.max():
+            raise TrainingError(f"zscore requires positive training standard deviation for {key}")
+        result[key] = {"mean": mean, "std": std, "n": int(values.size), "ddof": 0}
+    return result
+
+
 def _theta_coverage(case: CaseData, times: torch.Tensor) -> dict[str, Any]:
     """Similarity-stage coverage of a sampled time set (reported only)."""
     values = times.detach().cpu().numpy().reshape(-1)
@@ -553,6 +576,18 @@ class AlternatingTrainer:
             self.time_statistics = stats
             for net in (contact_net, air_net):
                 net.time_stats.copy_(net.time_stats.new_tensor([stats["mean_s"], stats["std_s"]]))
+        self.field_statistics = None
+        if air_net.field_normalization == "zscore":
+            fields = _training_field_statistics(
+                train_cases, include_initial=config.joint_air_ic_source == "observations",
+            )
+            stats_tensor = air_net.field_stats.new_tensor([
+                [fields[key]["mean"], fields[key]["std"]] for key in ("rho", "u", "p")
+            ])
+            if not air_net.valid_field_stats(stats_tensor):
+                raise TrainingError("invalid training field statistics for zscore")
+            air_net.field_stats.copy_(stats_tensor)
+            self.field_statistics = fields
         self.cases = train_cases
         self.validation_cases = validation_cases
         self.contact_net = contact_net
@@ -1892,6 +1927,10 @@ class AlternatingTrainer:
                 )
         self._check_state_dict(self.contact_net, payload["contact_net"], "contact_net")
         self._check_state_dict(self.air_net, payload["air_net"], "air_net")
+        if self.field_statistics is not None and not torch.equal(
+            payload["air_net"]["field_stats"].cpu(), self.air_net.field_stats.cpu()
+        ):
+            raise TrainingError(f"{path}: training field statistics mismatch")
         if self.time_statistics is not None:
             for key, net in (("contact_net", self.contact_net), ("air_net", self.air_net)):
                 if not torch.equal(payload[key]["time_stats"].cpu(), net.time_stats.cpu()):

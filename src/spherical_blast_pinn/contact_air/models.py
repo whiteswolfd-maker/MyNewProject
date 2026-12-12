@@ -382,9 +382,15 @@ class AirNet(_TimeNetwork):
 
     def __init__(self, *, width: int = 32, depth: int = 10, dtype=torch.float64,
                  device="cpu", time_reference_s: float = 1.0,
-                 time_input_mode: str = "legacy",
+                 time_input_mode: str = "legacy", field_normalization: str = "physical",
                  similarity_input_divisor: float = SIMILARITY_INPUT_DIVISOR_DEFAULT) -> None:
         super().__init__(time_input_mode, dtype, device)
+        if field_normalization not in ("physical", "zscore"):
+            raise ModelError("field_normalization must be 'physical' or 'zscore'")
+        self.field_normalization = field_normalization
+        if field_normalization == "zscore":
+            # Rows are rho, u, p. Columns are the training mean and population std.
+            self.register_buffer("field_stats", torch.zeros((3, 2), dtype=dtype, device=device))
         if not math.isfinite(float(time_reference_s)) or float(time_reference_s) <= 0.0:
             raise ModelError("time_reference_s must be finite and positive")
         self.time_reference_s = float(time_reference_s)
@@ -432,9 +438,37 @@ class AirNet(_TimeNetwork):
         rho_raw = self.head_rho(hidden)
         u_raw = self.head_u(hidden)
         p_raw = self.head_p(hidden)
-        density = scales.rho * F.softplus(rho_raw)
-        pressure = scales.p * F.softplus(p_raw)
-        velocity = scales.u * u_raw
+        return self._decode(rho_raw, u_raw, p_raw, scales)
+
+    @staticmethod
+    def valid_field_stats(stats: torch.Tensor) -> bool:
+        return bool(torch.isfinite(stats).all() and (stats[:, 1] > 0).all()
+                    and stats[0, 0] > 0 and stats[2, 0] > 0)
+
+    @staticmethod
+    def _positive_field(raw: torch.Tensor, stats: torch.Tensor) -> torch.Tensor:
+        # A shifted Softplus in standardized coordinates with lower bound
+        # -mean/std. The shift is inverse_softplus(mean/std), so raw=0
+        # decodes to the mean. Cancel the two mean terms analytically.
+        mean, std = stats.unbind()
+        ratio = mean / std
+        shift = ratio + torch.log(-torch.expm1(-ratio))
+        return std * F.softplus(raw + shift)
+
+    def _decode(self, rho_raw: torch.Tensor, u_raw: torch.Tensor,
+                p_raw: torch.Tensor, scales: Scales) -> AirFields:
+        """Restore physical fields inside autograd for both forward paths."""
+        if self.field_normalization == "zscore":
+            if not self.valid_field_stats(self.field_stats):
+                raise ModelError("fit or load training field statistics before use")
+            rho_stats, u_stats, p_stats = self.field_stats.unbind()
+            density = self._positive_field(rho_raw, rho_stats)
+            velocity = u_stats[0] + u_stats[1] * u_raw
+            pressure = self._positive_field(p_raw, p_stats)
+        else:
+            density = scales.rho * F.softplus(rho_raw)
+            pressure = scales.p * F.softplus(p_raw)
+            velocity = scales.u * u_raw
         energy = pressure / (
             torch.clamp(scales.gamma - 1.0, min=1.0e-12)
             * torch.clamp(density, min=1.0e-30)
@@ -486,22 +520,13 @@ class AirNet(_TimeNetwork):
             out_rho = self.head_rho(hidden)
             out_u = self.head_u(hidden)
             out_p = self.head_p(hidden)
-        rho_raw, u_raw, p_raw = out_rho, out_u, out_p
-        density = scales.rho * F.softplus(rho_raw)
-        pressure = scales.p * F.softplus(p_raw)
-        velocity = scales.u * u_raw
-        energy = pressure / (
-            torch.clamp(scales.gamma - 1.0, min=1.0e-12)
-            * torch.clamp(density, min=1.0e-30)
-        )
-        return AirFields(
-            density=density, velocity=velocity, pressure=pressure,
-            specific_energy=energy,
-        )
+        return self._decode(out_rho, out_u, out_p, scales)
 
     def describe(self) -> dict[str, Any]:
         return {
             "name": "AirNet",
+            **({"field_normalization": "zscore", "field_std_ddof": 0}
+               if self.field_normalization == "zscore" else {}),
             "inputs": ["zeta", "t_s"],
             "outputs": ["rho", "u", "p"],
             "width": self.trunk[0].out_features,

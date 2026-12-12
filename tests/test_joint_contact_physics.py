@@ -220,6 +220,16 @@ def test_r50_frame_split_and_ordinary_train_entry(tmp_path, monkeypatch):
     assert times.size < case.contact.times.size
     contact, air = cli._networks(section)
     cli._load_checkpoint(run / "last.pt", contact, air)
+    assert air.field_normalization == "zscore"
+    rows = manifest.case_array(case.case_id, "air_budget_rows::" + ex.budget_key(1.0))
+    field_stats = read("run_metadata.json")["field_statistics"]
+    for i, (key, attr) in enumerate((("rho", "density"), ("u", "velocity"), ("p", "pressure"))):
+        valid = getattr(case.observations, "valid_" + attr)[rows]
+        values = getattr(case.observations, attr)[rows[valid]]
+        assert field_stats[key] == pytest.approx({
+            "mean": values.mean(), "std": values.std(), "n": values.size, "ddof": 0,
+        })
+        np.testing.assert_allclose(air.field_stats[i].numpy(), [values.mean(), values.std()])
     t = torch.tensor(times, dtype=torch.float64, requires_grad=True)
     for net in (contact, air):
         assert net.time_input_mode == "zscore"
@@ -281,4 +291,75 @@ def test_zscore_rejects_missing_or_inconsistent_statistics(tmp_path):
     with pytest.raises(cli.CommandError, match="time statistics"):
         cli._load_checkpoint(path, trainer.contact_net, trainer.air_net)
     with pytest.raises(TrainingError, match="time statistics"):
+        trainer.load(path)
+
+
+def test_field_zscore_keeps_masks_and_excludes_unused_initial_labels():
+    import numpy as np
+    from spherical_blast_pinn.contact_air.trainer import _training_field_statistics
+
+    case = synthetic_case_for(0.05, case_id="fixture", n_frames=11, n_radial=1600)
+    obs = case.observations
+    obs.valid_density[::3] = False
+    obs.density[~obs.valid_density] = np.nan
+    stats = _training_field_statistics([case], include_initial=False)
+    for key, attr in (("rho", "density"), ("u", "velocity"), ("p", "pressure")):
+        mask = (obs.time > case.t0) & (obs.time <= case.t_end) & getattr(obs, "valid_" + attr)
+        values = getattr(obs, attr)[mask]
+        assert stats[key]["n"] == values.size
+        z = (values - stats[key]["mean"]) / stats[key]["std"]
+        assert z.mean() == pytest.approx(0, abs=1e-12)
+        assert z.std() == pytest.approx(1)
+    obs.pressure[:] = 1.0
+    with pytest.raises(TrainingError, match="standard deviation for p"):
+        _training_field_statistics([case], include_initial=False)
+
+
+def test_field_zscore_decoding_and_data_loss(tmp_path):
+    from spherical_blast_pinn.contact_air.losses import air_data_loss, data_coordinates
+
+    trainer = _joint(tmp_path)
+    case, batch = trainer._batches()[0]
+    air = trainer.air_net
+    scales = trainer._scales[case.case_id]
+    zero = torch.zeros((1, 1), dtype=torch.float64)
+    fields = air._decode(zero, zero, zero, scales)
+    for i, value in enumerate((fields.density, fields.velocity, fields.pressure)):
+        torch.testing.assert_close(value.squeeze(), air.field_stats[i, 0])
+    t = batch.t_data.reshape(-1, 1)
+    contact = trainer.contact_net(
+        t, *trainer._contact_inputs(case, batch.t_data), trainer._closures[case.case_id],
+        time_input=case.time_input, create_graph=False,
+    )
+    zeta, inside, _ = data_coordinates(
+        radius=batch.radius_data, t=batch.t_data, contact=contact, case=case,
+    )
+    fields = air(zeta, t, scales, time_input=case.time_input)
+    frozen = air.forward_functional(zeta, t, scales, time_input=case.time_input)
+    loss = air_data_loss(air, batch, case, scales, contact, pressure_loss="linear")
+    for i, (key, attr) in enumerate((("rho", "density"), ("u", "velocity"), ("p", "pressure"))):
+        pred = getattr(fields, attr)
+        torch.testing.assert_close(pred, getattr(frozen, attr))
+        mask = inside.flatten() & getattr(batch, "valid_" + key).flatten()
+        target = getattr(batch, key + "_data").flatten()[mask]
+        mean, std = air.field_stats[i]
+        err = (pred.flatten()[mask] - mean) / std - (target - mean) / std
+        assert loss.parts["data_" + key] == pytest.approx(err.square().mean().item())
+    assert (fields.density > 0).all() and (fields.pressure > 0).all()
+    log_loss = air_data_loss(air, batch, case, scales, contact, pressure_loss="log")
+    mask = inside.flatten() & batch.valid_p.flatten()
+    err = (fields.pressure.flatten()[mask].clamp_min(1).log()
+           - batch.p_data.flatten()[mask].clamp_min(case.ambient_pressure).log())
+    assert log_loss.parts["data_p"] == pytest.approx(err.square().mean().item())
+
+
+def test_field_zscore_rejects_corrupt_statistics(tmp_path):
+    trainer = _joint(tmp_path)
+    path = trainer.save(tmp_path / "bad_field.pt")
+    payload = torch.load(path, weights_only=False)
+    payload["air_net"]["field_stats"][2, 1] = 0
+    torch.save(payload, path)
+    with pytest.raises(cli.CommandError, match="field statistics"):
+        cli._load_checkpoint(path, trainer.contact_net, trainer.air_net)
+    with pytest.raises(TrainingError, match="field statistics"):
         trainer.load(path)

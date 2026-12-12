@@ -368,10 +368,16 @@ def air_data_loss(
     total = _zero(fields.density)
     counts: dict[str, int] = {}
     parts: dict[str, float] = {}
+    # For linear MSE, z(pred) - z(target) = (pred - target) / std.
+    # The optional log-pressure term is evaluated on positive physical values.
+    rho_std, u_std, p_std = (
+        net.field_stats[:, 1].unbind() if net.field_normalization == "zscore"
+        else (case.rho_scale, case.u_scale, case.p_scale)
+    )
     for name, pred, target, mask, scale in (
-        ("rho", fields.density, batch.rho_data, batch.valid_rho, case.rho_scale),
-        ("u", fields.velocity, batch.u_data, batch.valid_u, case.u_scale),
-        ("p", fields.pressure, batch.p_data, batch.valid_p, case.p_scale),
+        ("rho", fields.density, batch.rho_data, batch.valid_rho, rho_std),
+        ("u", fields.velocity, batch.u_data, batch.valid_u, u_std),
+        ("p", fields.pressure, batch.p_data, batch.valid_p, p_std),
     ):
         if name == "p" and pressure_loss == "log":
             # The target floor is the documented ambient-pressure convention.
