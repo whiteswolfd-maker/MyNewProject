@@ -171,7 +171,7 @@ def _air_predictions(trainer, case) -> dict:
     r0 = torch.full_like(t, float(case.charge_radius_m))
     with torch.no_grad():
         fields = trainer.air_net(
-            zeta.detach(), t.reshape(-1, 1), r0.reshape(-1, 1),
+            zeta.detach(), t.reshape(-1, 1),
             trainer._scales[case.case_id], time_input=case.time_input,
         )
     result["inside"][index] = inside.detach().numpy()
@@ -321,7 +321,7 @@ def _old_own_mapping_physics(trainer, case) -> dict:
         )
         geometry = build_geometry(contact.radius, contact.speed, rs, ds, zeta)
         fields, derivatives = air_fields_with_derivatives(
-            trainer.air_net, zeta, t, r0, trainer._scales[case.case_id],
+            trainer.air_net, zeta, t, trainer._scales[case.case_id],
             create_graph=True, time_input=case.time_input,
         )
         pde = pde_loss(
@@ -329,7 +329,7 @@ def _old_own_mapping_physics(trainer, case) -> dict:
         )
         air0 = trainer.air_net(
             torch.zeros_like(zeta).reshape(-1, 1), t.reshape(-1, 1),
-            r0.reshape(-1, 1), trainer._scales[case.case_id],
+            trainer._scales[case.case_id],
             time_input=case.time_input,
         )
         u_error = (
@@ -358,7 +358,7 @@ def _initial_condition_metrics(trainer, case) -> dict:
     r0 = torch.full_like(zeta, float(case.charge_radius_m))
     with torch.no_grad():
         fields = trainer.air_net(
-            zeta, t, r0, trainer._scales[case.case_id],
+            zeta, t, trainer._scales[case.case_id],
             time_input=case.time_input,
         )
     result = {"case_id": case.case_id, "n": int(zeta.numel()),

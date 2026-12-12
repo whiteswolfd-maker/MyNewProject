@@ -181,7 +181,7 @@ def _air_fields_at(
                 try:
                     fields = air_net(
                         zeta.detach().reshape(-1, 1), t.reshape(-1, 1),
-                        r0.reshape(-1, 1), _scales_for(case),
+                        _scales_for(case),
                         time_input=case.time_input,
                     )
                 except ModelError:
@@ -759,7 +759,7 @@ def pde_diagnostic(
                 contact.radius, contact.speed, rs, ds, zeta.reshape(-1, 1)
             )
             fields, derivatives = air_fields_with_derivatives(
-                air_net, zeta, t, r0, _scales_for(case),
+                air_net, zeta, t, _scales_for(case),
                 create_graph=False, time_input=case.time_input,
             )
             result = pde_loss(

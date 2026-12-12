@@ -618,9 +618,6 @@ def command_run_experiment(args) -> int:
             "mode": contact_net.time_input_mode,
             "divisor": contact_net.similarity_input_divisor,
             "time_reference_s": contact_net.time_reference_s,
-            "r0_input_gate": air_net.r0_input_gate,
-            "include_r0_contact": contact_net.include_r0_feature,
-            "include_r0_air": air_net.include_r0,
         },
     )
     identity = build_identity(
@@ -1013,7 +1010,7 @@ def _spec_command(
 
 
 CHECKPOINT_FORMAT = "spherical_blast_pinn.contact_air_checkpoint"
-CHECKPOINT_VERSION = 5
+CHECKPOINT_VERSION = 6
 
 
 def _inspect_checkpoint(

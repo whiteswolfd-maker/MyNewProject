@@ -177,7 +177,7 @@ def test_air_stage_pde_gradient_reaches_only_airnet(tmp_path):
         c_fields.radius, c_fields.speed, rs, ds, batch.zeta_pde.reshape(-1, 1)
     )
     fields, derivatives = air_fields_with_derivatives(
-        trainer.air_net, batch.zeta_pde, batch.t_pde, r0, scales, create_graph=True
+        trainer.air_net, batch.zeta_pde, batch.t_pde, scales, create_graph=True
     )
     pde_loss(fields=fields, derivatives=derivatives, geometry=geometry, case=case).total.backward()
     assert any(p.grad is not None and float(p.grad.abs().sum()) > 0
@@ -210,7 +210,7 @@ def test_contact_stage_shared_physics_gradient_reaches_contactnet_not_airnet(tmp
             c_fields.radius, c_fields.speed, rs, ds, batch.zeta_pde.reshape(-1, 1)
         )
         a_fields, a_derivs = air_fields_with_derivatives(
-            trainer.air_net, batch.zeta_pde, batch.t_pde, r0, scales,
+            trainer.air_net, batch.zeta_pde, batch.t_pde, scales,
             create_graph=True, functional=True,
         )
         pde_loss(

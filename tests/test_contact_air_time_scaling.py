@@ -73,22 +73,21 @@ def test_air_time_derivative_stays_per_second_with_scaled_time_input():
         default_precursor(0.05).as_dict(), like=torch.zeros(1, 1, dtype=torch.float64)
     )
     zeta = torch.tensor([[0.4]], dtype=torch.float64)
-    r0 = torch.tensor([[0.05]], dtype=torch.float64)
     t = torch.tensor([[3.0e-3]], dtype=torch.float64)
 
     fields, derivatives = air_fields_with_derivatives(
-        net, zeta, t, r0, scales, create_graph=False,
+        net, zeta, t, scales, create_graph=False,
     )
     h = 1.0e-10
-    plus = net(zeta, t + h, r0, scales).pressure
-    minus = net(zeta, t - h, r0, scales).pressure
+    plus = net(zeta, t + h, scales).pressure
+    minus = net(zeta, t - h, scales).pressure
     finite_difference = (plus - minus) / (2.0 * h)
     assert derivatives["p_t"].item() == pytest.approx(
         finite_difference.item(), rel=1.0e-6
     )
     # The functional path used by the contact stage must scale time the same way.
     functional_fields, functional_derivatives = air_fields_with_derivatives(
-        net, zeta, t, r0, scales, create_graph=False, functional=True,
+        net, zeta, t, scales, create_graph=False, functional=True,
     )
     assert torch.allclose(fields.pressure, functional_fields.pressure)
     assert torch.allclose(derivatives["p_t"], functional_derivatives["p_t"])
@@ -198,28 +197,27 @@ def test_similarity_air_derivatives_and_functional_path_are_consistent():
         like=torch.zeros(1, 1, dtype=torch.float64),
     )
     zeta = torch.tensor([[0.4]], dtype=torch.float64, requires_grad=True)
-    r0 = torch.tensor([[0.05]], dtype=torch.float64)
     t = torch.tensor([[3.0e-3]], dtype=torch.float64, requires_grad=True)
     time_input = TimeInput(origin=1.0e-3, scale=2.0e-5)
 
     fields, derivatives = air_fields_with_derivatives(
-        net, zeta, t, r0, scales, create_graph=False, time_input=time_input,
+        net, zeta, t, scales, create_graph=False, time_input=time_input,
     )
     h = 1.0e-10
-    plus = net(zeta, t + h, r0, scales, time_input=time_input).pressure
-    minus = net(zeta, t - h, r0, scales, time_input=time_input).pressure
+    plus = net(zeta, t + h, scales, time_input=time_input).pressure
+    minus = net(zeta, t - h, scales, time_input=time_input).pressure
     finite_difference = (plus - minus) / (2.0 * h)
     assert derivatives["p_t"].item() == pytest.approx(
         finite_difference.item(), rel=1.0e-6
     )
     functional_fields, functional_derivatives = air_fields_with_derivatives(
-        net, zeta, t, r0, scales, create_graph=False, functional=True,
+        net, zeta, t, scales, create_graph=False, functional=True,
         time_input=time_input,
     )
     assert torch.allclose(fields.pressure, functional_fields.pressure)
     assert torch.allclose(derivatives["p_t"], functional_derivatives["p_t"])
     functional_direct = net.forward_functional(
-        zeta, t, r0, scales, detach_parameters=True, time_input=time_input,
+        zeta, t, scales, detach_parameters=True, time_input=time_input,
     )
     parameter_grads = torch.autograd.grad(
         functional_direct.pressure.sum(), tuple(net.parameters()),
@@ -230,72 +228,6 @@ def test_similarity_air_derivatives_and_functional_path_are_consistent():
         functional_direct.pressure.sum(), (zeta, t), retain_graph=True,
     )
     assert bool(zeta_grad.any()) and bool(t_grad.any())
-
-
-def test_common_r0_control_uses_each_case_t0_not_global_zero():
-    """Regression for the fixed diagnostic: t must be case.t0, not zero.
-
-    The two cases intentionally have different origins and time scales, so a
-    global t=0 control cannot accidentally look like t=t0.
-    """
-    from types import SimpleNamespace
-    from scripts.check_airnet_initial_inputs import common_r0_control
-
-    torch.manual_seed(23)
-    net = AirNet(
-        width=8, depth=2, time_input_mode="similarity",
-        similarity_input_divisor=64.0,
-    )
-    scales = scales_from_precursor(
-        default_precursor(0.05).as_dict(),
-        like=torch.zeros(1, 1, dtype=torch.float64),
-    )
-    first = SimpleNamespace(
-        case_id="case_a",
-        t0=1.0e-4,
-        time_input=TimeInput(origin=1.0e-4, scale=2.0e-5),
-    )
-    second = SimpleNamespace(
-        case_id="case_b",
-        t0=5.0e-4,
-        time_input=TimeInput(origin=5.0e-4, scale=2.5e-5),
-    )
-    ratio_first = first.t0 / first.time_input.scale
-    ratio_second = second.t0 / second.time_input.scale
-    assert ratio_first != pytest.approx(ratio_second)
-    zeta = torch.tensor([[0.2], [0.7]], dtype=torch.float64)
-    common_r0 = torch.full_like(zeta, 0.5)
-
-    records, fields = common_r0_control(
-        net, [first, second], zeta, common_r0,
-        {"case_a": scales, "case_b": scales},
-    )
-    assert records["case_a"]["t_s"] == pytest.approx(first.t0)
-    assert records["case_a"]["origin_s"] == pytest.approx(first.t0)
-    assert records["case_b"]["t_s"] == pytest.approx(second.t0)
-    assert records["case_b"]["origin_s"] == pytest.approx(second.t0)
-    assert records["case_a"]["scaled_time_max_abs"] == 0.0
-    assert records["case_b"]["scaled_time_max_abs"] == 0.0
-
-    # The two cases have different origins and time scales, yet the normalized
-    # fields coincide once only R0 is made common.
-    assert torch.allclose(
-        fields["case_a"].density / float(scales.rho),
-        fields["case_b"].density / float(scales.rho),
-    )
-    assert torch.allclose(
-        fields["case_a"].velocity / float(scales.u),
-        fields["case_b"].velocity / float(scales.u),
-    )
-    assert torch.allclose(
-        fields["case_a"].pressure / float(scales.p),
-        fields["case_b"].pressure / float(scales.p),
-    )
-
-    # The old t=0 mistake is measurably different for these cases.
-    zero = torch.full_like(zeta, 0.0)
-    assert net.scaled_time(zero, first.time_input).abs().max() > 0.0
-    assert net.scaled_time(zero, second.time_input).abs().max() > 0.0
 
 
 def test_contact_time_features_are_finite_and_keep_radius_in_domain():

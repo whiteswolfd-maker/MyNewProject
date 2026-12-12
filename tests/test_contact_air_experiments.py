@@ -580,7 +580,7 @@ def test_out_of_domain_and_non_finite_predictions_are_reported(tmp_path, monkeyp
         <= contact_report["violation_max_mm"]
     )
 
-    def fake_forward(self, zeta, t, r0, scales, *, time_input=None):
+    def fake_forward(self, zeta, t, scales, *, time_input=None):
         nan = torch.full_like(zeta, float("nan"))
         return AirFields(
             density=nan, velocity=nan, pressure=nan, specific_energy=nan
@@ -847,7 +847,7 @@ def _write_checkpoint(
 ) -> None:
     torch.save({
         "format": "spherical_blast_pinn.contact_air_checkpoint",
-        "version": 5,
+        "version": 6,
         "loop": int(loop),
         "config": {"loops": int(target_loops), "seed": 7},
         "experiment": {

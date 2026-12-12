@@ -308,11 +308,11 @@ TimeInput(self.t0, self.time_scale, window=self.t_end - self.t0)
 输入特征：
 
 ```text
-x = [T_1(2τ-1), T_2(2τ-1), ..., T_30(2τ-1), R0]
+x = [T_1(2τ-1), T_2(2τ-1), ..., T_30(2τ-1)]
 ```
 
 - `T_k` 是 Chebyshev 多项式，`T_1(x)=x`，递推 `T_k=2xT_{k-1}-T_{k-2}`；
-- 输入维度 `30 + 1 = 31`；
+- 输入维度 `30`；
 - MLP：6 个隐藏层 × 100 神经元，`tanh`，`float64`；
 - 另有一条同输入的线性 skip `poly`，初始化为零；
 - 实际输出 `raw = MLP(features) + poly(features)`；
@@ -358,9 +358,9 @@ p_c = A exp(-R1 V) + B exp(-R2 V) + C / V^(1+omega)
 参数量：
 
 ```text
-MLP:   31*100+100 + 5*(100*100+100) + 100+1 = 53,801
-skip:  31+1 = 32
-合计:  53,833
+MLP:   30*100+100 + 5*(100*100+100) + 100+1 = 53,701
+skip:  30+1 = 31
+合计:  53,732
 ```
 
 ### 5.2 AirNet
@@ -368,7 +368,7 @@ skip:  31+1 = 32
 输入：
 
 ```text
-[ζ, τ, R0]
+[ζ, τ]
 ```
 
 - `ζ = (r - R_c)/(R_s - R_c) ∈ [0,1]`；
@@ -633,7 +633,7 @@ validate_every : 0
 
 1. 采样一个 `CaseBatch`；
 2. ContactNet 在 PDE 时刻算 `R_c, R_c_dot`，**detach** 后送入几何；
-3. AirNet 在 `(ζ,t,R0)` 上算场和 `t/ζ` 导数；
+3. AirNet 在 `(ζ,t)` 上算场和 `t/ζ` 导数；
 4. 组装 `L_pde`、`L_interface`、`L_RH`、`L_air_data`，得到 `L_flow`；
 5. ContactNet 在接触标签时刻重新算 `R_c`（**不 detach**），算区间损失；
 6. `L_total = L_flow + L_contact`，一次 `backward()`；
@@ -656,6 +656,25 @@ validate_every : 0
 
 resume 恢复网络、Adam 状态、RNG、history 和 case signature；`n_schedule`
 仍是 3300，所以第二段固定使用 schedule 终点权重。
+
+两段的实际命令：
+
+```bash
+# 第一段：0 -> 3300
+PYTHONPATH=src python -m spherical_blast_pinn.contact_air.cli train \
+  --config configs/contact_air/r50_joint.yaml --cases all
+
+# 保存 3300 快照（trainer 只写 last.pt）
+cp outputs/r50_joint/last.pt outputs/r50_joint/last_3300.pt
+
+# 第二段：3300 -> 6600；resume 的目标是绝对总轮数
+PYTHONPATH=src python -m spherical_blast_pinn.contact_air.cli train \
+  --config configs/contact_air/r50_joint.yaml --cases all \
+  --resume outputs/r50_joint/last_3300.pt --max-loops 6600
+```
+
+`training.loops: 3300` 是单次命令的绝对目标；第二段必须用 `--max-loops 6600`
+把目标抬到 6600。只传 `--resume` 会停在 3300（0 步）。不要改 `n_schedule`。
 
 ---
 
@@ -717,7 +736,6 @@ mean(d)/R_sep        = 6.466e-4
 分 τ 区间（预测均匀网格，单位 cell）：
 
 | τ | n | mean | RMSE |
-|---|---:|---:|---:|
 | 0.00–0.05 | 50 | 2.176 | 4.109 |
 | 0.05–0.10 | 49 | 1.574 | 1.980 |
 | 0.10–0.20 | 98 | 1.194 | 1.414 |
@@ -796,7 +814,6 @@ ALE 峰值取激波后 5 个纯空气单元内的最大压力；模型取 `ζ=1`
 结果：
 
 | 对比 | R50 |
-|---|---:|
 | PINN vs ALE 数据 | 13.82% |
 | ALE 数据 vs Henrych | 18.38% |
 | ALE 数据 vs Kinney–Graham | 34.21% |
@@ -835,7 +852,6 @@ outputs/empirical_comparison_r50/peak_overpressure_vs_Z.png
 ## 14. 代码地图与命令
 
 | 模块 | 职责 |
-|---|---|
 | `one_d.py` | 标准一维格式、接触区间、激波检测、事件对齐 |
 | `precursor.py` | CJ、JWL 等熵释放、空气 Hugoniot、`t0/Rc0/Rs0` |
 | `geometry.py` | `ShockTrajectory`（PCHIP）、接触区间表、初始几何 |
@@ -851,5 +867,5 @@ outputs/empirical_comparison_r50/peak_overpressure_vs_Z.png
 
 ```bash
 PYTHONPATH=src python -m spherical_blast_pinn.contact_air.cli train \
-  --config configs/contact_air/ideal_r50_no_r0.yaml
+  --config configs/contact_air/r50_joint.yaml
 ```

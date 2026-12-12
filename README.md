@@ -15,8 +15,8 @@ AirNet 交替训练。
 ## 1. 几何与网络
 
 ```text
-ContactNet: (t, R0) -> R_c = R_s(t) * sigmoid(raw(t, R0))
-AirNet:     (zeta, t, R0) -> (rho, u, p),  e = p / ((gamma_a-1) rho)
+ContactNet: t -> R_c = R_s(t) * sigmoid(raw(t))
+AirNet:     (zeta, t) -> (rho, u, p),  e = p / ((gamma_a-1) rho)
 域:         R_c(t) <= r <= R_s(t)
             zeta = (r - R_c) / (R_s - R_c)
             L = R_s - R_c
@@ -26,7 +26,7 @@ AirNet:     (zeta, t, R0) -> (rho, u, p),  e = p / ((gamma_a-1) rho)
 
 - `R_s` 是**外传空气激波**，由原始径向压力剖面的 `-dp/dr` 识别；不是旧
   `R_b`，也不是仿真外边界 `R_outer`。
-- ContactNet 默认 5 个隐藏层 × 50 神经元；AirNet 默认 10 × 32。`R0` 是米。
+- ContactNet 默认 5 个隐藏层 × 50 神经元；AirNet 默认 10 × 32。长度单位为米。
   两个网络的时间输入有两种显式模式：默认 `networks.time_input: legacy` 使用
   `x_t = t / time_reference_s`（`time_reference_s` 默认 1.0，即物理秒）；
   `similarity` 使用
@@ -309,15 +309,12 @@ s_fE = s_E / T_star
   分项。
 - 算例间均衡采样；空气数据先抽帧再抽帧内点；接触标签用自己的时刻；只在有效
   轨迹段采样；先不加激波附近额外权重。
-- 缓存 schema **version 7**；检查点 **version 5**。旧格式（包括 version 4 的
-  theta 权重检查点）明确拒绝并要求重建。
+- 缓存 schema **version 7**；检查点 **version 6**。旧格式明确拒绝并要求重建。
 - 检查点保存两个网络、两个优化器、阶段状态、RNG、配置、数据身份、固定验证
   样本；恢复先核对再应用。网络元数据中的 `time_reference_s`、`time_input`
-  模式、输入原点/尺度规则和 `similarity_input_divisor` 也参与核对：旧检查点
-  缺少这些字段时只按 legacy、原点 0、`time_reference_s`、divisor 64 解释，
-  整个描述块缺失则拒绝；模式或 divisor 与当前网络不一致就拒绝续训（预测路径
-  同样检查）。检查点保存的 `contact_data_weight` 必须与当前配置一致（旧检查点
-  缺少该字段按 1.0），否则拒绝续训，避免把 ×3 的实验悄悄退回 ×1。
+  模式、输入原点/尺度规则和 `similarity_input_divisor` 也参与核对；模式或
+  divisor 与当前网络不一致就拒绝续训（预测路径同样检查）。检查点保存的
+  `contact_data_weight` 必须与当前配置一致，否则拒绝续训。
 - 训练/验证/测试由配置中的显式 `role` 决定；没有固定半径禁令。`role: test`
   不能进入训练。验证有两个来源：训练算例末尾的连续帧组
   （`validation.holdout_fraction > 0`），以及配置中整例 `role: validation`
@@ -499,10 +496,7 @@ src/spherical_blast_pinn/
     experiment_cli.py   受控实验命令，注册在同一个 CLI
     testing.py     小型工程夹具默认值
   cli/contact_air.py   唯一 CLI 的转发入口
-configs/contact_air/experiments/  受控实验配置（R50/R50-gap/smoke）
-docs/contact_air_experiment_guide.md  中文实验运行说明
 scripts/make_synthetic_standard_1d.py   合成标准一维夹具生成器
-scripts/run_contact_air_experiment_pipeline.py  薄编排（只调用 CLI）
 tests/             当前方案测试与端到端流水线
 ```
 
@@ -530,80 +524,3 @@ tests/             当前方案测试与端到端流水线
 - `p_c(t0)`（JWL）与 `p_a_sep` 的差值按实际大小报告，不强行相等。
 - 若理论 `R_c0 >= R_s_data(t0)`，硬几何无法容纳初始接触位置，明确报错。
 - 这些差异不会被“加入虚构轨迹点”或“静默改理论参数”消除。
-
-## 12. 神经网络对照实验（supervised / no_pde / full）
-
-本轮新增的受控实验回答：
-
-> **给定测得激波轨迹的同工况流场与接触面重建中，物理约束能否改善有限空气场
-> 观测下的流场重建？**
-
-`R_s(t)` 和 `dR_s/dt` 是共同给定的外部输入，不是模型预测；结果只能按“已知轨迹
-条件下”解释。主实验只改变空气场训练标签预算，接触标签、共同条件、网络结构和
-参数规模保持不变。完整运行说明见
-[docs/contact_air_experiment_guide.md](docs/contact_air_experiment_guide.md)。
-
-模式（同一个 `AlternatingTrainer`、两个持久 Adam、阶段梯度隔离）：
-
-| 模式 | PDE | 界面相容 | 初值/右边界 | 空气/接触数据 |
-|---|---|---|---|---|
-| `supervised` | 不计算 | 不计算 | 反传 | 反传 |
-| `no_pde` | 不计算 | 反传 | 反传 | 反传 |
-| `full` | 反传 | 反传 | 反传 | 反传 |
-
-`supervised` 仍保留几何参数化、`zeta` 映射和输出变换等结构先验，不是无物理信息
-的黑箱。禁用项不构建计算图，不乘零执行昂贵导数。
-
-固定划分与标签池：
-
-- split manifest：`outputs/contact_air_experiments/split/split_manifest.npz`
-  （JSON 摘要同名 `.json`），版本化、含代码/数据/配置指纹、稳定帧/观测/接触 ID；
-- R50：983 个候选帧，99 个连续帧块，训练/验证/测试 69/15/15 块
-  （683/150/150 帧）；三档空气标签 17,522 / 175,194 / 1,751,618 条，嵌套；
-- 固定验证评价点 8,192、测试评价点 16,384；训练/验证/测试互斥；
-- 标签限制不重算 `t_end`，不改变给定 `R_s` 或 PDE 采样范围；不使用
-  `subset_frames` 构造训练池；
-- gap 配置为 `r50_gap.yaml`。
-
-新增命令（都注册在同一个 `python -m spherical_blast_pinn.cli.contact_air`）：
-
-```text
-audit-data          只读审计现有缓存/标准源/单位/有效帧/激波/接触
-build-split         生成版本化 split manifest 与三档标签池
-check-split         核对 manifest 与当前数据/配置/代码
-plan-experiments    生成 pilot/正式矩阵，支持 --dry-run
-run-experiment      执行单个受控实验（支持 --resume）
-run-pilot           执行 supervised/full × 10% pilot
-run-matrix          按计划顺序批量执行（--batch 1|2|all）
-evaluate-split      固定验证/测试/gap 评价（--protocol validation_selected|fixed_budget）
-summarize-experiments  汇总完成/失败/缺失、逐种子与配对差值
-                    （--protocol fixed_budget 时用 --evaluation-dir）
-```
-
-正式矩阵为 3 模式 × 3 预算 × 3 训练种子 = 27 次；`plan-experiments` 先给 pilot
-2 次，`batch 1` 为 A/C 18 次，`batch 2` 为 B 9 次。测试只在选模规则固定后单独
-评价；训练循环不读取测试性能。
-
-评价协议有两种，默认仍是旧的 `validation_selected`：验证和接触可评价必须
-**完全覆盖**（evaluable == reference-valid）才生成 `best.pt`；部分覆盖结果只作
-诊断，不进入该协议主比较，也不会把 `last.pt` 冒充验证最优。2026-12-02 用户
-授权新增 `fixed_budget`：使用正式计划 `target_loops` 的 `last.pt`，要求
-`checkpoint.loop == metadata.loops_completed == target_loops`，不要求
-`best.pt`，不因空气覆盖率不足 100% 拒绝评价，并记录
-`selected_by_validation=false`。它必须显式指定，不是 `--allow-unselected` 的
-别名。两种协议的报告不得混用；旧协议仍保留原完整覆盖门槛。
-
-汇总核对每份报告的 experiment_id、manifest、split、checkpoint、选模状态、
-固定评价点数量，并重新计算 `checkpoint_sha256`、核对检查点内部 loop/身份/
-目标轮数；任一不匹配即拒绝。`fixed_budget` 汇总保留所有预期运行和部分覆盖
-结果，同时报告精度、覆盖率、域外/非有限/求值失败数、训练耗时和逐种子原始
-结果；空气条件误差的支持集随模型变化，不做跨支持集排名，共同可评价子集只
-作补充。`run-matrix` 以计划中的 `target_loops` 为正式轮数基准，核对身份文件、
-可加载检查点、metadata 与检查点内部目标/完成轮数，不会把空目录、
-`--max-loops` 短试跑或损坏检查点当作成功跳过。本次新增评价/汇总逻辑改变了
-`src/` 代码指纹；历史检查点仍可评价，但正式训练矩阵前必须用当前代码重建
-manifest，不能把 `--allow-code-change` 当作正式训练许可。
-
-`configs/contact_air/experiments/r50_smoke.yaml` 是小网络 2-loop 工程检查，不是
-精度结果。`scripts/run_contact_air_experiment_pipeline.py` 只是按顺序调用上述
-CLI 的薄编排，不实现物理、划分或训练。

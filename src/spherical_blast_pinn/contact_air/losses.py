@@ -112,7 +112,6 @@ def _air_fields_at(
     net: AirNet,
     zeta: torch.Tensor,
     t: torch.Tensor,
-    r0: torch.Tensor,
     scales: Scales,
     *,
     functional: bool = False,
@@ -120,13 +119,12 @@ def _air_fields_at(
 ) -> AirFields:
     zeta = zeta.reshape(-1, 1)
     t = t.reshape(-1, 1)
-    r0 = r0.reshape(-1, 1)
     if functional:
         return net.forward_functional(
-            zeta, t, r0, scales,
+            zeta, t, scales,
             detach_parameters=True, time_input=time_input,
         )
-    return net(zeta, t, r0, scales, time_input=time_input)
+    return net(zeta, t, scales, time_input=time_input)
 
 
 def residual_scales(case: CaseData) -> dict[str, float]:
@@ -198,9 +196,8 @@ def air_ic_loss(
     if zeta.numel() == 0:
         return TermResult(total=_zero(batch.t_ic), counts={"ic": 0})
     t = torch.full_like(zeta, float(case.t0))
-    r0 = torch.full_like(zeta, float(case.charge_radius_m))
     fields = _air_fields_at(
-        net, zeta, t, r0, scales,
+        net, zeta, t, scales,
         functional=functional, time_input=case.time_input,
     )
     term = (
@@ -285,9 +282,8 @@ def right_loss(
         ambient_pressure=case.ambient_pressure,
     )
     zeta = torch.ones_like(t)
-    r0 = torch.full_like(t, float(case.charge_radius_m))
     fields = _air_fields_at(
-        net, zeta, t, r0, scales,
+        net, zeta, t, scales,
         functional=functional, time_input=case.time_input,
     )
     term = (
@@ -363,9 +359,8 @@ def air_data_loss(
             "domain; training must not report a normal data term after silently "
             "dropping the whole batch"
         )
-    r0 = torch.full_like(batch.t_data, float(case.charge_radius_m))
     fields = _air_fields_at(
-        net, zeta, batch.t_data, r0, scales,
+        net, zeta, batch.t_data, scales,
         functional=functional, time_input=case.time_input,
     )
     if pressure_loss not in ("linear", "log"):

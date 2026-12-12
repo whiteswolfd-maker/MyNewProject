@@ -1,7 +1,7 @@
 # 仓库约定
 
 本仓库只有一个当前方案：`src/spherical_blast_pinn/contact_air/`。共享
-`ContactNet(t,R0)->R_c` 与 `AirNet(zeta,t,R0)->(rho,u,p)`，两个持久 Adam 交替
+`ContactNet(t)->R_c` 与 `AirNet(zeta,t)->(rho,u,p)`，两个持久 Adam 交替
 更新，几何为 `R_c(t) <= r <= R_s(t)`，`R_s` 是压力梯度识别出的外传空气激波。
 前置为 CJ + JWL 等熵释放 + 空气 Hugoniot 匹配。
 
@@ -11,7 +11,7 @@
 
 ## 不得改变的物理选择
 
-- 时间 `t` 是物理秒；`t0=t_sep+epsilon`。半径输入不缩放，不乘 `R0/100mm`。
+- 时间 `t` 是物理秒；`t0=t_sep+epsilon`。
   两个 MLP 有两种显式输入约定：默认 `networks.time_input: legacy` 使用
   `x_t = t / time_reference_s`；显式 `similarity` 使用
   `T_star=case.time_scale=R_sep/u_a_sep`、`theta=(t-case.t0)/T_star`、
@@ -215,7 +215,7 @@
 CLI，不新增第二套物理模型、训练器或参数解析。命令：
 `audit-data`、`build-split`、`check-split`、`plan-experiments`、
 `run-experiment`、`run-pilot`、`run-matrix`、`evaluate-split`、
-`summarize-experiments`。中文说明见 `docs/contact_air_experiment_guide.md`。
+`summarize-experiments`。
 
 - 任务始终是“给定测得 `R_s(t)`/`dR_s/dt` 的同工况流场与接触面重建”；轨迹是
   共同外部输入，不是模型预测，不得表述为自主激波预测。

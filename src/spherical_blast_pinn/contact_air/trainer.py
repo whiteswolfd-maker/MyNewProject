@@ -362,10 +362,6 @@ def describe_matches(saved: Mapping[str, Any] | None, current: Mapping[str, Any]
         "time_origin_rule": "zero",
         "time_scale_rule": "time_reference_s",
         "similarity_input_divisor": 64.0,
-        "r0_input_gate": "none",
-        "r0_gate_rule": "none",
-        "include_r0_feature": True,
-        "include_r0": True,
         "time_features": "linear",
         "chebyshev_degree": 0,
     }
@@ -747,7 +743,7 @@ class AlternatingTrainer:
                     batch.zeta_pde.reshape(-1, 1),
                 )
                 fields, derivatives = air_fields_with_derivatives(
-                    self.air_net, batch.zeta_pde, batch.t_pde, r0, scales,
+                    self.air_net, batch.zeta_pde, batch.t_pde, scales,
                     create_graph=True, time_input=case.time_input,
                 )
                 pde = pde_loss(
@@ -763,7 +759,7 @@ class AlternatingTrainer:
             if plan.interface and batch.t_pde.numel():
                 air0 = self.air_net(
                     torch.zeros_like(batch.t_pde).reshape(-1, 1),
-                    batch.t_pde.reshape(-1, 1), r0.reshape(-1, 1), scales,
+                    batch.t_pde.reshape(-1, 1), scales,
                     time_input=case.time_input,
                 )
                 interface = interface_loss(
@@ -843,7 +839,7 @@ class AlternatingTrainer:
             )
             # Frozen AirNet parameters, live zeta/t derivatives and live geometry.
             a_fields, a_derivs = air_fields_with_derivatives(
-                self.air_net, batch.zeta_pde, batch.t_pde, r0, scales,
+                self.air_net, batch.zeta_pde, batch.t_pde, scales,
                 create_graph=True, functional=True, time_input=case.time_input,
             )
             pde = pde_loss(
@@ -862,7 +858,7 @@ class AlternatingTrainer:
         if plan.interface and batch.t_pde.numel():
             air0 = self.air_net.forward_functional(
                 torch.zeros_like(batch.t_pde).reshape(-1, 1),
-                batch.t_pde.reshape(-1, 1), r0.reshape(-1, 1), scales,
+                batch.t_pde.reshape(-1, 1), scales,
                 detach_parameters=True, time_input=case.time_input,
             )
             interface = interface_loss(
@@ -1071,7 +1067,7 @@ class AlternatingTrainer:
                     batch.zeta_pde.reshape(-1, 1),
                 )
                 fields, derivatives = air_fields_with_derivatives(
-                    self.air_net, batch.zeta_pde, batch.t_pde, r0, scales,
+                    self.air_net, batch.zeta_pde, batch.t_pde, scales,
                     create_graph=True, time_input=case.time_input,
                 )
                 pde = pde_loss(
@@ -1081,7 +1077,7 @@ class AlternatingTrainer:
             if use_interface and batch.t_pde.numel():
                 air0 = self.air_net(
                     torch.zeros_like(batch.t_pde).reshape(-1, 1),
-                    batch.t_pde.reshape(-1, 1), r0.reshape(-1, 1), scales,
+                    batch.t_pde.reshape(-1, 1), scales,
                     time_input=case.time_input,
                 )
                 interface = interface_loss(
@@ -1291,10 +1287,9 @@ class AlternatingTrainer:
             radius=batch.radius_data, t=batch.t_data, contact=c_data, case=case
         )
         inside = inside.reshape(-1)
-        r0 = _full(case.charge_radius_m, batch.t_data)
         with torch.no_grad():
             fields = self.air_net(
-                zeta.detach(), batch.t_data.reshape(-1, 1), r0.reshape(-1, 1), scales,
+                zeta.detach(), batch.t_data.reshape(-1, 1), scales,
                 time_input=case.time_input,
             )
             rho_err, n_rho = masked_rmse(
@@ -1611,7 +1606,7 @@ class AlternatingTrainer:
         path.parent.mkdir(parents=True, exist_ok=True)
         payload = {
             "format": "spherical_blast_pinn.contact_air_checkpoint",
-            "version": 5,
+            "version": 6,
             "loop": self.loop,
             "stage_state": self.stage_state,
             "term_plan": self.term_plan.as_dict(),
@@ -1654,10 +1649,10 @@ class AlternatingTrainer:
         payload = torch.load(path, map_location="cpu", weights_only=False)
         if payload.get("format") != "spherical_blast_pinn.contact_air_checkpoint":
             raise TrainingError(f"{path}: not a contact-air checkpoint")
-        if payload.get("version") != 5:
+        if payload.get("version") != 6:
             raise TrainingError(
                 f"{path}: checkpoint version {payload.get('version')!r} is not "
-                "supported. Retrain: version 5 uses uniform frame weighting "
+                "supported. Retrain with the current network definition (version 6) "
                 "without theta-cell weights"
             )
         if "experiment" in payload and not self.is_experiment:

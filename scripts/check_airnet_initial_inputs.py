@@ -70,47 +70,6 @@ def _norm_fields(fields, case) -> dict[str, np.ndarray]:
     }
 
 
-def common_r0_control(
-    net,
-    cases,
-    zeta: torch.Tensor,
-    common_r0: torch.Tensor,
-    scales_by_case: dict,
-) -> tuple[dict, dict]:
-    """Evaluate every case at its own t0 with a common physical R0.
-
-    The previous diagnostic used t=0 globally.  That is wrong: in similarity
-    mode the network time is (t-case.t0)/(T_star*64), so t=0 is not t0 unless
-    the case origin is zero.  Here each case keeps its own t0 and time_input;
-    only R0 is replaced.  The returned record includes the actual t, origin,
-    scale and scaled time, and the function hard-fails if scaled time is not
-    exactly zero.
-    """
-    records = {}
-    fields = {}
-    for case in cases:
-        t = torch.full_like(zeta, float(case.t0))
-        xt = net.scaled_time(t, case.time_input)
-        max_abs = float(xt.abs().max())
-        if max_abs != 0.0:
-            raise RuntimeError(
-                f"{case.case_id}: common-R0 control scaled_time is {max_abs}, "
-                "not zero; t must be the case t0"
-            )
-        records[case.case_id] = {
-            "t_s": float(case.t0),
-            "origin_s": float(case.time_input.origin),
-            "scale_s": float(case.time_input.scale),
-            "scaled_time_max_abs": max_abs,
-        }
-        with torch.no_grad():
-            fields[case.case_id] = net(
-                zeta, t, common_r0, scales_by_case[case.case_id],
-                time_input=case.time_input,
-            )
-    return records, fields
-
-
 def _case_record(trainer, case, zeta: torch.Tensor) -> dict:
     t = torch.full_like(zeta, float(case.t0))
     r0 = torch.full_like(zeta, float(case.charge_radius_m))
@@ -124,18 +83,18 @@ def _case_record(trainer, case, zeta: torch.Tensor) -> dict:
             time_input=case.time_input,
         )
         functional_live = net.forward_functional(
-            zeta, t, r0, scales, detach_parameters=False,
+            zeta, t, scales, detach_parameters=False,
             time_input=case.time_input,
         )
         # The same time input used by the ordinary evaluation/prediction path.
         xt = net.scaled_time(t, case.time_input)
 
     fields_from_helper, _ = air_fields_with_derivatives(
-        net, zeta, t, r0, scales, create_graph=False,
+        net, zeta, t, scales, create_graph=False,
         functional=False, time_input=case.time_input,
     )
     fields_from_helper_functional, _ = air_fields_with_derivatives(
-        net, zeta, t, r0, scales, create_graph=False,
+        net, zeta, t, scales, create_graph=False,
         functional=True, time_input=case.time_input,
     )
 
@@ -232,36 +191,14 @@ def main(argv=None) -> int:
             for case in cases
         }
 
-        # At each case's own t0 and fixed zeta, replace only the physical R0.
-        # t must be case.t0, not zero: t=0 would change scaled_time whenever
-        # the case origin is not zero.
-        common_r0 = torch.full_like(zeta, 0.5)
-        control_records, common_fields_raw = common_r0_control(
-            trainer.air_net, cases, zeta, common_r0, trainer._scales
-        )
-        common_fields = {
-            case.case_id: _norm_fields(common_fields_raw[case.case_id], case)
-            for case in cases
-        }
-        reference = common_fields[cases[0].case_id]
-        common_max = {
-            field: max(
-                float(np.max(np.abs(values[field] - reference[field])))
-                for values in common_fields.values()
-            )
-            for field in ("rho", "u", "p")
-        }
-
         records[label] = {
             "checkpoint": str(path),
             "checkpoint_sha256": _sha256(path),
             "time_input_mode": trainer.air_net.time_input_mode,
-            "r0_input_gate": trainer.air_net.r0_input_gate,
             "similarity_input_divisor": float(
                 trainer.air_net.similarity_input_divisor
             ),
             "cases": per_case,
-            "common_r0_control": control_records,
             "summary": {
                 "n_cases": len(cases),
                 "all_similarity_x_t_zero": all(
@@ -271,18 +208,6 @@ def main(argv=None) -> int:
                 "max_similarity_x_t_at_t0": max(
                     row["x_t_similarity_at_t0_max_abs"]
                     for row in per_case.values()
-                ),
-                "common_r0_control_all_scaled_time_zero": all(
-                    row["scaled_time_max_abs"] == 0.0
-                    for row in control_records.values()
-                ),
-                "common_r0_control_actual_t_matches_case_t0": all(
-                    row["t_s"] == row["origin_s"]
-                    for row in control_records.values()
-                ),
-                "common_r0_control_max_scaled_time": max(
-                    row["scaled_time_max_abs"]
-                    for row in control_records.values()
                 ),
                 "all_output_scales_equal": len({
                     tuple(row["output_scales"].values())
@@ -313,7 +238,6 @@ def main(argv=None) -> int:
                     for row in per_case.values()
                     for value in row["evaluation_minus_direct_rmse"].values()
                 ),
-                "common_r0_max_normalised_difference": common_max,
             },
         }
 
@@ -337,14 +261,8 @@ def main(argv=None) -> int:
             "zeta_grid": [float(v) for v in ZETAS],
             "zeta_grid_kind": "fixed internal normalised coordinate; not a physical radius",
             "t": "each case's physical t0",
-            "r0": "each case's actual charge radius, except the common-R0 control",
-            "common_r0_m": 0.5,
-            "common_r0_t": "each case's own t0; recorded and asserted scaled_time=0",
             "non_destructive": True,
-            "supersedes": (
-                "initial_input_checks_wrong_t0_control.json, which used t=0 "
-                "for the common-R0 control"
-            ),
+            "supersedes": "initial_input_checks_wrong_t0_control.json",
         },
         "models": records,
         "legacy_A_t0_time_argument": {

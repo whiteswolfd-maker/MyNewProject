@@ -97,8 +97,8 @@ def _residual_values(case, air, t, r, rc, rc_dot, rs, ds, scales, keep):
         raise RuntimeError(f"{case.case_id}: non-positive layer thickness on kept points")
     zeta = ((r - rc)[keep] / length).reshape(-1, 1)
     fields, derivatives = air_fields_with_derivatives(
-        air, zeta, t[keep], torch.full_like(t[keep], float(case.charge_radius_m)),
-        scales, create_graph=False, time_input=case.time_input,
+        air, zeta, t[keep], scales,
+        create_graph=False, time_input=case.time_input,
     )
     geometry = build_geometry(
         rc[keep].reshape(-1, 1), rc_dot[keep].reshape(-1, 1),
@@ -171,7 +171,7 @@ def _interface_values(case, contact, air, *, points: int):
         )
         air_fields = air(
             torch.zeros_like(t).reshape(-1, 1), t.reshape(-1, 1),
-            r0.reshape(-1, 1), scales, time_input=case.time_input,
+            scales, time_input=case.time_input,
         )
     velocity = (air_fields.velocity - c_fields.speed) / float(case.u_scale)
     pressure = (air_fields.pressure - c_fields.pressure) / float(case.p_scale)

@@ -106,7 +106,7 @@ def _contact_stage_forward(trainer, case, batch):
         c_fields.radius, c_fields.speed, rs, ds, batch.zeta_pde.reshape(-1, 1)
     )
     fields, derivatives = air_fields_with_derivatives(
-        air, batch.zeta_pde, batch.t_pde, r0, scales,
+        air, batch.zeta_pde, batch.t_pde, scales,
         create_graph=True, functional=True, time_input=case.time_input,
     )
     pde = pde_loss(fields=fields, derivatives=derivatives, geometry=geometry,

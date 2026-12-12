@@ -376,7 +376,6 @@ def _networks(section: Mapping[str, Any]):
     similarity_input_divisor = float(
         net_section.get("similarity_input_divisor", 64.0)
     )
-    r0_input_gate = str(net_section.get("r0_input_gate", "none"))
     contact_output = str(net_section.get("contact_output", "sigmoid_rs"))
     contact_time_features = str(contact_section.get("time_features", "linear"))
     contact_chebyshev_degree = int(contact_section.get("chebyshev_degree", 0))
@@ -390,9 +389,6 @@ def _networks(section: Mapping[str, Any]):
         contact_output=contact_output,
         time_features=contact_time_features,
         chebyshev_degree=contact_chebyshev_degree,
-        include_r0_feature=bool(
-            contact_section.get("include_r0_feature", True)
-        ),
     )
     air = AirNet(
         width=int(air_section.get("width", 32)),
@@ -401,8 +397,6 @@ def _networks(section: Mapping[str, Any]):
         time_reference_s=time_reference_s,
         time_input_mode=time_input_mode,
         similarity_input_divisor=similarity_input_divisor,
-        r0_input_gate=r0_input_gate,
-        include_r0=bool(air_section.get("include_r0", True)),
     )
     return contact, air
 
@@ -734,19 +728,6 @@ def command_train(args) -> int:
         "similarity_input_divisor": float(
             section.get("networks", {}).get("similarity_input_divisor", 64.0)
         ),
-        "r0_input_gate": str(
-            section.get("networks", {}).get("r0_input_gate", "none")
-        ),
-        "contact_include_r0_feature": bool(
-            section.get("networks", {}).get("contact", {}).get(
-                "include_r0_feature", True
-            )
-        ),
-        "air_include_r0": bool(
-            section.get("networks", {}).get("air", {}).get(
-                "include_r0", True
-            )
-        ),
         "learning_rate_priority": (
             "configured < --learning-rate (both) < --contact-learning-rate "
             "(ContactNet only)"
@@ -781,11 +762,10 @@ def _load_checkpoint(path: Path, contact: ContactNet, air: AirNet) -> dict[str, 
     payload = torch.load(path, map_location="cpu", weights_only=False)
     if payload.get("format") != "spherical_blast_pinn.contact_air_checkpoint":
         raise CommandError(f"{path}: not a contact-air checkpoint")
-    if payload.get("version") != 5:
+    if payload.get("version") != 6:
         raise CommandError(
             f"{path}: checkpoint version {payload.get('version')!r} is not supported; "
-            "retrain: version 5 uses uniform frame weighting without theta-cell "
-            "weights"
+            "retrain with the current network definition (version 6)"
         )
     _check_checkpoint_state(contact, payload["contact_net"], "contact_net", Path(path))
     _check_checkpoint_state(air, payload["air_net"], "air_net", Path(path))
@@ -871,7 +851,7 @@ def command_predict(args) -> int:
     )
     with torch.no_grad():
         air_fields = air(
-            z_tensor, t_tensor, r0, scales, time_input=case.time_input
+            z_tensor, t_tensor, scales, time_input=case.time_input
         )
     length = rs - c_fields.radius
     radius = c_fields.radius + z_tensor * length

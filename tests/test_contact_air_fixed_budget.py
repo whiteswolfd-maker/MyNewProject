@@ -40,7 +40,7 @@ def _write_checkpoint(
     path.parent.mkdir(parents=True, exist_ok=True)
     torch.save({
         "format": "spherical_blast_pinn.contact_air_checkpoint",
-        "version": 5,
+        "version": 6,
         "loop": int(loop),
         "config": {
             "loops": int(target_loops),
@@ -112,7 +112,7 @@ def _identity_payload(
         "experiment_id": experiment_id,
         "core": core,
         "core_sha256": ex.sha256_text(ex.canonical_json(core)),
-        "config_path": "configs/contact_air/experiments/r50_contact_cellscale.yaml",
+        "config_path": "configs/contact_air/r50_joint.yaml",
         "config_sha256": "candidate-config",
         "code": {"vcs": "none"},
     }
