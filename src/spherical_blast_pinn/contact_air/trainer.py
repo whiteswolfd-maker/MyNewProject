@@ -265,8 +265,13 @@ class TrainConfig:
     training_mode: str = "alternating"
     pressure_data_loss: str = "linear"
     physics_terms: str = "full"
+    joint_contact_physics: bool = False
 
     def __post_init__(self) -> None:
+        if not isinstance(self.joint_contact_physics, bool):
+            raise TrainingError("joint_contact_physics must be a boolean")
+        if self.joint_contact_physics and self.training_mode != "joint":
+            raise TrainingError("joint_contact_physics requires training_mode='joint'")
         for name in ("n_pde", "n_ic", "n_right", "n_data", "n_contact"):
             if int(getattr(self, name)) < 0:
                 raise TrainingError(f"{name} must be non-negative")
@@ -1018,10 +1023,10 @@ class AlternatingTrainer:
     ) -> tuple[TermResult, TermResult]:
         """Flow and interface terms for one joint backward.
 
-        The flow term uses a detached ContactNet geometry: the interface
-        network is supervised by the contact-interval data only, while the
-        flow network sees the current interface position and speed as fixed
-        boundary data.  Both terms share one graph and one backward pass.
+        With joint_contact_physics, the PDE in flow is differentiated once
+        for both networks. The second return value contains only the terms
+        exclusive to ContactNet. Air observations and interface matching
+        continue to treat geometry as fixed.
         """
         closure = self._closures[case.case_id]
         scales = self._scales[case.case_id]
@@ -1036,6 +1041,10 @@ class AlternatingTrainer:
         use_right = False if legacy_data_only else bool(plan.right)
         use_data = True if legacy_data_only else bool(plan.data)
         use_contact_data = bool(plan.contact_data)
+        share_pde = self.config.joint_contact_physics and use_pde
+        use_contact_ic = (
+            self.config.joint_contact_physics and not legacy_data_only and plan.contact_ic
+        )
 
         if use_data and batch.t_data.numel():
             r0d, rsd, dsd = self._contact_inputs(case, batch.t_data)
@@ -1057,10 +1066,12 @@ class AlternatingTrainer:
             r0, rs, ds = self._contact_inputs(case, batch.t_pde)
             c_fields = None
             if use_pde or use_interface:
-                c_fields = _detach_contact(self.contact_net(
+                c_fields = self.contact_net(
                     batch.t_pde.reshape(-1, 1), r0, rs, ds, closure,
-                    time_input=case.time_input, create_graph=False,
-                ))
+                    time_input=case.time_input, create_graph=share_pde,
+                )
+                if not share_pde:
+                    c_fields = _detach_contact(c_fields)
             if use_pde:
                 geometry = build_geometry(
                     c_fields.radius, c_fields.speed, rs, ds,
@@ -1081,7 +1092,7 @@ class AlternatingTrainer:
                     time_input=case.time_input,
                 )
                 interface = interface_loss(
-                    air_at_contact=air0, contact=c_fields, case=case
+                    air_at_contact=air0, contact=_detach_contact(c_fields), case=case
                 )
             if use_right:
                 right = right_loss(
@@ -1116,15 +1127,27 @@ class AlternatingTrainer:
             )
         else:
             contact = zero
+        if use_contact_ic:
+            # One independent initial position per case, regardless of how
+            # many PDE points or initial air observations were sampled.
+            t0 = batch.t_contact.new_full((1, 1), float(case.t0))
+            c0 = self.contact_net(
+                t0, *self._contact_inputs(case, t0), closure,
+                time_input=case.time_input, create_graph=True,
+            )
+            ic = contact_ic_loss(c0, case)
+            contact = TermResult(
+                total=contact.total + ic.total,
+                counts={**contact.counts, **ic.counts},
+                parts={**contact.parts, **ic.parts},
+            )
         return flow, contact
 
     def joint_step(self) -> dict[str, Any]:
         """One simultaneous flow + interface update.
 
-        A single total loss is differentiated once.  AirNet receives gradients
-        from the flow term; ContactNet receives gradients from the contact
-        interval term.  The two existing Adam optimizers are stepped together,
-        preserving checkpoint compatibility with the alternating trainer.
+        The shared PDE is counted in flow only, so air_loss + contact_loss
+        still equals the objective passed to backward.
         """
         batches = self._batches()
         lambda_pde, lambda_data = schedule_weights(
@@ -1164,11 +1187,15 @@ class AlternatingTrainer:
         self.opt_air.step()
         self.opt_contact.step()
         self.loop += 1
-        parts = {**flow_total.parts, **contact_total.parts}
-        counts = {**flow_total.counts, **contact_total.counts}
         record = {
             "loop": self.loop,
             "training_mode": "joint",
+            "joint_contact_physics": self.config.joint_contact_physics,
+            "shared_pde": (
+                self.config.joint_contact_physics and self.term_plan.pde
+                and self.config.physics_terms != "data_only"
+            ),
+            "total_loss": float(total.detach()),
             "physics_terms": self.config.physics_terms,
             "phase_weighting": "uniform",
             "contact_normalization": self.config.contact_normalization,
@@ -1700,6 +1727,11 @@ class AlternatingTrainer:
                 "validation frames would change"
             )
         saved_config = payload.get("config", {})
+        if saved_config.get("joint_contact_physics", False) != self.config.joint_contact_physics:
+            raise TrainingError(
+                f"{path}: checkpoint joint_contact_physics differs from the "
+                "current objective. Start a fresh run or use the original configuration."
+            )
         for key in (
             "validation_holdout_fraction", "validation_data_points",
             "validation_contact_points", "n_schedule", "n_pde", "n_ic",

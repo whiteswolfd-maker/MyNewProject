@@ -1,6 +1,6 @@
 # 单半径 R50：ContactNet + AirNet 完整设计（从头到尾）
 
-本文记录当前实际跑通的**单半径 R50** 方案：只用 R50 数据训练。
+本文记录当前配置的**单半径 R50** 方案：只用 R50 数据训练。
 对应代码在 `src/spherical_blast_pinn/contact_air/`。
 
 这不是旧的交替训练版本。当前版本的关键约定是：
@@ -9,7 +9,7 @@
 τ = (t - t0) / (t_end - t0) ∈ [0, 1]
 R_c = R0 + (R_s - R0) * sigmoid(raw)
 联合训练：一次 backward，两个 Adam 同时 step
-接触损失：区间 ReLU，按 R0 归一化
+接触网络的梯度来自区间监督、独立位置初值和共享 PDE 残差
 空气初值：用 t0 时刻的实测数据，不用均匀分离态
 没有 cap，没有 holdout，只训练单半径 R50
 ```
@@ -22,7 +22,7 @@ R_c = R0 + (R_s - R0) * sigmoid(raw)
 外激波 `R_s(t)` 和空气场 `(rho,u,p)`；用前置解给出 `t0, Rc0, R_sep` 和
 归一化尺度；用 ContactNet 预测 `R_c(t)`，用 AirNet 在移动坐标
 `ζ=(r-R_c)/(R_s-R_c)` 上预测空气场；用球对称 Euler 残差、接触界面条件、
-有限马赫 RH 激波条件、空气数据和接触区间数据联合训练。`R_s(t)` 和 `D_s(t)`
+有限马赫 RH 激波条件、空气数据、接触区间数据和接触初值联合训练。`R_s(t)` 和 `D_s(t)`
 始终是数据，不是网络输出。
 
 ---
@@ -467,7 +467,9 @@ L_flow = λ_pde * L_pde
 ```
 
 ```text
-L_contact = w_c * mean_i [
+L_contact = w_c * L_interval + L_contact_ic
+L_contact_ic = ((R_c(t0) - Rc0) / case.length_scale)^2
+L_interval = mean_i [
     (ReLU(low_i - R_c,i)/R0)^2
   + (ReLU(R_c,i - up_i)/R0)^2
 ]
@@ -481,6 +483,19 @@ normalization = charge_radius (R0)
 loss_shape = quadratic
 beta = 1.0
 ```
+
+`r50_joint.yaml` 启用 `training.joint_contact_physics: true`。每个算例单独在
+`t0` 求一次接触位置，用已有的 `contact_ic_loss` 和前置模块给出的 `Rc0` 计算
+初值损失，系数为 1。该项独立于首帧区间标签和空气观测。区间权重只作用于
+`L_interval`。
+
+参照 Xing 等（[预印本](https://arxiv.org/abs/2508.07633)，式 3.9）的三类
+界面监督，ContactNet 接收区间、位置初值和方程残差的梯度。这里两个网络
+共用同一个 PDE 残差，沿用已有的 `λ_pde`，仅在 `L_flow` 中计一次。日志中
+`contact_loss` 只计接触网络独有的两项，`air_loss` 包含共享项。两者相加
+等于 `total_loss`。可在 `contact_parts.contact_ic` 查看初值误差，在
+`shared_pde` 确认是否共享方程残差。`no_pde` 不计算方程残差，`data_only`
+不启用这两项物理约束。
 
 ### 7.2 权重 schedule
 
@@ -553,7 +568,7 @@ L_RH = mean(((rho_air - rho_rh)/rho_scale)^2)
 ζ = (r - R_c(pred)) / (R_s - R_c(pred))
 ```
 
-- `R_c(pred)` 在 flow 分支里被 detach，作为固定几何；
+- `R_c(pred)` 在空气数据项里被 detach，作为固定几何；
 - 只用 `0<=ζ<=1` 的点；
 - 域外点计数后排除，不 clamp；
 - 整批都在域外则硬失败。
@@ -575,7 +590,7 @@ p:   mean_valid((ln(max(p,p_amb)) - ln(max(p_data,p_amb)))^2)
 
 ```text
 d_i = max(low_i - R_c,i, 0) + max(R_c,i - up_i, 0)
-L_contact = mean_i (d_i / R0)^2
+L_interval = mean_i (d_i / R0)^2
 ```
 
 区间内为零，区间外才有惩罚。R0 是装药半径，当前为 0.05 m；接触单元宽
@@ -632,20 +647,23 @@ validate_every : 0
 每个 joint step：
 
 1. 采样一个 `CaseBatch`；
-2. ContactNet 在 PDE 时刻算 `R_c, R_c_dot`，**detach** 后送入几何；
+2. ContactNet 在 PDE 时刻算 `R_c, R_c_dot`，保留两者的计算图并送入 PDE 几何；
 3. AirNet 在 `(ζ,t)` 上算场和 `t/ζ` 导数；
 4. 组装 `L_pde`、`L_interface`、`L_RH`、`L_air_data`，得到 `L_flow`；
-5. ContactNet 在接触标签时刻重新算 `R_c`（**不 detach**），算区间损失；
+5. ContactNet 在接触标签时刻重新算 `R_c`，计算区间损失，并在初始时刻另算位置初值损失；
 6. `L_total = L_flow + L_contact`，一次 `backward()`；
 7. 检查两个网络都有有限梯度；
 8. `opt_air.step()` 和 `opt_contact.step()` 同时更新。
 
 因此：
 
-- AirNet 只从 flow 项拿梯度；
-- ContactNet 只从接触区间项拿梯度；
-- 接触项的 `R_c` 是 live 的，flow 项的 `R_c` 是 detached 的；
-- 没有交替 stage，没有 contact IC 项，没有 uniform air IC 项。
+- PDE 残差同时更新 AirNet 与 ContactNet。
+- 空气数据、界面相容和右边界项只更新 AirNet。空气初始帧仍按观测处理。
+- 区间监督和接触位置初值只更新 ContactNet。
+
+新配置单独输出到 `outputs/r50_joint_shared_pde_ic`。未设置该开关的旧配置
+仍沿用原训练路径。恢复训练时会校验开关，旧版区间监督检查点不能接着用于
+本次新目标的训练。
 
 训练分两段：
 
@@ -665,12 +683,12 @@ PYTHONPATH=src python -m spherical_blast_pinn.contact_air.cli train \
   --config configs/contact_air/r50_joint.yaml --cases all
 
 # 保存 3300 快照（trainer 只写 last.pt）
-cp outputs/r50_joint/last.pt outputs/r50_joint/last_3300.pt
+cp outputs/r50_joint_shared_pde_ic/last.pt outputs/r50_joint_shared_pde_ic/last_3300.pt
 
 # 第二段：3300 -> 6600；resume 的目标是绝对总轮数
 PYTHONPATH=src python -m spherical_blast_pinn.contact_air.cli train \
   --config configs/contact_air/r50_joint.yaml --cases all \
-  --resume outputs/r50_joint/last_3300.pt --max-loops 6600
+  --resume outputs/r50_joint_shared_pde_ic/last_3300.pt --max-loops 6600
 ```
 
 `training.loops: 3300` 是单次命令的绝对目标；第二段必须用 `--max-loops 6600`
@@ -719,7 +737,9 @@ coverage = 区间内帧数 / 983
 
 ---
 
-## 11. 最终结果
+## 11. 旧版联合训练结果
+
+第 11、12 节保留启用共享残差与接触初值之前的历史记录。新配置尚未完成正式训练，不能沿用这些结果。
 
 ### 11.1 接触面
 
@@ -842,10 +862,8 @@ outputs/empirical_comparison_r50/peak_overpressure_vs_Z.png
    独立实验验证常数。
 6. 产物区用均匀状态 + JWL 等熵线闭合，不解析产物区的粘性、热传导、混合和
    内部激波；真实膨胀存在熵增。
-7. **joint 模式是单向耦合**：`_joint_terms` 在进入 PDE/界面/RH 前 detach 了
-   ContactNet 几何，ContactNet 只受接触标签监督；AirNet 才受物理损失监督。
-   “两个网络一起 backward”不等于物理损失会修正接触面。交替模式的 ContactNet
-   阶段会用到 PDE/界面；论文不能宣称物理约束帮助接触面。
+7. 共享残差为接触网络提供了额外梯度。是否改善接触面重构精度仍需在相同
+   数据划分下比较。初始位置目标和首帧区间标签来自不同来源，可能存在偏差。
 
 ---
 

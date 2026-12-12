@@ -38,7 +38,7 @@ contact_air:
     similarity_input_divisor: 64.0
     time_input: similarity
     time_reference_s: 0.01
-  output_dir: outputs/r50_joint
+  output_dir: outputs/r50_joint_shared_pde_ic
   precursor:
     air:
       density: 1.225
@@ -97,6 +97,7 @@ contact_air:
     pressure_data_loss: log
     seed: 20261110
     training_mode: joint
+    joint_contact_physics: true
     validate_every: 0
   validation:
     contact_points: 0

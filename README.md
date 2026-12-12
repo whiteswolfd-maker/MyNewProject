@@ -1,7 +1,12 @@
 # 一维球对称 TNT 空气爆炸：ContactNet + AirNet PINN
 
-本仓库使用单半径 R50 的一维球对称径向 ALE 数据，用共享的 ContactNet 与
-AirNet 交替训练。
+单半径 R50 主配置 [r50_joint.yaml](configs/contact_air/r50_joint.yaml) 使用
+ContactNet 和 AirNet 联合训练。`training.joint_contact_physics: true` 使
+ContactNet 接收接触区间、独立位置初值和共享方程残差的梯度。两个网络只计算
+一次共享残差。新结果写入 `outputs/r50_joint_shared_pde_ic`，请勿混用旧结果。
+
+下文的默认网络和交替训练说明适用于原有对照配置。联合训练的网络结构、
+损失项、梯度传播与续训约定见[单半径设计第 5 至 9 节](docs/single_radius_r50_design.md)。
 
 所有内部物理量采用 SI：米、秒、kg/m³、m/s、Pa。压力一律为绝对压力；超压只在
 输出诊断时形成，不进入 EOS/PDE/RH。
@@ -488,7 +493,7 @@ src/spherical_blast_pinn/
     mapping.py     zeta 映射与三条空气残差
     losses.py      AirNet/ContactNet 损失、有限马赫数 RH、数据坐标
     sampling.py    帧优先采样、标签时刻、右边界资格
-    trainer.py     两个持久 Adam 的交替训练、隔离检查、检查点
+    trainer.py     联合与交替训练、梯度检查、检查点
     cli.py         precheck/build-cache/train/predict/evaluate
     experiments.py      版本化 split manifest、固定标签池、审计、身份、矩阵
     experiment_eval.py  固定验证/测试/gap 评价、覆盖率、选模门槛、补充 PDE 诊断
