@@ -346,7 +346,11 @@ def test_field_zscore_decoding_and_data_loss(tmp_path):
         err = (pred.flatten()[mask] - mean) / std - (target - mean) / std
         assert loss.parts["data_" + key] == pytest.approx(err.square().mean().item())
     assert (fields.density > 0).all() and (fields.pressure > 0).all()
+    assert trainer.config.pressure_data_loss == "linear"
+    flow, _ = trainer._joint_terms(case, batch, lambda_pde=0.4, lambda_data=0.6)
+    assert flow.parts["data_p"] == pytest.approx(loss.parts["data_p"])
     log_loss = air_data_loss(air, batch, case, scales, contact, pressure_loss="log")
+    assert flow.parts["data_p"] != pytest.approx(log_loss.parts["data_p"])
     mask = inside.flatten() & batch.valid_p.flatten()
     err = (fields.pressure.flatten()[mask].clamp_min(1).log()
            - batch.p_data.flatten()[mask].clamp_min(case.ambient_pressure).log())
@@ -363,3 +367,10 @@ def test_field_zscore_rejects_corrupt_statistics(tmp_path):
         cli._load_checkpoint(path, trainer.contact_net, trainer.air_net)
     with pytest.raises(TrainingError, match="field statistics"):
         trainer.load(path)
+
+
+def test_r50_mse_refuses_log_pressure_resume(tmp_path):
+    legacy = _joint(tmp_path, pressure_data_loss="log")
+    path = legacy.save(tmp_path / "log_pressure.pt")
+    with pytest.raises(TrainingError, match="pressure_data_loss"):
+        _joint(tmp_path).load(path)

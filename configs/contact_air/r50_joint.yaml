@@ -37,7 +37,7 @@ contact_air:
     dtype: float64
     time_input: zscore
     time_reference_s: 0.01
-  output_dir: outputs/r50_joint_field_zscore
+  output_dir: outputs/r50_joint_field_zscore_mse
   precursor:
     air:
       density: 1.225
@@ -94,7 +94,7 @@ contact_air:
     loops: 6600
     first_stage_loops: 3300
     n_schedule: 3300
-    pressure_data_loss: log
+    pressure_data_loss: linear
     seed: 20261110
     training_mode: joint
     joint_contact_physics: true
@@ -104,7 +104,7 @@ contact_air:
   experiments:
     split_on_train: true
     allow_joint: true
-    output_root: outputs/r50_joint_field_zscore
+    output_root: outputs/r50_joint_field_zscore_mse
     split_seed: 20261201
     block_frames: 10
     n_strata: 3

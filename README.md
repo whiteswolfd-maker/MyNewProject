@@ -7,7 +7,8 @@ ContactNet 和 AirNet 联合训练。主配置使用 `time_input: zscore`，按�
 
 主配置使用 `networks.air.field_normalization: zscore`。密度、速度、压力分别按
 本次实验可用的有效训练观测点标准化。验证、测试及预测使用同一组训练统计量。
-密度和压力恢复物理单位后保持正值。压力观测损失仍使用对数差。
+密度和压力恢复物理单位后保持正值。三个流场变量的观测损失均使用标准化后的均方误差。
+本次切换了压力观测损失，原对数损失检查点不能用于本配置续训。
 旧配置默认使用 `physical`，切换标准化方式需重新训练。详见
 [设计说明第 5.2 节](docs/single_radius_r50_design.md)。
 
@@ -16,7 +17,7 @@ ContactNet 和 AirNet 联合训练。主配置使用 `time_input: zscore`，按�
 
 主配置的 `train` 命令按连续时间块固定划分训练集、验证集、测试集，
 目标占比依次为 70%、15%、15%。每 100 轮验证一次，训练阶段不评价测试集。
-新结果保存在 `outputs/r50_joint_field_zscore`。训练结束后通过 `evaluate-split`
+新结果保存在 `outputs/r50_joint_field_zscore_mse`。训练结束后通过 `evaluate-split`
 评价固定测试集。划分细节与取整见[设计说明第 3.1 节](docs/single_radius_r50_design.md)。
 
 下文的默认网络和交替训练说明适用于原有对照配置。联合训练的网络结构、

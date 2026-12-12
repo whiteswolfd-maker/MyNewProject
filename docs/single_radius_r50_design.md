@@ -623,20 +623,18 @@ L_RH = mean(((rho_air - rho_rh)/rho_scale)^2)
 ```text
 rho: mean_valid(((rho-rho_data)/σ_rho)^2)
 u:   mean_valid(((u-u_data)/σ_u)^2)
-p:   mean_valid((ln(max(p,1 Pa)) - ln(max(p_data,p_amb)))^2)
+p:   mean_valid(((p-p_data)/σ_p)^2)
 ```
 
-预测值与观测值采用相同的标准化，二者相减时均值抵消。压力观测项仍使用还原到物理单位后的对数差。
+预测值和观测值采用同一组训练统计量，二者相减时均值抵消。
+主配置显式设置 `training.pressure_data_loss: linear`。压力和另外两个变量
+一样按各自的训练标准差缩放残差，再计算有效观测点的均方误差。
+压力观测项不取对数，也不应用旧对数损失的截断下限。网络仍输出正的绝对压力。
+初值、方程残差和评价指标的定义保持不变。
 
-旧版训练曾出现晚期压力预测明显偏低但归一化线性损失仍很小的现象。
-当固定压力尺度远大于观测值时，同样的相对误差在小数值样本上贡献很小。
-对数差比较的是预测与标签的比值。这里仅压力观测项使用自然对数，
-网络仍然输出绝对压力。初值、方程残差和报告中的压力 RMSE 各自保留原定义。
-
-根据 `losses.py::air_data_loss`，预测值的对数下限为 1 Pa，标签的
-下限为环境压力。二者不同。如果标签低于环境压力，该观测项会丢失低于
-环境压力的差异。旧项目记录中压力误差曾由 0.013 降至约 0.001，
-这些数字没有在当前配置和数据划分下重新验证。
+旧版采用固定物理尺度时，曾记录晚期压力偏低而线性损失仍很小的现象。
+本次使用训练标准差，尚无正式训练结果。此前对数损失的结果不能代表当前配置。
+新实验使用单独的输出目录，续训要求检查点和当前配置的压力损失类型一致。
 
 ### 7.6 接触损失
 
@@ -700,7 +698,7 @@ validate_every : 100
 3. 接触分支对空气量及其导数截断梯度，用接触损失反传。
 4. 检查两侧梯度后更新两个 Adam 优化器。
 
-新结果写入 `outputs/r50_joint_field_zscore`。每 100 轮使用固定验证集评价；
+新结果写入 `outputs/r50_joint_field_zscore_mse`。每 100 轮使用固定验证集评价；
 仅当满足覆盖率要求且分数改进时保存 `best.pt`。`last.pt` 用于续训。
 恢复时核对划分清单、训练配置、数据及检查点身份，旧版全数据训练
 的权重不能用于这组独立评价。使用 30 维时间特征的检查点与当前输入层不兼容。
@@ -723,12 +721,12 @@ PYTHONPATH=src python -m spherical_blast_pinn.contact_air.cli train \
   --config configs/contact_air/r50_joint.yaml --cases all
 
 # 保存 3300 快照（保留该阶段末尾状态）
-cp outputs/r50_joint_field_zscore/last.pt outputs/r50_joint_field_zscore/last_3300.pt
+cp outputs/r50_joint_field_zscore_mse/last.pt outputs/r50_joint_field_zscore_mse/last_3300.pt
 
 # 第二段：3300 -> 6600；resume 的目标是绝对总轮数
 PYTHONPATH=src python -m spherical_blast_pinn.contact_air.cli train \
   --config configs/contact_air/r50_joint.yaml --cases all \
-  --resume outputs/r50_joint_field_zscore/last_3300.pt --max-loops 6600
+  --resume outputs/r50_joint_field_zscore_mse/last_3300.pt --max-loops 6600
 ```
 
 `training.loops` 记录总计划 6600 轮。`first_stage_loops` 设置首次暂停位置，
@@ -900,8 +898,7 @@ outputs/empirical_comparison_r50/peak_overpressure_vs_Z.png
 
 1. 接触标签只有 0 或 1 个单元宽；`alpha=0.5` 界面不是标签，区间中点也不是。
 2. 早期接触误差受帧相位影响大；单帧离群可达 20 cell。
-3. 压力数据用 log 损失是为了避免压力塌缩；它改变了损失的数值形状，但没有
-   改变压力正性约束。
+3. 标准化压力均方误差衡量相对于训练标准差的偏差。它不能直接解释为逐点相对误差。
 4. 激波 `R_s` 和 `D_s` 是数据，不是网络预测；模型是“给定实测激波轨迹求
    空气场和接触面”，不是自主激波预报。
 5. `epsilon` 的 200、接触阈值 0.95、激波 prominence 8 都是配置选择，不是
