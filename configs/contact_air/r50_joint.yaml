@@ -37,7 +37,7 @@ contact_air:
     dtype: float64
     time_input: zscore
     time_reference_s: 0.01
-  output_dir: outputs/r50_joint_field_zscore_mse
+  output_dir: outputs/r50_joint_r0_losses
   precursor:
     air:
       density: 1.225
@@ -88,6 +88,7 @@ contact_air:
     contact_loss_beta: 1.0
     contact_loss_shape: quadratic
     contact_normalization: charge_radius
+    contact_ic_normalization: charge_radius
     gradient_clip: 0.0
     learning_rate: 0.0001
     log_every: 50
@@ -104,7 +105,7 @@ contact_air:
   experiments:
     split_on_train: true
     allow_joint: true
-    output_root: outputs/r50_joint_field_zscore_mse
+    output_root: outputs/r50_joint_r0_losses
     split_seed: 20261201
     block_frames: 10
     n_strata: 3

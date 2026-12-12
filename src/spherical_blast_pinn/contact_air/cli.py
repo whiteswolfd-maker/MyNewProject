@@ -437,6 +437,9 @@ def _train_config(
         "contact_normalization": str(
             training.get("contact_normalization", "separation_radius")
         ),
+        "contact_ic_normalization": str(
+            training.get("contact_ic_normalization", "separation_radius")
+        ),
         "contact_loss_shape": str(
             training.get("contact_loss_shape", "quadratic")
         ),
@@ -723,6 +726,7 @@ def command_train(args) -> int:
         "target_loop": int(train_config.loops),
         "contact_data_weight": float(train_config.contact_data_weight),
         "contact_normalization": str(train_config.contact_normalization),
+        "contact_ic_normalization": train_config.contact_ic_normalization,
         "contact_loss_shape": str(train_config.contact_loss_shape),
         "contact_loss_beta": float(train_config.contact_loss_beta),
         "contact_smooth_l1_delta": float(

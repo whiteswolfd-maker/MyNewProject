@@ -302,6 +302,7 @@ class TrainConfig:
     validation_contact_points: int = 256
     contact_data_weight: float = 1.0
     contact_normalization: str = "separation_radius"
+    contact_ic_normalization: str = "separation_radius"
     contact_loss_shape: str = "quadratic"
     contact_loss_beta: float = 1.0
     contact_smooth_l1_delta: float = 1.0
@@ -353,6 +354,10 @@ class TrainConfig:
             raise TrainingError(
                 "contact_normalization must be 'separation_radius', "
                 "'interval_width' or 'charge_radius'"
+            )
+        if self.contact_ic_normalization not in ("separation_radius", "charge_radius"):
+            raise TrainingError(
+                "contact_ic_normalization must be 'separation_radius' or 'charge_radius'"
             )
         if self.contact_loss_shape not in ("quadratic", "smooth_l1"):
             raise TrainingError(
@@ -937,7 +942,9 @@ class AlternatingTrainer:
             t0.reshape(-1, 1), r00, rs0, ds0, closure,
             time_input=case.time_input, create_graph=True,
         )
-        ic = contact_ic_loss(c0, case)
+        ic = contact_ic_loss(
+            c0, case, normalization=self.config.contact_ic_normalization,
+        )
         if plan.interface and batch.t_pde.numel():
             air0 = self.air_net.forward_functional(
                 torch.zeros_like(batch.t_pde).reshape(-1, 1),
@@ -1234,7 +1241,9 @@ class AlternatingTrainer:
                 t0, *self._contact_inputs(case, t0), closure,
                 time_input=case.time_input, create_graph=True,
             )
-            ic = contact_ic_loss(c0, case)
+            ic = contact_ic_loss(
+                c0, case, normalization=self.config.contact_ic_normalization,
+            )
             contact = TermResult(
                 total=contact.total + ic.total,
                 counts={**contact.counts, **ic.counts},
@@ -1314,6 +1323,7 @@ class AlternatingTrainer:
             "physics_terms": self.config.physics_terms,
             "phase_weighting": "uniform",
             "contact_normalization": self.config.contact_normalization,
+            "contact_ic_normalization": self.config.contact_ic_normalization,
             "contact_loss_shape": self.config.contact_loss_shape,
             "contact_loss_beta": float(self.config.contact_loss_beta),
             "contact_smooth_l1_delta": float(
@@ -1357,6 +1367,7 @@ class AlternatingTrainer:
             "physics_terms": self.config.physics_terms,
             "phase_weighting": "uniform",
             "contact_normalization": self.config.contact_normalization,
+            "contact_ic_normalization": self.config.contact_ic_normalization,
             "contact_loss_shape": self.config.contact_loss_shape,
             "contact_loss_beta": float(self.config.contact_loss_beta),
             "contact_smooth_l1_delta": float(
@@ -1877,6 +1888,7 @@ class AlternatingTrainer:
             )
         for key, default in (
             ("contact_normalization", "separation_radius"),
+            ("contact_ic_normalization", "separation_radius"),
             ("contact_loss_shape", "quadratic"),
             ("contact_target", "interval"),
             ("contact_point_scale", "separation_radius"),

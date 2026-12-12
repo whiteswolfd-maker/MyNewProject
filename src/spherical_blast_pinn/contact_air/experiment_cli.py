@@ -954,6 +954,8 @@ def command_run_experiment(args) -> int:
             "training_mode": train_config.training_mode,
             "joint_pde_paths": train_config.joint_pde_paths,
             "joint_air_ic_source": train_config.joint_air_ic_source,
+            "contact_normalization": train_config.contact_normalization,
+            "contact_ic_normalization": train_config.contact_ic_normalization,
             "joint_contact_physics": train_config.joint_contact_physics,
             "cli_learning_rate": getattr(train_options, "learning_rate", None),
             "cli_contact_learning_rate": getattr(train_options, "contact_learning_rate", None),
@@ -1664,7 +1666,7 @@ def _training_identity_snapshot(
         for key in (
             "n_pde", "n_ic", "n_right", "n_data", "n_contact", "loops",
             "learning_rate", "n_schedule", "seed", "gradient_clip",
-            "contact_data_weight", "contact_normalization",
+            "contact_data_weight", "contact_normalization", "contact_ic_normalization",
             "contact_loss_shape", "contact_loss_beta", "training_mode",
         )
     }
@@ -1700,7 +1702,7 @@ def _training_identity_snapshot(
             key: train_config.get(key)
             for key in (
                 "loops", "seed", "contact_data_weight",
-                "contact_normalization", "contact_loss_shape",
+                "contact_normalization", "contact_ic_normalization", "contact_loss_shape",
                 "training_mode",
             )
         },
@@ -1815,7 +1817,7 @@ def _fixed_budget_run_checks(
         for key in (
             "n_pde", "n_ic", "n_right", "n_data", "n_contact", "loops",
             "learning_rate", "n_schedule", "contact_data_weight",
-            "contact_normalization", "contact_loss_shape", "training_mode",
+            "contact_normalization", "contact_ic_normalization", "contact_loss_shape", "training_mode",
         ):
             if key in train_config and checkpoint_config.get(key) != train_config[key]:
                 problems.append(

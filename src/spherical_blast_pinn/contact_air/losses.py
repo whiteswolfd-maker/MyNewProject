@@ -402,10 +402,18 @@ def air_data_loss(
     return TermResult(total=total, counts=counts, parts=parts)
 
 
-def contact_ic_loss(contact: ContactFields, case: CaseData) -> TermResult:
-    """Initial condition constrains the contact position only."""
+def contact_ic_loss(
+    contact: ContactFields, case: CaseData, *, normalization: str = "separation_radius",
+) -> TermResult:
+    """Keep the theoretical position at t0 as target regardless of error scale."""
+    if normalization == "charge_radius":
+        scale = case.charge_radius_m
+    elif normalization == "separation_radius":
+        scale = case.length_scale
+    else:
+        raise LossError(f"unknown contact IC normalization {normalization!r}")
     target_radius = float(case.precursor["Rc0"])
-    term = _mse(contact.radius - target_radius, case.length_scale)
+    term = _mse(contact.radius - target_radius, scale)
     return TermResult(
         total=term, counts={"contact_ic": int(contact.radius.numel())},
         parts={"contact_ic": float(term.detach())},

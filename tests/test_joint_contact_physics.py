@@ -50,6 +50,43 @@ def test_full_joint_shares_one_pde_and_keeps_other_flow_terms_isolated(tmp_path)
         assert torch.isfinite(grad).all() and grad.count_nonzero() > 0
 
 
+def test_r50_contact_losses_use_r0_without_moving_initial_target(tmp_path):
+    trainer = _joint(tmp_path, "no_pde")
+    case, batch = trainer._batches()[0]
+    assert trainer.config.contact_normalization == "charge_radius"
+    assert trainer.config.contact_ic_normalization == "charge_radius"
+    _, terms = trainer._joint_terms(case, batch, lambda_pde=0.0, lambda_data=1.0)
+
+    def radius(times):
+        t = times.reshape(-1, 1)
+        return trainer.contact_net(
+            t, *trainer._contact_inputs(case, t), trainer._closures[case.case_id],
+            time_input=case.time_input, create_graph=False,
+        ).radius.detach().flatten()
+
+    r0 = case.charge_radius_m
+    target = case.precursor["Rc0"]
+    assert r0 != pytest.approx(target) and r0 != pytest.approx(case.length_scale)
+    initial = radius(batch.t_contact.new_full((1,), case.t0)).item()
+    assert terms.parts["contact_ic"] == pytest.approx(((initial - target) / r0) ** 2)
+    pred = radius(batch.t_contact)
+    distance = ((batch.low_contact.flatten() - pred).relu()
+                + (pred - batch.up_contact.flatten()).relu())
+    assert distance.max() > 0
+    assert terms.parts["contact_data"] == pytest.approx((distance / r0).square().mean().item())
+
+
+def test_r50_refuses_legacy_contact_ic_scale_on_resume(tmp_path):
+    old = _joint(tmp_path, contact_ic_normalization="separation_radius")
+    path = old.save(tmp_path / "old_scale.pt")
+    payload = torch.load(path, weights_only=False)
+    del payload["config"]["contact_ic_normalization"]
+    torch.save(payload, path)
+    old.load(path)
+    with pytest.raises(TrainingError, match="contact_ic_normalization"):
+        _joint(tmp_path).load(path)
+
+
 def test_initial_position_is_independent_of_interval_data_and_pde(tmp_path):
     trainer = _joint(tmp_path, "no_pde", contact_data_weight=0.0)
     case, batch = trainer._batches()[0]
@@ -239,6 +276,8 @@ def test_r50_frame_split_and_ordinary_train_entry(tmp_path, monkeypatch):
         assert scaled.std(unbiased=False).item() == pytest.approx(1)
         derivative, = torch.autograd.grad(scaled.sum(), t)
         torch.testing.assert_close(derivative, torch.full_like(t, 1 / times.std()))
+    metadata = read("run_metadata.json")
+    assert metadata["contact_ic_normalization"] == metadata["contact_normalization"] == "charge_radius"
     assert read("run_status.json")["state"] == "paused"
     assert read("validation_report.json")["split"] == "validation"
     assert not (run / "test_report.json").exists()

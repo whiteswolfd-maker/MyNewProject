@@ -491,7 +491,7 @@ L_flow = λ_pde * L_pde_air
 
 ```text
 L_contact = w_c * L_interval + L_contact_ic + λ_pde * L_pde_contact
-L_contact_ic = ((R_c(t0) - Rc0) / case.length_scale)^2
+L_contact_ic = ((R_c(t0) - Rc0) / R0)^2
 L_interval = mean_i [
     (ReLU(low_i - R_c,i)/R0)^2
   + (ReLU(R_c,i - up_i)/R0)^2
@@ -502,7 +502,8 @@ L_interval = mean_i [
 
 ```text
 w_c = contact_data_weight = 1.0
-normalization = charge_radius (R0)
+contact_normalization = charge_radius (R0)
+contact_ic_normalization = charge_radius (R0)
 loss_shape = quadratic
 beta = 1.0
 ```
@@ -643,10 +644,15 @@ d_i = max(low_i - R_c,i, 0) + max(R_c,i - up_i, 0)
 L_interval = mean_i (d_i / R0)^2
 ```
 
-区间内为零，区间外才有惩罚。R0 是装药半径，当前为 0.05 m；接触单元宽
-`Δr=R0/500=1e-4 m`，所以 `(d/R0)^2 = (d/500Δr)^2`，损失天然以 500 个
-“半单元”为单位。训练日志里的 `contact_data_cells_rmse` 是换算后的单元数，
-仅用于诊断。
+区间内为零，区间外才有惩罚。主配置用原始半径 `R0` 作为两项位置误差的
+共同参考长度。这个选择使同样大小的位置偏差在平方前采用相同尺度。
+`R0` 也是输出映射的下界，`Rc0` 是 `t0` 时刻的理论位置目标。
+网络输出映射和评价指标不变。训练日志里的 `contact_data_cells_rmse`
+以单元宽度计，仅用于诊断。
+
+旧配置省略 `contact_ic_normalization` 时，初值误差仍默认除以 `R_sep`。
+相同的初值位置偏差在新配置下的损失为原值的 `(R_sep/R0)^2` 倍。
+切换尺度后应在新目录从头训练。续训时会检查两个归一化设置是否与检查点一致。
 
 ---
 
@@ -698,7 +704,7 @@ validate_every : 100
 3. 接触分支对空气量及其导数截断梯度，用接触损失反传。
 4. 检查两侧梯度后更新两个 Adam 优化器。
 
-新结果写入 `outputs/r50_joint_field_zscore_mse`。每 100 轮使用固定验证集评价；
+新结果写入 `outputs/r50_joint_r0_losses`。每 100 轮使用固定验证集评价；
 仅当满足覆盖率要求且分数改进时保存 `best.pt`。`last.pt` 用于续训。
 恢复时核对划分清单、训练配置、数据及检查点身份，旧版全数据训练
 的权重不能用于这组独立评价。使用 30 维时间特征的检查点与当前输入层不兼容。
@@ -721,12 +727,12 @@ PYTHONPATH=src python -m spherical_blast_pinn.contact_air.cli train \
   --config configs/contact_air/r50_joint.yaml --cases all
 
 # 保存 3300 快照（保留该阶段末尾状态）
-cp outputs/r50_joint_field_zscore_mse/last.pt outputs/r50_joint_field_zscore_mse/last_3300.pt
+cp outputs/r50_joint_r0_losses/last.pt outputs/r50_joint_r0_losses/last_3300.pt
 
 # 第二段：3300 -> 6600；resume 的目标是绝对总轮数
 PYTHONPATH=src python -m spherical_blast_pinn.contact_air.cli train \
   --config configs/contact_air/r50_joint.yaml --cases all \
-  --resume outputs/r50_joint_field_zscore_mse/last_3300.pt --max-loops 6600
+  --resume outputs/r50_joint_r0_losses/last_3300.pt --max-loops 6600
 ```
 
 `training.loops` 记录总计划 6600 轮。`first_stage_loops` 设置首次暂停位置，
