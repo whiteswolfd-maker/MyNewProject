@@ -450,6 +450,7 @@ def _train_config(
         "training_mode": str(training.get("training_mode", "alternating")),
         "joint_contact_physics": training.get("joint_contact_physics", False),
         "joint_air_ic_source": training.get("joint_air_ic_source", "observations"),
+        "joint_pde_paths": training.get("joint_pde_paths", "shared"),
         "pressure_data_loss": str(
             training.get("pressure_data_loss", "linear")
         ),
@@ -639,10 +640,34 @@ def command_build_cache(args) -> int:
     return 0
 
 
+def _apply_lr_overrides(trainer, args) -> None:
+    # Public override first, then the ContactNet-specific override.  Both are
+    # applied after resume because load() restores each optimizer's old lr.
+    if args.learning_rate is not None:
+        rate = float(args.learning_rate)
+        if not math.isfinite(rate) or rate <= 0.0:
+            raise CommandError(
+                "--learning-rate must be a finite positive number"
+            )
+        for optimizer in (trainer.opt_contact, trainer.opt_air):
+            for group in optimizer.param_groups:
+                group["lr"] = rate
+        print(f"learning rate overridden to {rate:.3e} for both optimizers")
+    if args.contact_learning_rate is not None:
+        trainer.set_contact_learning_rate(float(args.contact_learning_rate))
+        print(
+            "ContactNet learning rate overridden to "
+            f"{trainer.effective_learning_rates()['contact']:.3e}"
+        )
+
+
 def command_train(args) -> int:
     config = load_config(args.config)
     section = _section(config)
     specs = _select_specs(section, args.cases)
+    if section.get("experiments", {}).get("split_on_train", False):
+        from .experiment_cli import train_with_split
+        return train_with_split(args, config, section, specs)
     cases = [_make_case(section, spec, config, allow_synthetic=not args.no_synthetic)
              for spec in specs]
     # Explicit role: validation cases are scored every validate_every loops and
@@ -677,24 +702,7 @@ def command_train(args) -> int:
         info = trainer.load(args.resume)
         print(f"resumed from {args.resume} at loop {info['loop']}")
     start_loop = int(trainer.loop)
-    # Public override first, then the ContactNet-specific override.  Both are
-    # applied after resume because load() restores each optimizer's old lr.
-    if args.learning_rate is not None:
-        rate = float(args.learning_rate)
-        if not math.isfinite(rate) or rate <= 0.0:
-            raise CommandError(
-                "--learning-rate must be a finite positive number"
-            )
-        for optimizer in (trainer.opt_contact, trainer.opt_air):
-            for group in optimizer.param_groups:
-                group["lr"] = rate
-        print(f"learning rate overridden to {rate:.3e} for both optimizers")
-    if args.contact_learning_rate is not None:
-        trainer.set_contact_learning_rate(float(args.contact_learning_rate))
-        print(
-            "ContactNet learning rate overridden to "
-            f"{trainer.effective_learning_rates()['contact']:.3e}"
-        )
+    _apply_lr_overrides(trainer, args)
     effective = trainer.effective_learning_rates()
     _write_json(output_dir / "run_metadata.json", {
         "config": str(args.config),
@@ -724,6 +732,7 @@ def command_train(args) -> int:
         "training_mode": str(train_config.training_mode),
         "joint_contact_physics": train_config.joint_contact_physics,
         "joint_air_ic_source": train_config.joint_air_ic_source,
+        "joint_pde_paths": train_config.joint_pde_paths,
         "physics_terms": str(train_config.physics_terms),
         "phase_weighting": "uniform",
         "n_schedule": int(train_config.n_schedule),

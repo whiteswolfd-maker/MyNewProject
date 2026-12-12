@@ -8,10 +8,10 @@
 ```text
 τ = (t - t0) / (t_end - t0) ∈ [0, 1]
 R_c = R0 + (R_s - R0) * sigmoid(raw)
-联合训练：一次 backward，两个 Adam 同时 step
-接触网络的梯度来自区间监督、独立位置初值和共享 PDE 残差
+联合训练使用两条独立的残差求导路径，两次反传完成后再更新两个网络
+接触网络的梯度来自区间监督、独立位置初值和接触分支的 PDE 残差
 空气初值由前置模块提供，按均匀近似单独计算损失
-没有 cap，没有 holdout，只训练单半径 R50
+单半径 R50，按连续时间块划分训练、验证和测试集
 ```
 
 ---
@@ -268,7 +268,26 @@ contact frames in [t0,t_end] : 983
 air observations             : 2,504,713
 ```
 
-没有验证集，没有 holdout。983 帧全部用于训练；这是单半径可行性实验。
+### 3.1 固定训练、验证和测试集
+
+主配置启用 `experiments.split_on_train`。`train` 复用受控实验入口，在
+`split/split_manifest.npz` 保存划分。先按时间顺序将有效帧每 10 帧分为一块，
+再在早、中、晚三个时间段内用固定种子分配整块。首块进入训练集。空气标签
+和接触标签按相同的帧归属分配。按 983 个候选帧计算，分配结果如下。
+
+| 集合 | 目标占比 | 时间块 | 帧数 | 用途 |
+|---|---:|---:|---:|---|
+| 训练 | 70% | 69 | 683 | 更新网络参数 |
+| 验证 | 15% | 15 | 150 | 固定验证点上选择模型 |
+| 测试 | 15% | 15 | 150 | 训练结束后独立评价 |
+
+整块分配会造成取整差异，实际数量以清单为准。`holdout_fraction: 0` 禁止
+再次从训练集尾部切出验证帧。普通 `train` 使用全部候选训练标签；100%、
+50%、10% 的分母均为训练集中的候选空气标签。各档共享接触训练标签、
+固定验证点和固定测试点。主入口不自动启动另外两档训练。
+
+这是已知激波轨迹条件下的同工况重构。给定轨迹、时间范围和方程配点
+仍覆盖完整时段，验证和测试集的流场与接触标签不进入参数更新。
 
 ---
 
@@ -451,7 +470,7 @@ L_pde = mean((mass/mass_scale)^2)
 
 ### 7.1 联合总损失
 
-当前 `training_mode=joint`，一次 backward：
+当前 `training_mode=joint`，两条路径各反传一次。下式的总和用于日志汇总。
 
 ```text
 L_total = L_flow + L_contact
@@ -460,7 +479,7 @@ L_total = L_flow + L_contact
 其中：
 
 ```text
-L_flow = λ_pde * L_pde
+L_flow = λ_pde * L_pde_air
        + λ_data * L_air_data
        + L_air_ic
        + L_interface
@@ -468,7 +487,7 @@ L_flow = λ_pde * L_pde
 ```
 
 ```text
-L_contact = w_c * L_interval + L_contact_ic
+L_contact = w_c * L_interval + L_contact_ic + λ_pde * L_pde_contact
 L_contact_ic = ((R_c(t0) - Rc0) / case.length_scale)^2
 L_interval = mean_i [
     (ReLU(low_i - R_c,i)/R0)^2
@@ -490,13 +509,17 @@ beta = 1.0
 初值损失，系数为 1。该项独立于首帧区间标签和空气观测。区间权重只作用于
 `L_interval`。
 
-参照 Xing 等（[预印本](https://arxiv.org/abs/2508.07633)，式 3.9）的三类
-界面监督，ContactNet 接收区间、位置初值和方程残差的梯度。这里两个网络
-共用同一个 PDE 残差，沿用已有的 `λ_pde`，仅在 `L_flow` 中计一次。日志中
-`contact_loss` 只计接触网络独有的两项，`air_loss` 包含共享项。两者相加
-等于 `total_loss`。可在 `contact_parts.contact_ic` 查看初值误差，在
-`shared_pde` 确认是否共享方程残差。`no_pde` 不计算方程残差，`data_only`
-不启用这两项物理约束。
+参照 Xing 等[预印本](https://arxiv.org/abs/2508.07633)的图 4 和式（3.9），
+主配置采用 `joint_pde_paths: separate`。两个分支共用配点和前向计算结果，
+各自构建残差。空气分支固定接触几何，接触分支固定空气场及其导数。
+这两处 `detach` 保留数值并阻断跨网络的梯度。界面相容项只更新 AirNet。
+两次反传、随后一起更新是本项目的实现选择，原文没有说明反传调用次数。
+
+`air_parts` 和 `contact_parts` 分别记录各自的残差。相同配点与权重下，
+两个残差数值相同，各自只对一个网络求导。此时每个网络的梯度可与旧共享
+写法相同。日志 `total_loss` 是两个目标的和，含两份残差数值，不能直接与
+旧版总损失比较。比较收敛性可分别看两个网络的分项、验证误差与覆盖率。
+`no_pde` 关闭两条方程路径，`data_only` 不使用方程和初值项。
 
 #### 空气初值来源
 
@@ -635,7 +658,7 @@ n_contact = 983
 - **空气数据**从 `t > t0` 的观测中先抽帧再抽单元，每步抽 512 点。
 - **空气初值**在 `t = t0` 采 64 个内部位置，单独计算理论初值损失。普通
   空气观测池排除首帧，也不再额外追加首帧观测。接触标签和给定轨迹仍保留。
-- **接触**：983 个有效帧全部使用（`n_contact=983`），并强制包含窗口内第一帧。
+- **接触**：`n_contact=983` 为抽样上限，只从训练帧中抽取，包含窗口内首帧。
 
 等权：每帧是采样单元，抽中的点和标签权重相同；没有 `τ` 单元权重，没有
 早/晚帧加权，同一帧抽两次就是两个独立点。
@@ -654,28 +677,20 @@ loops          : 6600 total
 n_schedule     : 3300
 log_every      : 50
 checkpoint_every: 100
-validate_every : 0
+validate_every : 100
 ```
 
-每个 joint step：
+每轮在同一组参数和配点上完成以下步骤。
 
-1. 采样一个 `CaseBatch`；
-2. ContactNet 在 PDE 时刻算 `R_c, R_c_dot`，保留两者的计算图并送入 PDE 几何；
-3. AirNet 在 `(ζ,t)` 上算场和 `t/ζ` 导数；
-4. 组装 `L_pde`、`L_air_ic`、`L_interface`、`L_RH`、`L_air_data`，得到 `L_flow`；
-5. ContactNet 在接触标签时刻重新算 `R_c`，计算区间损失，并在初始时刻另算位置初值损失；
-6. `L_total = L_flow + L_contact`，一次 `backward()`；
-7. 检查两个网络都有有限梯度；
-8. `opt_air.step()` 和 `opt_contact.step()` 同时更新。
+1. 计算两个网络的输出及所需输入导数。
+2. 空气分支对接触量截断梯度，用空气损失反传。
+3. 接触分支对空气量及其导数截断梯度，用接触损失反传。
+4. 检查两侧梯度后更新两个 Adam 优化器。
 
-因此：
-
-- PDE 残差同时更新 AirNet 与 ContactNet。
-- 空气数据、界面相容和右边界项只更新 AirNet。独立空气初值项也只更新 AirNet。
-- 区间监督和接触位置初值只更新 ContactNet。
-
-新配置单独输出到 `outputs/r50_joint_dual_ic`。恢复训练时会核对接触面
-物理约束开关和空气初值来源。请用与当前目标一致的检查点续训。
+新结果写入 `outputs/r50_joint_split`。每 100 轮使用固定验证集评价；
+仅当满足覆盖率要求且分数改进时保存 `best.pt`。`last.pt` 用于续训。
+恢复时核对划分清单、训练配置、数据及检查点身份，旧版全数据训练
+的权重不能用于这组独立评价。
 
 训练分两段：
 
@@ -694,21 +709,27 @@ resume 恢复网络、Adam 状态、RNG、history 和 case signature；`n_schedu
 PYTHONPATH=src python -m spherical_blast_pinn.contact_air.cli train \
   --config configs/contact_air/r50_joint.yaml --cases all
 
-# 保存 3300 快照（trainer 只写 last.pt）
-cp outputs/r50_joint_dual_ic/last.pt outputs/r50_joint_dual_ic/last_3300.pt
+# 保存 3300 快照（保留该阶段末尾状态）
+cp outputs/r50_joint_split/last.pt outputs/r50_joint_split/last_3300.pt
 
 # 第二段：3300 -> 6600；resume 的目标是绝对总轮数
 PYTHONPATH=src python -m spherical_blast_pinn.contact_air.cli train \
   --config configs/contact_air/r50_joint.yaml --cases all \
-  --resume outputs/r50_joint_dual_ic/last_3300.pt --max-loops 6600
+  --resume outputs/r50_joint_split/last_3300.pt --max-loops 6600
 ```
 
-`training.loops: 3300` 是单次命令的绝对目标；第二段必须用 `--max-loops 6600`
-把目标抬到 6600。只传 `--resume` 会停在 3300（0 步）。不要改 `n_schedule`。
+`training.loops` 记录总计划 6600 轮。`first_stage_loops` 设置首次暂停位置，
+默认 3300 轮；续训默认完成总计划。`--max-loops` 指定本次停止的绝对轮数。
+暂停期间状态为 `paused`，不会自动评价测试集。
 
 ---
 
 ## 10. 预测与评估
+
+正式训练结束并确定选模规则后，用 `evaluate-split` 对固定测试点单独评价。
+默认协议使用通过验证筛选的 `best.pt`。没有满足门槛的模型时应报告这一情况。
+固定预算协议是另一项独立评价，不能混用两类报告。以下网格预测和通用
+`evaluate` 仅作整场可视化和诊断，不能代替独立测试。
 
 ### 10.1 预测
 
@@ -719,7 +740,7 @@ times  = linspace(t0, t_end, n_t)
 zeta   = linspace(0, 1, n_z)
 ```
 
-最终评估使用 `983 × 64` 网格。输出包括：
+历史整场诊断使用 `983 × 64` 网格。输出包括：
 
 ```text
 radius, contact_radius, contact_speed
@@ -742,7 +763,7 @@ p_rmse   = sqrt(mean(((p_pred-p_data)/p_scale)^2))
 ```text
 d_i = max(low_i - R_c,i, 0) + max(R_c,i - up_i, 0)
 mean_violation_over_Rsep = mean(d_i / R_sep)
-coverage = 区间内帧数 / 983
+coverage = 区间内帧数 / 当前评价集合的有效帧数
 ```
 
 另外把 `d_i/Δr` 换算成“接触单元”数，报告 mean、RMSE、median、p90、max。
@@ -874,7 +895,7 @@ outputs/empirical_comparison_r50/peak_overpressure_vs_Z.png
    独立实验验证常数。
 6. 产物区用均匀状态 + JWL 等熵线闭合，不解析产物区的粘性、热传导、混合和
    内部激波；真实膨胀存在熵增。
-7. 共享残差为接触网络提供了额外梯度。是否改善接触面重构精度仍需在相同
+7. 接触分支使用独立的残差计算图。是否改善接触面重构精度仍需在相同
    数据划分下比较。初始位置目标和首帧区间标签来自不同来源，可能存在偏差。
 
 ---

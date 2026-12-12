@@ -38,7 +38,7 @@ contact_air:
     similarity_input_divisor: 64.0
     time_input: similarity
     time_reference_s: 0.01
-  output_dir: outputs/r50_joint_dual_ic
+  output_dir: outputs/r50_joint_split
   precursor:
     air:
       density: 1.225
@@ -92,15 +92,33 @@ contact_air:
     gradient_clip: 0.0
     learning_rate: 0.0001
     log_every: 50
-    loops: 3300
+    loops: 6600
+    first_stage_loops: 3300
     n_schedule: 3300
     pressure_data_loss: log
     seed: 20261110
     training_mode: joint
     joint_contact_physics: true
     joint_air_ic_source: precursor
-    validate_every: 0
+    joint_pde_paths: separate
+    validate_every: 100
+  experiments:
+    split_on_train: true
+    allow_joint: true
+    output_root: outputs/r50_joint_split
+    split_seed: 20261201
+    block_frames: 10
+    n_strata: 3
+    fractions: {train: 0.70, validation: 0.15, test: 0.15}
+    budgets: [0.10, 0.50, 1.00]
+    modes: [full]
+    train_seeds: [20261110]
+    sampling_seed_offset: 0
+    pilot: {modes: [full], budget: 1.00, seed: 20261110}
+    validation_max_points_per_case: 8192
+    test_max_points_per_case: 16384
   validation:
+    # Fixed validation comes from the manifest. Do not hold out a second tail.
     contact_points: 0
     data_points: 0
     holdout_fraction: 0.0

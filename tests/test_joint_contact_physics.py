@@ -35,7 +35,7 @@ def _gradient(loss, net):
 
 
 def test_full_joint_shares_one_pde_and_keeps_other_flow_terms_isolated(tmp_path):
-    trainer = _joint(tmp_path)
+    trainer = _joint(tmp_path, joint_pde_paths="shared")
     case, batch = trainer._batches()[0]
     flow, contact = trainer._joint_terms(case, batch, lambda_pde=0.4, lambda_data=0.6)
     baseline, _ = trainer._joint_terms(case, batch, lambda_pde=0, lambda_data=0.6)
@@ -76,14 +76,14 @@ def test_joint_data_only_has_no_physics(tmp_path, mode, physics):
 def test_joint_checkpoint_preserves_objective_and_rejects_mismatch(tmp_path):
     trainer = _joint(tmp_path)
     record = trainer.step()
-    assert record["shared_pde"] and record["counts"]["contact.contact_ic"] == 1
+    assert not record["shared_pde"] and record["counts"]["contact.contact_ic"] == 1
     assert record["total_loss"] == pytest.approx(record["air_loss"] + record["contact_loss"])
     path = trainer.save(tmp_path / "joint.pt")
     resumed = _joint(tmp_path)
     resumed.load(path)
     assert resumed.step()["total_loss"] == pytest.approx(trainer.step()["total_loss"])
-    old = _joint(tmp_path, joint_contact_physics=False)
-    with pytest.raises(TrainingError, match="joint_contact_physics"):
+    old = _joint(tmp_path, joint_pde_paths="shared")
+    with pytest.raises(TrainingError, match="joint_pde_paths"):
         old.load(path)
     legacy = torch.load(path, weights_only=False)
     del legacy["config"]["joint_contact_physics"]
@@ -120,7 +120,9 @@ def test_joint_air_ic_matches_precursor_and_only_updates_air(tmp_path):
     grad = _gradient(delta, trainer.air_net)
     assert torch.isfinite(grad).all() and grad.count_nonzero() > 0
     torch.testing.assert_close(grad, _gradient(expected, trainer.air_net))
-    assert _gradient(delta, trainer.contact_net).count_nonzero() == 0
+    assert all(g is None for g in torch.autograd.grad(
+        delta, tuple(trainer.contact_net.parameters()), allow_unused=True
+    ))
 
 
 def test_air_ic_source_checkpoint_and_first_frame_sampling(tmp_path):
@@ -146,3 +148,85 @@ def test_joint_air_ic_cannot_silently_disappear(tmp_path):
         _joint(tmp_path, n_ic=0).step()
     with pytest.raises(TrainingError, match="joint_air_ic_source"):
         _joint(tmp_path, joint_air_ic_source="invalid")
+
+
+def test_separate_paths_isolate_both_networks_without_doubling_gradients(tmp_path):
+    trainer = _joint(tmp_path)
+    assert trainer.config.joint_pde_paths == "separate"
+    case, batch = trainer._batches()[0]
+    def terms(weight):
+        return trainer._joint_terms(case, batch, lambda_pde=weight, lambda_data=0.6)
+    air, contact = terms(0.4)
+    air0, contact0 = terms(0.0)
+    for loss, zero, target, other in (
+        (air, air0, trainer.air_net, trainer.contact_net),
+        (contact, contact0, trainer.contact_net, trainer.air_net),
+    ):
+        assert loss.counts["pde_points"] == batch.n_pde
+        assert all(g is None for g in torch.autograd.grad(
+            loss.total, tuple(other.parameters()), allow_unused=True, retain_graph=True
+        ))
+        grad = _gradient(loss.total - zero.total, target)
+        assert torch.isfinite(grad).all() and grad.count_nonzero() > 0
+    trainer.config = replace(trainer.config, joint_pde_paths="shared")
+    shared_air, shared_contact = terms(0.4)
+    for net, local in ((trainer.air_net, air), (trainer.contact_net, contact)):
+        torch.testing.assert_close(
+            _gradient(local.total, net),
+            _gradient(shared_air.total + shared_contact.total, net),
+        )
+
+
+def test_r50_frame_split_and_ordinary_train_entry(tmp_path, monkeypatch):
+    import json
+    import numpy as np
+    from spherical_blast_pinn.contact_air import experiment_cli as runner, experiments as ex
+    from spherical_blast_pinn.contact_air.data import save_case
+
+    root = Path(__file__).resolve().parents[1]
+    config = cli.load_config(root / "configs/contact_air/r50_joint.yaml")
+    section = config.values["contact_air"]
+    settings = ex.SplitSettings.from_mapping(section["experiments"])
+    assert settings.as_dict()["fractions"] == {"train": 0.7, "validation": 0.15, "test": 0.15}
+    assert section["experiments"]["split_on_train"]
+    split = ex.build_frame_split(np.arange(983), settings)
+    assert split["frame_counts"] == {"train": 683, "validation": 150, "test": 150}
+    assert split["block_counts"] == {"train": 69, "validation": 15, "test": 15}
+
+    # Supply an in-memory fixture at the case-loader seam. Production runs
+    # still reject synthetic data in the controlled experiment CLI.
+    case = synthetic_case_for(0.05, case_id="r50_full", n_frames=41, n_radial=1600)
+    cache = tmp_path / "fixture.npz"
+    save_case(case, cache)
+    monkeypatch.setattr(runner, "_load_cases", lambda *a, **kw: [case])
+    section["cases"][0]["cache"] = str(cache)
+    section["experiments"].update(block_frames=1, validation_max_points_per_case=32,
+                                   test_max_points_per_case=32)
+    section["training"].update(loops=2, first_stage_loops=1, validate_every=1)
+    section["sampling"].update(n_pde=8, n_ic=4, n_right=4, n_data=32, n_contact=50)
+    path = config.save(tmp_path / "split.yaml")
+    run = tmp_path / "run"
+    train = ["train", "--config", str(path), "--output-dir", str(run)]
+    assert cli.main(train) == 0
+    manifest_path = run / "split/split_manifest.npz"
+    manifest = ex.load_manifest(manifest_path)
+    def read(name):
+        return json.loads((run / name).read_text(encoding="utf-8"))
+    assert read("run_status.json")["state"] == "paused"
+    assert read("validation_report.json")["split"] == "validation"
+    assert not (run / "test_report.json").exists()
+    test = ["evaluate-split", "--config", str(path), "--manifest", str(manifest_path),
+            "--experiment-dir", str(run), "--split", "test", "--protocol", "fixed_budget"]
+    assert cli.main(test) != 0
+    assert cli.main(train + ["--resume", str(run / "last.pt")]) == 0
+    assert read("run_status.json")["state"] == "completed"
+    assert read("run_metadata.json")["manifest_digest"] == manifest.metadata["manifest_digest"]
+    assert not (run / "test_report.json").exists()
+    access = read("label_access.json")
+    assert access["visited_unique_air_rows"] == access["visited_budget_rows"]
+    assert access["visited_common_initial_rows"] == 0
+    assert access["visited_contact_frames"] == access["allowed_contact_frames"]
+    assert read("run_metadata.json")["term_plan"]["contact_stage"]["interface"] == "not_computed"
+    assert cli.main(test) == 0
+    assert cli.main(test[:-2]) == 0
+    assert read("test_report.json")["split"] == "test"

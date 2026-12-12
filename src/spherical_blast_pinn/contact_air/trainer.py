@@ -1,6 +1,9 @@
-"""Alternating ContactNet/AirNet training.
+"""Joint and alternating ContactNet/AirNet training.
 
-One loop has two independent updates:
+Joint mode can build two separate residual graphs before either optimizer
+steps. Each uses fixed values from the other network at the same samples.
+
+In alternating mode one loop has two independent updates:
 
 1. AirNet update with ``L_a``: ContactNet geometry is evaluated once and
    detached; AirNet fields and their ``t``/``zeta`` derivatives stay live.
@@ -166,7 +169,10 @@ class TermPlan:
             }
         raise TrainingError(f"unknown stage {stage!r}")
 
-    def as_dict(self) -> dict[str, Any]:
+    def as_dict(self, *, joint: bool = False) -> dict[str, Any]:
+        contact = self.status("contact")
+        if joint:
+            contact["interface"] = "not_computed"
         return {
             "name": self.name,
             "pde": self.pde,
@@ -177,7 +183,7 @@ class TermPlan:
             "contact_ic": self.contact_ic,
             "contact_data": self.contact_data,
             "air_stage": self.status("air"),
-            "contact_stage": self.status("contact"),
+            "contact_stage": contact,
         }
 
 
@@ -267,8 +273,13 @@ class TrainConfig:
     physics_terms: str = "full"
     joint_contact_physics: bool = False
     joint_air_ic_source: str = "observations"
+    joint_pde_paths: str = "shared"
 
     def __post_init__(self) -> None:
+        if self.joint_pde_paths not in ("shared", "separate"):
+            raise TrainingError("joint_pde_paths must be 'shared' or 'separate'")
+        if self.joint_pde_paths == "separate" and not self.joint_contact_physics:
+            raise TrainingError("separate PDE paths require joint_contact_physics")
         if self.joint_air_ic_source not in ("observations", "precursor"):
             raise TrainingError("joint_air_ic_source must be 'observations' or 'precursor'")
         if self.joint_air_ic_source == "precursor" and self.training_mode != "joint":
@@ -532,7 +543,7 @@ class AlternatingTrainer:
         self.generator = torch.Generator().manual_seed(int(config.seed))
         seed_everything(config.seed)
         self.loop = 0
-        self.stage_state = "alternating"
+        self.stage_state = config.training_mode
         self.history = TrainingHistory()
         self.term_plan = TermPlan.for_mode("full") if term_plan is None else term_plan
         if not isinstance(self.term_plan, TermPlan):
@@ -1027,12 +1038,10 @@ class AlternatingTrainer:
         self, case: CaseData, batch: CaseBatch, *, lambda_pde: float,
         lambda_data: float,
     ) -> tuple[TermResult, TermResult]:
-        """Flow and interface terms for one joint backward.
+        """Build both losses from the same pre-update network state.
 
-        With joint_contact_physics, the PDE in flow is differentiated once
-        for both networks. The second return value contains only the terms
-        exclusive to ContactNet. Air observations and interface matching
-        continue to treat geometry as fixed.
+        Separate paths reuse field values and input derivatives, but each
+        residual graph contains parameters of exactly one network.
         """
         closure = self._closures[case.case_id]
         scales = self._scales[case.case_id]
@@ -1047,7 +1056,9 @@ class AlternatingTrainer:
         use_right = False if legacy_data_only else bool(plan.right)
         use_data = True if legacy_data_only else bool(plan.data)
         use_contact_data = bool(plan.contact_data)
-        share_pde = self.config.joint_contact_physics and use_pde
+        contact_pde = self.config.joint_contact_physics and use_pde
+        separate = self.config.joint_pde_paths == "separate"
+        contact_residual = None
         use_contact_ic = (
             self.config.joint_contact_physics and not legacy_data_only and plan.contact_ic
         )
@@ -1074,13 +1085,14 @@ class AlternatingTrainer:
             if use_pde or use_interface:
                 c_fields = self.contact_net(
                     batch.t_pde.reshape(-1, 1), r0, rs, ds, closure,
-                    time_input=case.time_input, create_graph=share_pde,
+                    time_input=case.time_input, create_graph=contact_pde,
                 )
-                if not share_pde:
-                    c_fields = _detach_contact(c_fields)
             if use_pde:
+                flow_contact = (
+                    c_fields if contact_pde and not separate else _detach_contact(c_fields)
+                )
                 geometry = build_geometry(
-                    c_fields.radius, c_fields.speed, rs, ds,
+                    flow_contact.radius, flow_contact.speed, rs, ds,
                     batch.zeta_pde.reshape(-1, 1),
                 )
                 fields, derivatives = air_fields_with_derivatives(
@@ -1091,6 +1103,16 @@ class AlternatingTrainer:
                     fields=fields, derivatives=derivatives,
                     geometry=geometry, case=case,
                 )
+                if separate and contact_pde:
+                    contact_geometry = build_geometry(
+                        c_fields.radius, c_fields.speed, rs, ds,
+                        batch.zeta_pde.reshape(-1, 1),
+                    )
+                    contact_residual = pde_loss(
+                        fields=_detach_fields(fields),
+                        derivatives=_detach_derivatives(derivatives),
+                        geometry=contact_geometry, case=case,
+                    )
             if use_interface and batch.t_pde.numel():
                 air0 = self.air_net(
                     torch.zeros_like(batch.t_pde).reshape(-1, 1),
@@ -1157,13 +1179,19 @@ class AlternatingTrainer:
                 counts={**contact.counts, **ic.counts},
                 parts={**contact.parts, **ic.parts},
             )
+        if contact_residual is not None:
+            contact = TermResult(
+                total=contact.total + float(lambda_pde) * contact_residual.total,
+                counts={**contact.counts, **contact_residual.counts},
+                parts={**contact.parts, **contact_residual.parts},
+            )
         return flow, contact
 
     def joint_step(self) -> dict[str, Any]:
         """One simultaneous flow + interface update.
 
-        The shared PDE is counted in flow only, so air_loss + contact_loss
-        still equals the objective passed to backward.
+        In separate mode both backward passes precede either optimizer step.
+        The log sums both objectives, including their equal PDE values.
         """
         batches = self._batches()
         lambda_pde, lambda_data = schedule_weights(
@@ -1192,7 +1220,14 @@ class AlternatingTrainer:
         total = flow_total.total + contact_total.total
         if not bool(torch.isfinite(total)):
             raise TrainingError("joint loss is not finite")
-        total.backward()
+        separate = self.config.joint_pde_paths == "separate"
+        if separate:
+            flow_total.total.backward()
+            if any(p.grad is not None for p in self.contact_net.parameters()):
+                raise TrainingError("joint: air loss reached ContactNet")
+            contact_total.total.backward()
+        else:
+            total.backward()
         for net, name in ((self.air_net, "AirNet"), (self.contact_net, "ContactNet")):
             grads = [p.grad for p in net.parameters() if p.grad is not None]
             if not grads:
@@ -1209,8 +1244,9 @@ class AlternatingTrainer:
             "joint_contact_physics": self.config.joint_contact_physics,
             "joint_air_ic_source": self.config.joint_air_ic_source,
             "air_ic_active": "ic" in flow_total.parts,
+            "joint_pde_paths": self.config.joint_pde_paths,
             "shared_pde": (
-                self.config.joint_contact_physics and self.term_plan.pde
+                not separate and self.config.joint_contact_physics and self.term_plan.pde
                 and self.config.physics_terms != "data_only"
             ),
             "total_loss": float(total.detach()),
@@ -1267,7 +1303,7 @@ class AlternatingTrainer:
             ),
             "contact_target": self.config.contact_target,
             "contact_point_scale": self.config.contact_point_scale,
-            "term_plan": self.term_plan.as_dict(),
+            "term_plan": self.term_plan.as_dict(joint=self.config.joint_pde_paths == "separate"),
             "air_stage_update": self.last_air_update_status,
             "contact_stage_update": self.last_contact_update_status,
             "effective_weights": {
@@ -1654,7 +1690,7 @@ class AlternatingTrainer:
             "version": 6,
             "loop": self.loop,
             "stage_state": self.stage_state,
-            "term_plan": self.term_plan.as_dict(),
+            "term_plan": self.term_plan.as_dict(joint=self.config.joint_pde_paths == "separate"),
             "contact_net": self.contact_net.state_dict(),
             "air_net": self.air_net.state_dict(),
             "opt_contact": self.opt_contact.state_dict(),
@@ -1705,8 +1741,11 @@ class AlternatingTrainer:
                 f"{path}: this checkpoint belongs to a controlled experiment "
                 "run; the default trainer refuses to adopt it"
             )
+        saved_paths = payload.get("config", {}).get("joint_pde_paths", "shared")
+        if saved_paths != self.config.joint_pde_paths:
+            raise TrainingError(f"{path}: checkpoint joint_pde_paths does not match this run")
         saved_plan = payload.get("term_plan")
-        if saved_plan is not None and saved_plan != self.term_plan.as_dict():
+        if saved_plan is not None and saved_plan != self.term_plan.as_dict(joint=self.config.joint_pde_paths == "separate"):
             raise TrainingError(
                 f"{path}: checkpoint term plan {saved_plan.get('name')!r} does "
                 f"not match the current plan {self.term_plan.name!r}"

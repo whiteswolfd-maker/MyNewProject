@@ -495,8 +495,7 @@ def _require_alternating(section: Mapping[str, Any]) -> None:
     if mode != "alternating" and not allow_joint:
         raise ExperimentCommandError(
             f"controlled experiments require training_mode='alternating' "
-            f"(current {mode!r}); set experiments.allow_joint=true only for "
-            "the explicit old-design joint branch"
+            f"(current {mode!r}); joint runs require experiments.allow_joint=true"
         )
 
 
@@ -536,6 +535,35 @@ def _status_payload(
         "error": error,
         **dict(extra or {}),
     }
+
+
+def train_with_split(args, config, section, specs) -> int:
+    """Keep the normal train command while using the controlled split pipeline."""
+    if len(specs) != 1:
+        raise ExperimentCommandError("split_on_train requires exactly one training case")
+    training = section["training"]
+    directory = (Path(args.output_dir) if args.output_dir else
+                 _resolve(config, section["output_dir"]))
+    path = directory / "split" / "split_manifest.npz"
+    if not path.is_file():
+        if args.resume:
+            raise ExperimentCommandError(f"missing original split manifest: {path}")
+        manifest = _build_manifest_from_config(config, section, specs, _split_settings(section))
+        save_manifest(manifest, path)
+    # The planned total is part of the run identity. A pause at an earlier
+    # absolute loop must not make the resumed run a different experiment.
+    planned = int(training["loops"])
+    stop = args.max_loops
+    if stop is None:
+        stop = planned if args.resume else int(training.get("first_stage_loops", planned))
+    if not 0 < stop <= planned:
+        raise ExperimentCommandError(f"requested stop must be between 1 and {planned}")
+    return command_run_experiment(argparse.Namespace(
+        config=args.config, manifest=str(path), case=specs[0]["case_id"],
+        mode=training.get("physics_terms", "full"), budget=1.0, gap=False,
+        train_seed=int(training["seed"]), output_dir=str(directory),
+        max_loops=None, resume=bool(args.resume), train_options=args, stop_at=stop,
+    ))
 
 
 def command_run_experiment(args) -> int:
@@ -610,6 +638,9 @@ def command_run_experiment(args) -> int:
     init_sha = parameter_fingerprint({
         "contact": contact_net, "air": air_net,
     })
+    train_options = getattr(args, "train_options", None)
+    if train_options is not None and train_options.contact_data_weight is not None:
+        training_section["training"]["contact_data_weight"] = train_options.contact_data_weight
     train_config = _cli()._train_config(training_section, None)
     signature = training_signature(
         train_config,
@@ -632,7 +663,7 @@ def command_run_experiment(args) -> int:
         sampling_seed=sampling_seed,
         settings=settings,
         signature=signature,
-        term_plan=term_plan.as_dict(),
+        term_plan=term_plan.as_dict(joint=train_config.joint_pde_paths == "separate"),
         initial_parameter_sha256=init_sha,
         loops=int(train_config.loops),
         gap=gap,
@@ -661,6 +692,8 @@ def command_run_experiment(args) -> int:
             f"{last_path} already exists; pass --resume to continue this exact "
             "experiment, or choose a new output directory"
         )
+    if args.resume and train_options is not None:
+        last_path = Path(train_options.resume)
     if args.resume and not last_path.exists():
         raise ExperimentCommandError(
             f"--resume requested but {last_path} does not exist"
@@ -679,7 +712,7 @@ def command_run_experiment(args) -> int:
         "train_seed": train_seed,
         "init_seed": init_seed,
         "train_sampling_seed": sampling_seed,
-        "max_loops": args.max_loops,
+        "max_loops": getattr(args, "stop_at", args.max_loops),
         "manifest": str(args.manifest),
         "output_dir": str(run_dir),
     })
@@ -772,7 +805,9 @@ def command_run_experiment(args) -> int:
             info = trainer.load(last_path)
             start_loop = int(info["loop"])
             print(f"resumed {identifier} at loop {start_loop}")
-        result = trainer.train()
+        if train_options is not None:
+            _cli()._apply_lr_overrides(trainer, train_options)
+        result = trainer.train(loops=getattr(args, "stop_at", None))
         validation = result["last_validation"]
         validation["task_statement"] = (
             "same-condition reconstruction given the measured shock trajectory "
@@ -873,6 +908,16 @@ def command_run_experiment(args) -> int:
             ),
             "contact_data_weight": float(train_config.contact_data_weight),
         }
+        if train_config.training_mode == "joint":
+            effective_weights.update({
+                "air_ic": 1.0 if (term_plan.air_ic and train_config.joint_air_ic_source == "precursor") else None,
+                "air_right": 1.0 if term_plan.right else None,
+                "air_data": 1.0 if mode == "data_only" else "scheduled",
+                "contact_interface": None,
+                "contact_ic": 1.0 if term_plan.contact_ic and train_config.joint_contact_physics else None,
+                "contact_pde": "scheduled" if term_plan.pde and train_config.joint_contact_physics else None,
+                "contact_data": "contact_data_weight",
+            })
         run_metadata = {
             "schema_version": 1,
             "experiment_id": identifier,
@@ -888,7 +933,7 @@ def command_run_experiment(args) -> int:
             "code": code_fingerprint(config.root),
             "mode": mode,
             "mode_description": _MODE_DESCRIPTIONS[mode],
-            "term_plan": term_plan.as_dict(),
+            "term_plan": term_plan.as_dict(joint=train_config.joint_pde_paths == "separate"),
             "effective_weights": effective_weights,
             "budget_fraction": budget,
             "gap": gap,
@@ -906,6 +951,13 @@ def command_run_experiment(args) -> int:
             "diagnostic_seed": settings.diagnostic_seed,
             "initial_parameter_sha256": init_sha,
             "start_loop": start_loop,
+            "training_mode": train_config.training_mode,
+            "joint_pde_paths": train_config.joint_pde_paths,
+            "joint_air_ic_source": train_config.joint_air_ic_source,
+            "joint_contact_physics": train_config.joint_contact_physics,
+            "cli_learning_rate": getattr(train_options, "learning_rate", None),
+            "cli_contact_learning_rate": getattr(train_options, "contact_learning_rate", None),
+            "frame_counts": manifest_entry["frame_split"]["frame_counts"],
             "target_loop": int(train_config.loops),
             "loops_completed": int(trainer.loop),
             "wall_time_s": wall,
@@ -929,6 +981,7 @@ def command_run_experiment(args) -> int:
         _write_json(run_dir / "run_metadata.json", run_metadata)
         _write_json(run_dir / "train_result.json", {
             "loops": int(trainer.loop),
+            **({"history": result["history"]} if train_options is not None else {}),
             "start_loop": start_loop,
             "best_score": best_score_value,
             "best_loop": trainer.history.best_loop,
@@ -938,7 +991,8 @@ def command_run_experiment(args) -> int:
         _write_json(
             run_dir / "run_status.json",
             _status_payload(
-                experiment=identifier, state="completed",
+                experiment=identifier,
+                state="completed" if trainer.loop == train_config.loops else "paused",
                 started=started_utc, finished=_now(), wall=wall,
                 loops=int(trainer.loop), best_available=best_available,
                 extra={

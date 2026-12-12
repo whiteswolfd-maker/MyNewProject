@@ -1,11 +1,13 @@
 # 一维球对称 TNT 空气爆炸：ContactNet + AirNet PINN
 
 单半径 R50 主配置 [r50_joint.yaml](configs/contact_air/r50_joint.yaml) 使用
-ContactNet 和 AirNet 联合训练。`training.joint_contact_physics: true` 使
-ContactNet 接收接触区间、独立位置初值和共享方程残差的梯度。两个网络只计算
-一次共享残差。主配置还启用 `training.joint_air_ic_source: precursor`，
-将前置模块给出的空气状态作为独立初值目标，按均匀近似处理。普通空气观测
-只使用初始时刻之后的数据。新结果写入 `outputs/r50_joint_dual_ic`。
+ContactNet 和 AirNet 联合训练。两个网络分别计算方程残差，固定对方的输出
+及所需导数，各自反传后再更新参数。两个网络均保留独立初值损失。
+
+主配置的 `train` 命令按连续时间块固定划分训练集、验证集、测试集，
+目标占比依次为 70%、15%、15%。每 100 轮验证一次，训练阶段不评价测试集。
+新结果保存在 `outputs/r50_joint_split`。训练结束后通过 `evaluate-split`
+评价固定测试集。划分细节与取整见[设计说明第 3.1 节](docs/single_radius_r50_design.md)。
 
 下文的默认网络和交替训练说明适用于原有对照配置。联合训练的网络结构、
 损失项、梯度传播与续训约定见[单半径设计第 5 至 9 节](docs/single_radius_r50_design.md)。
