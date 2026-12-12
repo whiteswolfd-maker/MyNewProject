@@ -957,6 +957,7 @@ def command_run_experiment(args) -> int:
             "joint_contact_physics": train_config.joint_contact_physics,
             "cli_learning_rate": getattr(train_options, "learning_rate", None),
             "cli_contact_learning_rate": getattr(train_options, "contact_learning_rate", None),
+            "time_statistics": trainer.time_statistics,
             "frame_counts": manifest_entry["frame_split"]["frame_counts"],
             "target_loop": int(train_config.loops),
             "loops_completed": int(trainer.loop),

@@ -212,6 +212,22 @@ def _full(value: float, like: torch.Tensor) -> torch.Tensor:
     return torch.full_like(like, float(value))
 
 
+def _training_time_statistics(cases: Sequence[CaseData]) -> dict[str, float | int]:
+    """Count each eligible frame once per case, independent of spatial sampling."""
+    times = np.concatenate([
+        np.unique([
+            float(t) for t in case.contact.times[case.contact.indices()]
+            if case.t0 <= t <= case.t_end and case.shock.has_slope(float(t))
+        ]) for case in cases
+    ])
+    if times.size < 2:
+        raise TrainingError("zscore needs at least two training time frames")
+    mean, std = float(times.mean()), float(times.std(ddof=0))
+    if not math.isfinite(mean) or not math.isfinite(std) or std <= 0:
+        raise TrainingError("invalid training time statistics for zscore")
+    return {"mean_s": mean, "std_s": std, "n_frames": int(times.size), "ddof": 0}
+
+
 def _theta_coverage(case: CaseData, times: torch.Tensor) -> dict[str, Any]:
     """Similarity-stage coverage of a sampled time set (reported only)."""
     values = times.detach().cpu().numpy().reshape(-1)
@@ -527,6 +543,16 @@ class AlternatingTrainer:
         # selection.  They are never sampled for training and never share an
         # id with a training case.
         validation_cases.extend(external)
+        # Both the experiment manifest and any internal holdout have been
+        # applied here. Never use the full case or the validation samples.
+        self.time_statistics = None
+        if contact_net.time_input_mode == "zscore" or air_net.time_input_mode == "zscore":
+            if contact_net.time_input_mode != air_net.time_input_mode:
+                raise TrainingError("both networks must use the same zscore time input")
+            stats = _training_time_statistics(train_cases)
+            self.time_statistics = stats
+            for net in (contact_net, air_net):
+                net.time_stats.copy_(net.time_stats.new_tensor([stats["mean_s"], stats["std_s"]]))
         self.cases = train_cases
         self.validation_cases = validation_cases
         self.contact_net = contact_net
@@ -1866,6 +1892,10 @@ class AlternatingTrainer:
                 )
         self._check_state_dict(self.contact_net, payload["contact_net"], "contact_net")
         self._check_state_dict(self.air_net, payload["air_net"], "air_net")
+        if self.time_statistics is not None:
+            for key, net in (("contact_net", self.contact_net), ("air_net", self.air_net)):
+                if not torch.equal(payload[key]["time_stats"].cpu(), net.time_stats.cpu()):
+                    raise TrainingError(f"{path}: {key} training time statistics mismatch")
         self._check_optimizer(
             self.opt_contact, payload["opt_contact"], self.contact_net, "opt_contact"
         )

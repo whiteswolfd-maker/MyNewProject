@@ -6,7 +6,7 @@
 这不是旧的交替训练版本。当前版本的关键约定是：
 
 ```text
-τ = (t - t0) / (t_end - t0) ∈ [0, 1]
+τ* = (t - μ_train) / σ_train
 R_c = R0 + (R_s - R0) * sigmoid(raw)
 联合训练使用两条独立的残差求导路径，两次反传完成后再更新两个网络
 接触网络的梯度来自区间监督、独立位置初值和接触分支的 PDE 残差
@@ -293,30 +293,25 @@ air observations             : 2,504,713
 
 ## 4. 时间输入
 
-两个网络都使用同一个无量纲时间：
+主配置采用 `networks.time_input: zscore`。ContactNet 和 AirNet 共用同一时间输入。
 
 ```text
-τ = (t - t0) / (t_end - t0) ∈ [0,1]
+τ* = (t - μ_train) / σ_train
+μ_train = mean(t_i)
+σ_train = sqrt(mean((t_i - μ_train)^2))
 ```
 
-代码位置：`models.py::TimeInput` 与 `TimeInput.window`。`data.py` 中：
+`trainer.py` 在划分完成后，从训练子集的有效接触面帧取出时间，每帧等权，
+使用总体标准差（`ddof=0`）。空间观测点数、空气标签预算和每批随机采样
+均不改变统计量。验证、测试和预测直接复用训练值。两个网络都将
+`time_stats` 随参数保存，续训时核对其与训练集的一致性。
+`run_metadata.json` 的 `time_statistics` 记录均值和标准差（秒）、帧数和自由度修正。
+旧时间输入的检查点不能用于本配置续训。
 
-```python
-TimeInput(self.t0, self.time_scale, window=self.t_end - self.t0)
-```
-
-`window` 一旦设置，`scaled_time()` 使用
-
-```text
-(t - origin) / window
-```
-
-而不是旧的 `theta/64`。旧的 `similarity_input_divisor=64` 仍保存在
-`run_metadata.json` 里，但在当前路径中不参与计算。
-
-关键点：只有送进 MLP 的时间被归一化；PDE、界面、RH、接触速度和自动求导
-仍然对**物理秒**求导。因此链式法则里自然出现 `dτ/dt = 1/window`，不需要
-手工乘任何因子。
+标准化时间可为负，也可大于 1。空间坐标 ζ 仍在 [0,1] 内。
+时间窗口、缺测区间和诊断分段仍使用原有定义。
+`models.py` 的 `scaled_time` 在计算图内执行变换，保留以秒为单位的自变量，
+自动求导会包含 `dτ*/dt = 1/σ_train`。
 
 ---
 
@@ -324,8 +319,8 @@ TimeInput(self.t0, self.time_scale, window=self.t_end - self.t0)
 
 ### 5.1 ContactNet
 
-主配置使用 `time_features: linear`。ContactNet 将单个归一化时间
-`τ` 直接输入 6 个隐藏层、每层 100 个神经元的全连接网络。隐藏层使用
+主配置使用 `time_features: linear`。ContactNet 将单个标准化时间
+`τ*` 直接输入 6 个隐藏层、每层 100 个神经元的全连接网络。隐藏层使用
 `tanh`，计算精度为 `float64`。这里的 `linear` 只描述输入特征的变换。
 网络仍然可以拟合非线性曲线。
 
@@ -373,7 +368,7 @@ MLP: 1*100+100 + 5*(100*100+100) + 100+1 = 50,801
 输入：
 
 ```text
-[ζ, τ]
+[ζ, τ*]
 ```
 
 - `ζ = (r - R_c)/(R_s - R_c) ∈ [0,1]`；
@@ -681,7 +676,7 @@ validate_every : 100
 3. 接触分支对空气量及其导数截断梯度，用接触损失反传。
 4. 检查两侧梯度后更新两个 Adam 优化器。
 
-新结果写入 `outputs/r50_joint_linear_time`。每 100 轮使用固定验证集评价；
+新结果写入 `outputs/r50_joint_zscore`。每 100 轮使用固定验证集评价；
 仅当满足覆盖率要求且分数改进时保存 `best.pt`。`last.pt` 用于续训。
 恢复时核对划分清单、训练配置、数据及检查点身份，旧版全数据训练
 的权重不能用于这组独立评价。使用 30 维时间特征的检查点与当前输入层不兼容。
@@ -704,12 +699,12 @@ PYTHONPATH=src python -m spherical_blast_pinn.contact_air.cli train \
   --config configs/contact_air/r50_joint.yaml --cases all
 
 # 保存 3300 快照（保留该阶段末尾状态）
-cp outputs/r50_joint_linear_time/last.pt outputs/r50_joint_linear_time/last_3300.pt
+cp outputs/r50_joint_zscore/last.pt outputs/r50_joint_zscore/last_3300.pt
 
 # 第二段：3300 -> 6600；resume 的目标是绝对总轮数
 PYTHONPATH=src python -m spherical_blast_pinn.contact_air.cli train \
   --config configs/contact_air/r50_joint.yaml --cases all \
-  --resume outputs/r50_joint_linear_time/last_3300.pt --max-loops 6600
+  --resume outputs/r50_joint_zscore/last_3300.pt --max-loops 6600
 ```
 
 `training.loops` 记录总计划 6600 轮。`first_stage_loops` 设置首次暂停位置，
@@ -780,7 +775,7 @@ coverage             = 27.4% (官方 evaluate，精确帧)
 mean(d)/R_sep        = 6.466e-4
 ```
 
-分 τ 区间（预测均匀网格，单位 cell）：
+按原时间窗比例 τ 分段（与网络输入 τ* 区分，预测均匀网格，单位 cell）
 
 | τ | n | mean | RMSE |
 | 0.00–0.05 | 50 | 2.176 | 4.109 |

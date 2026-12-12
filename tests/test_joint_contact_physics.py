@@ -212,6 +212,23 @@ def test_r50_frame_split_and_ordinary_train_entry(tmp_path, monkeypatch):
     manifest = ex.load_manifest(manifest_path)
     def read(name):
         return json.loads((run / name).read_text(encoding="utf-8"))
+    times = case.contact.times[manifest.case_array(case.case_id, "contact_train")]
+    stats = read("run_metadata.json")["time_statistics"]
+    assert stats == pytest.approx({
+        "n_frames": times.size, "ddof": 0, "mean_s": times.mean(), "std_s": times.std(),
+    })
+    assert times.size < case.contact.times.size
+    contact, air = cli._networks(section)
+    cli._load_checkpoint(run / "last.pt", contact, air)
+    t = torch.tensor(times, dtype=torch.float64, requires_grad=True)
+    for net in (contact, air):
+        assert net.time_input_mode == "zscore"
+        scaled = net.scaled_time(t, case.time_input)
+        torch.testing.assert_close(scaled, (t - times.mean()) / times.std())
+        assert scaled.mean().item() == pytest.approx(0, abs=1e-12)
+        assert scaled.std(unbiased=False).item() == pytest.approx(1)
+        derivative, = torch.autograd.grad(scaled.sum(), t)
+        torch.testing.assert_close(derivative, torch.full_like(t, 1 / times.std()))
     assert read("run_status.json")["state"] == "paused"
     assert read("validation_report.json")["split"] == "validation"
     assert not (run / "test_report.json").exists()
@@ -249,3 +266,19 @@ def test_main_joint_direct_time_and_cosine_weights():
     assert schedule_weights(horizon / 2, horizon) == pytest.approx((0.4, 0.6))
     assert schedule_weights(horizon, horizon) == pytest.approx((0.7, 0.3))
     assert schedule_weights(config.loops, horizon) == pytest.approx((0.7, 0.3))
+
+
+def test_zscore_rejects_missing_or_inconsistent_statistics(tmp_path):
+    from spherical_blast_pinn.contact_air.models import AirNet, ModelError
+
+    with pytest.raises(ModelError, match="training time statistics"):
+        AirNet(time_input_mode="zscore").scaled_time(torch.zeros(1))
+    trainer = _joint(tmp_path)
+    path = trainer.save(tmp_path / "invalid.pt")
+    payload = torch.load(path, weights_only=False)
+    payload["air_net"]["time_stats"][0] += 1
+    torch.save(payload, path)
+    with pytest.raises(cli.CommandError, match="time statistics"):
+        cli._load_checkpoint(path, trainer.contact_net, trainer.air_net)
+    with pytest.raises(TrainingError, match="time statistics"):
+        trainer.load(path)

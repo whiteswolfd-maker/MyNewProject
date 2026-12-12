@@ -737,6 +737,7 @@ def command_train(args) -> int:
         "phase_weighting": "uniform",
         "n_schedule": int(train_config.n_schedule),
         "seed": int(train_config.seed),
+        "time_statistics": trainer.time_statistics,
         "time_input": str(section.get("networks", {}).get("time_input", "legacy")),
         "similarity_input_divisor": float(
             section.get("networks", {}).get("similarity_input_divisor", 64.0)
@@ -788,6 +789,11 @@ def _load_checkpoint(path: Path, contact: ContactNet, air: AirNet) -> dict[str, 
                 f"{path}: {key} model convention/architecture metadata does not "
                 "match the configured network"
             )
+    if contact.time_input_mode == "zscore":
+        stats = payload["contact_net"]["time_stats"]
+        if (not torch.isfinite(stats).all() or stats[1] <= 0
+                or not torch.equal(stats, payload["air_net"]["time_stats"])):
+            raise CommandError(f"{path}: invalid or inconsistent training time statistics")
     contact.load_state_dict(payload["contact_net"])
     air.load_state_dict(payload["air_net"])
     contact.eval()

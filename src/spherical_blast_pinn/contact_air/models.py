@@ -8,8 +8,12 @@ as the physical lower bound in the ``bounded_rs`` geometry, never as an MLP
 input.  ``AirNet`` maps ``(zeta, t)`` to ``(rho, u, p)``;
 ``e = p/((gamma_a-1) rho)`` is derived.
 
-The two networks share parameters across all training radii.  They support two
+The two networks share parameters across all training radii.  They support three
 explicit time-input conventions:
+
+``zscore``
+    ``x_t = (t - mean_s) / std_s`` using fixed training-frame statistics.
+    These buffers are saved with the weights for all subsequent evaluations.
 
 ``legacy``
     ``x_t = t / time_reference_s``.  This is the historical convention; it does
@@ -20,12 +24,12 @@ explicit time-input conventions:
     ``theta = (t - case.t0) / T_star``, then
     ``x_t = theta / similarity_input_divisor``.  The divisor is only a fixed
     numerical input scale (64.0 in this experiment); it is not a physical
-    constant and is never selected from validation error.
+    constant and is never selected from validation error. A supplied window
+    overrides this scale with ``t_end - t0``.
 
 The conversion is shared by the normal and functional AirNet paths.  ``t``
 remains physical seconds in every derivative: the scaling is inside the
-autograd graph, so ``d x_t / d t = 1 / (divisor * T_star)`` and the PDE/contact
-speed chain rule is unchanged.  ``zeta`` is never rescaled.
+autograd graph, which supplies the appropriate chain rule.  ``zeta`` is never rescaled.
 
 ``AirNet.forward_functional(..., detach_parameters=True)`` evaluates the same
 network with frozen parameter values.  The contact stage uses it so gradients
@@ -48,7 +52,7 @@ class ModelError(RuntimeError):
     """A network input or physical closure is invalid."""
 
 
-TIME_INPUT_MODES = ("legacy", "similarity")
+TIME_INPUT_MODES = ("legacy", "similarity", "zscore")
 SIMILARITY_INPUT_DIVISOR_DEFAULT = 64.0
 
 
@@ -165,7 +169,64 @@ def _mlp(input_dim: int, width: int, depth: int, *, dtype, device) -> nn.Sequent
     return nn.Sequential(*layers)
 
 
-class ContactNet(nn.Module):
+class _TimeNetwork(nn.Module):
+    """Apply the same differentiable time transform in both networks."""
+
+    def __init__(self, mode: str, dtype: torch.dtype, device) -> None:
+        super().__init__()
+        self.time_input_mode = _validate_time_input_mode(mode)
+        if self.time_input_mode == "zscore":
+            self.register_buffer("time_stats", torch.zeros(2, dtype=dtype, device=device))
+
+    def scaled_time(
+        self, t: torch.Tensor, time_input: TimeInput | None = None
+    ) -> torch.Tensor:
+        """Return the network time argument without breaking autograd.
+
+        In similarity mode the origin and scale are required per case.  The
+        physical ``t`` is never detached, so any later ``grad(..., t)`` remains
+        a derivative with respect to seconds.
+        """
+        if self.time_input_mode == "zscore":
+            mean, std = self.time_stats.unbind()
+            if not std > 0:
+                raise ModelError("fit or load training time statistics before use")
+            return (t - mean) / std
+        if self.time_input_mode == "legacy":
+            return t / self.time_reference_s
+        if time_input is None:
+            raise ModelError(
+                "similarity time input requires TimeInput(case.t0, case.time_scale)"
+            )
+        if time_input.window is not None:
+            return (t - time_input.origin) / time_input.window
+        return (t - time_input.origin) / (
+            time_input.scale * self.similarity_input_divisor
+        )
+
+    def _time_description(self) -> dict[str, Any]:
+        if self.time_input_mode == "zscore":
+            return {
+                "time_input": "zscore",
+                "time_origin_rule": "training_contact_frame_mean_s",
+                "time_scale_rule": "training_contact_frame_std_s_ddof0",
+            }
+        if self.time_input_mode == "legacy":
+            return {
+                "time_input": "legacy",
+                "time_origin_rule": "zero",
+                "time_scale_rule": "time_reference_s",
+                "similarity_input_divisor": self.similarity_input_divisor,
+            }
+        return {
+            "time_input": "similarity",
+            "time_origin_rule": "case.t0",
+            "time_scale_rule": "case.t_end - case.t0 (window)",
+            "similarity_input_divisor": self.similarity_input_divisor,
+        }
+
+
+class ContactNet(_TimeNetwork):
     """``t -> R_c``; ``R0`` is only the bounded_rs physical lower bound."""
 
     def __init__(self, *, width: int = 50, depth: int = 5, dtype=torch.float64,
@@ -175,13 +236,12 @@ class ContactNet(nn.Module):
                  contact_output: str = "sigmoid_rs",
                  time_features: str = "linear",
                  chebyshev_degree: int = 0) -> None:
-        super().__init__()
+        super().__init__(time_input_mode, dtype, device)
         if not math.isfinite(float(time_reference_s)) or float(time_reference_s) <= 0.0:
             raise ModelError("time_reference_s must be finite and positive")
         self.dtype = dtype
         self.device = device
         self.time_reference_s = float(time_reference_s)
-        self.time_input_mode = _validate_time_input_mode(time_input_mode)
         self.similarity_input_divisor = _validate_divisor(similarity_input_divisor)
         if contact_output not in (
             "sigmoid_rs", "softplus_shift", "bounded_rs"
@@ -219,42 +279,6 @@ class ContactNet(nn.Module):
             nn.init.zeros_(self.poly.bias)
         else:
             self.poly = None
-
-    def scaled_time(
-        self, t: torch.Tensor, time_input: TimeInput | None = None
-    ) -> torch.Tensor:
-        """Return the network time argument without breaking autograd.
-
-        In similarity mode the origin and scale are required per case.  The
-        physical ``t`` is never detached, so any later ``grad(..., t)`` remains
-        a derivative with respect to seconds.
-        """
-        if self.time_input_mode == "legacy":
-            return t / self.time_reference_s
-        if time_input is None:
-            raise ModelError(
-                "similarity time input requires TimeInput(case.t0, case.time_scale)"
-            )
-        if time_input.window is not None:
-            return (t - time_input.origin) / time_input.window
-        return (t - time_input.origin) / (
-            time_input.scale * self.similarity_input_divisor
-        )
-
-    def _time_description(self) -> dict[str, Any]:
-        if self.time_input_mode == "legacy":
-            return {
-                "time_input": "legacy",
-                "time_origin_rule": "zero",
-                "time_scale_rule": "time_reference_s",
-                "similarity_input_divisor": self.similarity_input_divisor,
-            }
-        return {
-            "time_input": "similarity",
-            "time_origin_rule": "case.t0",
-            "time_scale_rule": "case.t_end - case.t0 (window)",
-            "similarity_input_divisor": self.similarity_input_divisor,
-        }
 
     def _features(self, t_scaled: torch.Tensor) -> torch.Tensor:
         if self.time_features == "linear":
@@ -353,18 +377,17 @@ class ContactNet(nn.Module):
         }
 
 
-class AirNet(nn.Module):
+class AirNet(_TimeNetwork):
     """``(zeta, t) -> (rho, u, p)`` with positive density/pressure."""
 
     def __init__(self, *, width: int = 32, depth: int = 10, dtype=torch.float64,
                  device="cpu", time_reference_s: float = 1.0,
                  time_input_mode: str = "legacy",
                  similarity_input_divisor: float = SIMILARITY_INPUT_DIVISOR_DEFAULT) -> None:
-        super().__init__()
+        super().__init__(time_input_mode, dtype, device)
         if not math.isfinite(float(time_reference_s)) or float(time_reference_s) <= 0.0:
             raise ModelError("time_reference_s must be finite and positive")
         self.time_reference_s = float(time_reference_s)
-        self.time_input_mode = _validate_time_input_mode(time_input_mode)
         self.similarity_input_divisor = _validate_divisor(similarity_input_divisor)
         layers: list[nn.Module] = []
         last = 2
@@ -384,36 +407,6 @@ class AirNet(nn.Module):
             nn.init.zeros_(head.bias)
         self.dtype = dtype
         self.device = device
-
-    def scaled_time(
-        self, t: torch.Tensor, time_input: TimeInput | None = None
-    ) -> torch.Tensor:
-        if self.time_input_mode == "legacy":
-            return t / self.time_reference_s
-        if time_input is None:
-            raise ModelError(
-                "similarity time input requires TimeInput(case.t0, case.time_scale)"
-            )
-        if time_input.window is not None:
-            return (t - time_input.origin) / time_input.window
-        return (t - time_input.origin) / (
-            time_input.scale * self.similarity_input_divisor
-        )
-
-    def _time_description(self) -> dict[str, Any]:
-        if self.time_input_mode == "legacy":
-            return {
-                "time_input": "legacy",
-                "time_origin_rule": "zero",
-                "time_scale_rule": "time_reference_s",
-                "similarity_input_divisor": self.similarity_input_divisor,
-            }
-        return {
-            "time_input": "similarity",
-            "time_origin_rule": "case.t0",
-            "time_scale_rule": "case.t_end - case.t0 (window)",
-            "similarity_input_divisor": self.similarity_input_divisor,
-        }
 
     def _network_inputs(
         self,

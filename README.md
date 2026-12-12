@@ -1,13 +1,16 @@
 # 一维球对称 TNT 空气爆炸：ContactNet + AirNet PINN
 
 单半径 R50 主配置 [r50_joint.yaml](configs/contact_air/r50_joint.yaml) 使用
-ContactNet 和 AirNet 联合训练。ContactNet 直接输入归一化时间，AirNet 输入空间和时间坐标。
+ContactNet 和 AirNet 联合训练。主配置使用 `time_input: zscore`，按有效训练接触帧
+等权计算时间均值和总体标准差。ContactNet 输入标准化时间，AirNet 另输入
+范围为 `[0,1]` 的空间坐标。验证、测试和预测共用保存在检查点中的训练统计量。
+切换时间输入方式需重新训练。
 两个网络分别计算方程残差，固定对方的输出
 及所需导数，各自反传后再更新参数。两个网络均保留独立初值损失。
 
 主配置的 `train` 命令按连续时间块固定划分训练集、验证集、测试集，
 目标占比依次为 70%、15%、15%。每 100 轮验证一次，训练阶段不评价测试集。
-新结果保存在 `outputs/r50_joint_linear_time`。训练结束后通过 `evaluate-split`
+新结果保存在 `outputs/r50_joint_zscore`。训练结束后通过 `evaluate-split`
 评价固定测试集。划分细节与取整见[设计说明第 3.1 节](docs/single_radius_r50_design.md)。
 
 下文的默认网络和交替训练说明适用于原有对照配置。联合训练的网络结构、
@@ -37,14 +40,11 @@ AirNet:     (zeta, t) -> (rho, u, p),  e = p / ((gamma_a-1) rho)
 - `R_s` 是**外传空气激波**，由原始径向压力剖面的 `-dp/dr` 识别；不是旧
   `R_b`，也不是仿真外边界 `R_outer`。
 - ContactNet 默认 5 个隐藏层 × 50 神经元；AirNet 默认 10 × 32。长度单位为米。
-  两个网络的时间输入有两种显式模式：默认 `networks.time_input: legacy` 使用
-  `x_t = t / time_reference_s`（`time_reference_s` 默认 1.0，即物理秒）；
-  `similarity` 使用
-  `x_t = ((t - case.t0) / case.time_scale) / similarity_input_divisor`，
-  其中 `case.time_scale=R_sep/u_a_sep`，本轮 divisor=64.0。divisor 只是固定
-  数值缩放，不是物理常数，不能按各例 `t_end` 或验证误差选择。只有送进 MLP
-  的数字被缩放，激波轨迹、接触速度、PDE、边界条件和自动求导仍按秒计算，速度
-  仍是 m/s。
+  除主配置的 `zscore` 外，保留两种时间输入模式。`legacy` 使用
+  `x_t = t / time_reference_s`，默认参考时间为 1 秒。`similarity` 在提供时间窗时使用
+  `x_t = (t - case.t0) / (case.t_end - case.t0)`，否则使用
+  `x_t = ((t - case.t0) / case.time_scale) / similarity_input_divisor`。
+  三种模式只改变送入网络的时间特征，自动求导仍以物理秒为自变量。
 - `R_c = R_s sigmoid(raw)` 保证 `0 < R_c < R_s`。完整乘积导数：
   `R_c_dot = D_s s + R_s s (1-s) raw_t`。有限精度下 `L <= 0` 明确报错，不截断
   厚度制造可用几何。

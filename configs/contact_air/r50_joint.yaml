@@ -34,10 +34,9 @@ contact_air:
       width: 100
     contact_output: bounded_rs
     dtype: float64
-    similarity_input_divisor: 64.0
-    time_input: similarity
+    time_input: zscore
     time_reference_s: 0.01
-  output_dir: outputs/r50_joint_linear_time
+  output_dir: outputs/r50_joint_zscore
   precursor:
     air:
       density: 1.225
@@ -104,7 +103,7 @@ contact_air:
   experiments:
     split_on_train: true
     allow_joint: true
-    output_root: outputs/r50_joint_linear_time
+    output_root: outputs/r50_joint_zscore
     split_seed: 20261201
     block_frames: 10
     n_strata: 3
