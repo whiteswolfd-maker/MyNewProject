@@ -1,0 +1,39 @@
+# Engineering smoke for the controlled-experiment pipeline.
+#
+# Tiny networks and two alternating loops on the real R50 cache.  This proves
+# audit -> split -> plan -> run -> validation -> evaluate -> summary runs; it is
+# NOT a convergence or accuracy result.  Never report its errors or timings as
+# scientific results.
+inherits: r50_controlled.yaml
+
+contact_air:
+  networks:
+    contact:
+      width: 8
+      depth: 1
+    air:
+      width: 8
+      depth: 1
+
+  sampling:
+    n_pde: 16
+    n_ic: 8
+    n_right: 8
+    n_data: 16
+    n_contact: 8
+
+  training:
+    loops: 2
+    n_schedule: 4
+    log_every: 1
+    checkpoint_every: 1
+    validate_every: 1
+
+  experiments:
+    output_root: outputs/contact_air_experiments_smoke
+    train_seeds: [20261211]
+    modes: [supervised, no_pde, full]
+    pilot:
+      modes: [supervised, full]
+      budget: 0.10
+      seed: 20261211

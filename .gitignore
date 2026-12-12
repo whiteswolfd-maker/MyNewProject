@@ -1,0 +1,41 @@
+# Python
+__pycache__/
+*.pyc
+.venv/
+
+# Generated run products (not source)
+outputs/
+runs/
+logs/
+*.log
+*.pt
+*.pth
+*.ckpt
+*.onnx
+
+# Large data formats
+*.npy
+*.npz
+*.h5
+*.hdf5
+*.mat
+
+# LS-DYNA / ANSYS results
+d3plot
+d3plot[0-9]*
+d3dump*
+d3thdt*
+binout*
+glstat*
+matsum*
+nodout*
+elout*
+*.rst
+*_files/
+
+# Archives / video
+*.zip
+*.rar
+*.7z
+*.mp4
+*.avi

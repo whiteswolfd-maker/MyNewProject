@@ -1,0 +1,51 @@
+# Full-frame data split: single-radius R50.
+#
+# This configuration uses the all-frames standard/cache under
+# outputs/fullframes.  It must not overwrite the strided baseline caches or
+# checkpoints.  Training is from scratch with the same seed, networks,
+# learning rate and sampling budget, T_ref=0.010 s and contact_data_weight=3.
+#
+#   cases : R50
+#
+# The cache comes from the real LS-DYNA profiles; it is not synthetic.
+inherits: base.yaml
+
+contact_air:
+  precursor:
+    material_source: "G:/50-500/50/R50_d3plot_v4.k"
+    material_source_verified: true
+
+  contact_interval:
+    # The current d3plot caches were built with this event-search window.
+    event_search_window_s: 5.0e-5
+
+  cases:
+    - {case_id: r50_full,   role: train,      charge_radius_m: 0.050, cache: outputs/fullframes/cache/r50_full.npz,   synthetic: false}
+
+  output_dir: outputs/contact_air_fullframes_r50
+
+  # Sampling counts are per-loop totals.  They are sized so a single R50 case
+  # keeps a usable signal per loop.
+  sampling:
+    n_pde: 2048
+    n_ic: 512
+    n_right: 512
+    n_data: 512
+    n_contact: 512
+
+  networks:
+    # Fixed reference scale for the similarity time input.  All physics stays
+    # in seconds; only the number handed to the MLP is scaled.
+    time_reference_s: 0.010
+
+  training:
+    loops: 4000
+    contact_data_weight: 3.0
+    log_every: 50
+    checkpoint_every: 100
+    validate_every: 100
+
+  validation:
+    holdout_fraction: 0.0
+    data_points: 256
+    contact_points: 256

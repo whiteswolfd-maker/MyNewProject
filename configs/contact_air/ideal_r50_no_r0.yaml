@@ -1,0 +1,107 @@
+# Ideal single-radius R50 model: the MLPs do not receive R0 as an input.
+#
+# This file was flattened from the former `_tmp_*` inheritance chain during a
+# 2026-12-12 cleanup.  It is self-contained: it no longer inherits any config.
+# Effective values are identical to the previous resolved configuration.
+#
+# R0 is still the physical lower bound of the bounded_rs contact geometry:
+#   R_c = R0 + (R_s(t) - R0) * sigmoid(raw(t))
+# Only the network feature is removed.  The air field is conditioned on the
+# dimensionless (zeta, similarity-time) pair, so the model is scale invariant
+# by construction instead of learning an R0 dependence from one radius.
+
+contact_air:
+  cases:
+  - cache: outputs/fullframes/cache/r50_full.npz
+    case_id: r50_full
+    charge_radius_m: 0.05
+    role: train
+    synthetic: false
+  contact_interval:
+    event_search_window_s: 5.0e-05
+    geometry_tolerance_m: 1.0e-09
+    min_pure_air_cells: 1
+    pure_air_threshold: 0.95
+    pure_product_threshold: 0.95
+  networks:
+    air:
+      depth: 10
+      include_r0: false
+      width: 64
+    contact:
+      chebyshev_degree: 30
+      depth: 6
+      include_r0_feature: false
+      time_features: chebyshev
+      width: 100
+    contact_output: bounded_rs
+    dtype: float64
+    r0_input_gate: none
+    similarity_input_divisor: 64.0
+    time_input: similarity
+    time_reference_s: 0.01
+  output_dir: outputs/ideal_r50_no_r0
+  precursor:
+    air:
+      density: 1.225
+      gamma: 1.4
+      pressure: 101320.0
+    detonation:
+      cj_density: 2200.0
+      cj_pressure: 2.1e10
+      velocity: 6930.0
+    epsilon_denominator_factor: 200.0
+    integration_limit: 200
+    jwl:
+      A: 3.7120e11
+      B: 3.7471e09
+      C: null
+      R1: 4.15
+      R2: 0.95
+      omega: 0.3
+      rho_tnt: 1630.0
+    material_source: G:/50-500/50/R50_meth2_tssfac02.k
+    material_source_verified: true
+    root_tolerance: 1.0e-12
+    shock_model: strong
+    v_max: 100.0
+  sampling:
+    n_contact: 983
+    n_data: 512
+    n_ic: 64
+    n_pde: 2048
+    n_right: 512
+  shock_detection:
+    absolute_prominence_pa_per_m: 0.0
+    ambient_pressure_tolerance_fraction: 0.05
+    geometry_tolerance_m: 1.0e-09
+    min_cells_from_contact: 1
+    min_pressure_jump_fraction: 0.001
+    position_tolerance_m: 1.0e-09
+    relative_prominence: 8.0
+    require_ambient_outside: false
+    smoothing: null
+    transition_cells: 1
+  tolerances:
+    ambient_density_kg_m3: 1.225
+    ambient_pressure_pa: 101320.0
+  training:
+    checkpoint_every: 100
+    contact_data_weight: 1.0
+    contact_loss_beta: 1.0
+    contact_loss_shape: quadratic
+    contact_normalization: charge_radius
+    gradient_clip: 0.0
+    learning_rate: 0.0001
+    log_every: 50
+    loops: 3300
+    n_schedule: 3300
+    pressure_data_loss: log
+    seed: 20261110
+    training_mode: joint
+    validate_every: 0
+  validation:
+    contact_points: 0
+    data_points: 0
+    holdout_fraction: 0.0
+  version: 2
