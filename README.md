@@ -240,7 +240,7 @@ python -m pytest -q
 
 接触阈值和激波识别参数由配置指定，尚未通过独立实验确认。
 
-交替训练的独立诊断工具包括 [采样计时](scripts/benchmark_sampling.py)、[接触梯度检查](scripts/diagnose_contact_gradients.py)和[配对分析](scripts/contact_fullcontact_pair.py)。各工具的参数见对应脚本的 `--help`。
+交替训练的采样计时工具见 [benchmark_sampling.py](scripts/benchmark_sampling.py)。
 
 ## 6. 仓库布局
 

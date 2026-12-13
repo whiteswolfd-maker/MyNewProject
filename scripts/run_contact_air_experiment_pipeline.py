@@ -12,7 +12,6 @@ split   build the versioned split manifest, then check it
 plan    write the experiment matrix (dry-run first)
 matrix  run the official matrix in the plan's order
 test    evaluate the fixed test split for every completed official run
-summary summarize completed/failed/missing and paired differences
 all     audit -> split -> plan (the long matrix is deliberately not
         started by ``all``; call ``--stage matrix`` explicitly)
 """
@@ -40,7 +39,7 @@ def _config_paths(config: Path) -> tuple[Path, Path]:
     root = Path(str(payload.get("output_root", "outputs/contact_air_experiments")))
     if not root.is_absolute():
         root = loaded.root / root
-    return root / "split" / "split_manifest.npz", root / "matrix_plan.json"
+    return root / "split" / "split_manifest.npz", root / "matrix_plan_final.json"
 
 
 def _run(command: list[str], dry_run: bool) -> int:
@@ -67,13 +66,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--config", required=True)
     parser.add_argument(
         "--stage",
-        choices=("audit", "split", "plan", "matrix", "test", "summary", "all"),
+        choices=("audit", "split", "plan", "matrix", "test", "all"),
         required=True,
     )
     parser.add_argument("--manifest", default=None)
     parser.add_argument("--plan", default=None)
     parser.add_argument("--dry-run", action="store_true")
-    parser.add_argument("--require-test", action="store_true")
     args = parser.parse_args(argv)
     config = Path(args.config)
     if not config.is_absolute():
@@ -117,7 +115,7 @@ def main(argv: list[str] | None = None) -> int:
 
     def stage_matrix() -> int:
         return _run(
-            _cli("run-matrix", "--plan", str(plan), "--batch", "all"),
+            _cli("run-matrix", "--plan", str(plan)),
             args.dry_run,
         )
 
@@ -153,22 +151,12 @@ def main(argv: list[str] | None = None) -> int:
                     return code
         return 0
 
-    def stage_summary() -> int:
-        command = _cli(
-            "summarize-experiments", "--plan", str(plan),
-            "--protocol", "final_epoch",
-        )
-        if args.require_test:
-            command.append("--require-test")
-        return _run(command, args.dry_run)
-
     stages = {
         "audit": stage_audit,
         "split": stage_split,
         "plan": stage_plan,
         "matrix": stage_matrix,
         "test": stage_test,
-        "summary": stage_summary,
     }
     if args.stage == "all":
         for name in ("audit", "split", "plan"):

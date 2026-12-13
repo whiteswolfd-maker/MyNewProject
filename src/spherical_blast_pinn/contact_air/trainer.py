@@ -469,15 +469,9 @@ class ValidationSample:
 @dataclass
 class TrainingHistory:
     loops: list[dict[str, Any]] = field(default_factory=list)
-    best_score: float = float("inf")
-    best_loop: int | None = None
 
     def as_dict(self) -> dict[str, Any]:
-        return {
-            "loops": self.loops,
-            "best_score": None if not math.isfinite(self.best_score) else self.best_score,
-            "best_loop": self.best_loop,
-        }
+        return {"loops": self.loops}
 
 
 class AlternatingTrainer:
@@ -485,7 +479,6 @@ class AlternatingTrainer:
     #: overrides this so a default resume cannot silently adopt an experiment
     #: checkpoint (and vice versa).
     is_experiment = False
-    save_validation_best = True
 
     def __init__(
         self,
@@ -1618,15 +1611,7 @@ class AlternatingTrainer:
                 verdict = self.evaluate()
                 if self.on_validation is not None:
                     self.on_validation(self.loop, verdict)
-                if (
-                    self.save_validation_best
-                    and verdict["evaluable"]
-                    and verdict["score"] is not None
-                ):
-                    if verdict["score"] < self.history.best_score:
-                        self.history.best_score = verdict["score"]
-                        self.history.best_loop = self.loop
-                        self.save(self.output_dir / "best.pt")
+                if verdict["evaluable"] and verdict["score"] is not None:
                     print(f"  validation score = {verdict['score']:.6e}")
                 else:
                     print(
@@ -2032,12 +2017,8 @@ class AlternatingTrainer:
         self.loop = int(payload["loop"])
         self.stage_state = str(payload.get("stage_state", "alternating"))
         history = payload.get("history", {})
-        saved_best = history.get("best_score", None)
-        best_score = float("inf") if saved_best is None else float(saved_best)
         self.history = TrainingHistory(
             loops=list(history.get("loops", [])),
-            best_score=best_score,
-            best_loop=history.get("best_loop"),
         )
         self._validation = restored_validation
         if "torch_rng" in payload:

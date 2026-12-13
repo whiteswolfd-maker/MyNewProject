@@ -26,10 +26,6 @@ from .trainer import AlternatingTrainer, TermPlan, TrainingError, ValidationSamp
 
 class ExperimentTrainer(AlternatingTrainer):
     is_experiment = True
-    # The formal comparison uses the completed final model at the declared
-    # loop budget. Validation is monitored and reported but never selects a
-    # different checkpoint.
-    save_validation_best = False
 
     def __init__(
         self,
@@ -55,8 +51,6 @@ class ExperimentTrainer(AlternatingTrainer):
             **kwargs,
         )
         self.access_tracker = access_tracker
-        self.validation_history: list[dict[str, Any]] = []
-        self.last_validation_report: dict[str, Any] | None = None
         if int(self.config.n_pde) <= 0:
             raise TrainingError(
                 "controlled experiment modes need n_pde > 0: the same collocation "
@@ -88,7 +82,6 @@ class ExperimentTrainer(AlternatingTrainer):
             report.pop("_per_row", None)
             reports.append(report)
         aggregate = aggregate_reports(reports, self.evaluation_settings)
-        self.last_validation_report = aggregate
         return {
             "score": aggregate["score"],
             "evaluable": aggregate["evaluable"],

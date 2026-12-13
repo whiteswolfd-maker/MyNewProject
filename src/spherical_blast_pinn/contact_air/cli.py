@@ -716,8 +716,7 @@ def command_train(args) -> int:
         return train_with_split(args, config, section, specs)
     cases = [_make_case(section, spec, config, allow_synthetic=not args.no_synthetic)
              for spec in specs]
-    # Explicit role: validation cases are scored every validate_every loops and
-    # can select best.pt, but they are never sampled for training.
+    # Explicit validation cases are scored but never sampled for training.
     validation_specs = [
         spec for spec in _case_specs(section)
         if str(spec.get("role", "train")) == "validation"

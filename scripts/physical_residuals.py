@@ -8,7 +8,8 @@ model's own predicted contact surface.
 
 Usage:
     python scripts/physical_residuals.py --config <cfg> \
-        --checkpoint-a <2000.pt> --checkpoint-b <best.pt> --out <json>
+        --checkpoint-a <checkpoint-a.pt> --checkpoint-b <checkpoint-b.pt> \
+        --out <json>
 """
 from __future__ import annotations
 

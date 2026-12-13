@@ -43,20 +43,8 @@ def test_checkpoint_path_uses_completed_training_state(tmp_path):
     checkpoint, selected, role = ec._checkpoint_path(
         tmp_path,
         "auto",
-        allow_unselected=False,
         protocol=EVALUATION_PROTOCOL_FINAL,
     )
     assert checkpoint == state
     assert selected is False
     assert role == "final"
-
-
-def test_checkpoint_path_rejects_removed_selection_switch(tmp_path):
-    (tmp_path / "last.pt").write_bytes(b"checkpoint")
-    with pytest.raises(Exception, match="removed checkpoint-selection"):
-        ec._checkpoint_path(
-            tmp_path,
-            "auto",
-            allow_unselected=True,
-            protocol=EVALUATION_PROTOCOL_FINAL,
-        )

@@ -293,15 +293,15 @@ def test_r50_frame_split_and_ordinary_train_entry(tmp_path, monkeypatch):
     assert normalization["contact_interval"] == normalization["contact_ic"] == "charge_radius"
     assert not metadata["data_accounting"]["air_labels"]["initial_observations_in_pool"]
     assert read("run_status.json")["state"] == "paused"
-    assert read("validation_report.json")["split"] == "validation"
-    assert not (run / "test_report.json").exists()
+    assert not (run / "validation_final_epoch.json").exists()
+    assert not (run / "test_final_epoch.json").exists()
     test = ["evaluate-split", "--config", str(path), "--manifest", str(manifest_path),
             "--experiment-dir", str(run), "--split", "test", "--protocol", "final_epoch"]
     assert cli.main(test) != 0
     assert cli.main(train + ["--resume", str(run / "last.pt")]) == 0
     assert read("run_status.json")["state"] == "completed"
     assert read("run_metadata.json")["manifest_digest"] == manifest.metadata["manifest_digest"]
-    assert not (run / "test_report.json").exists()
+    assert not (run / "test_final_epoch.json").exists()
     access = read("label_access.json")
     assert access["visited_unique_air_rows"] == access["visited_budget_rows"]
     assert access["visited_common_initial_rows"] == 0

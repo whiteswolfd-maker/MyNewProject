@@ -186,7 +186,7 @@ $env:PYTHONPATH = 'src'
   --config configs/contact_air/experiments/r50_controlled.yaml
 
 & $PY -m spherical_blast_pinn.cli.contact_air run-matrix `
-  --plan outputs/contact_air_experiments/matrix_plan.json
+  --plan outputs/contact_air_experiments/matrix_plan_final.json
 ```
 
 已有不可变 manifest 时不得为了改变文字或评价脚本而重建划分。

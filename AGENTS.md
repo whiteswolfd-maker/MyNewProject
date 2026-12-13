@@ -163,46 +163,8 @@
   仍是先均匀选帧、再均匀选帧内点，重复抽样规则不变；非单调数组走
   `_sample_scan()` 原扫描分支。预测 `R_c` 决定的域内筛选仍在损失阶段执行，
   不能提前缓存成固定掩码。`scripts/benchmark_sampling.py` 只做工程计时。
-- `scripts/record_baseline.py` 和 `scripts/diagnose_contact_gradients.py` 是只读
-  工具：前者记录代码/配置/缓存指纹/检查点/环境。后者必须区分
-  `--mode training`（正式 10 训练算例预算与采样顺序，用于整体判断）和
-  `--mode stratified`（早/中/晚窗口的补充定位；初值仍在 `t0`，空窗口明确
-  不可评估，不能回退全时段）。静态梯度先对 10 个算例的损失取平均再求加权
-  梯度；`--adam-trials` 从检查点内存副本做独立单步更新，不得改文件。参考指标
-  必须同时给出算例等权 `macro_mse/rmse` 与帧数加权 `pooled_mse/rmse`，覆盖率
-  用整数 `covered_count` 累加，禁止 `int(coverage*n)`。三分位边界只归入一个
-  分段；空算例/分段标为不可评估，不能当零。零梯度方向标为不可定义；非有限
-  梯度、静态/Adam 失败、缺少优化器状态或检查点哈希变化必须返回非零。汇总
-  脚本同样不得用 None/NaN 参与统计，源诊断失败时汇总必须非零并标记。
+- `scripts/record_baseline.py` 只读记录代码、配置、缓存、检查点和环境指纹。
 
-- `scripts/contact_fullcontact_pair.py` 是配对单步诊断：A 用正式随机接触标签，
-  B 用全部合法训练接触标签（每例均值、算例等权）。A/B 必须从同一检查点、
-  同一非接触批次、同一 AirNet 更新开始，只替换 contact_data 标签；全标签
-  预先生成，不额外消耗随机数；每个 A/B 对独立恢复检查点，检查点不得改写。
-  验证算例不进入梯度或固定参考。A/B 的随机批次损失与全标签损失不能当作同一
-  集合的数值比较。汇总按配对差值分种子、合并报告，不得只挑有利种子。
-  汇总必须使用实验清单核对预期文件、检查点/配置哈希、种子和试验数，并核对
-  requested/completed/failed 与 trials 实际状态、编号唯一性和逐例全标签非空；
-  不能只信源文件 `ok=true`。参考帧数从记录计算，分别报告独立集合与累计评估点；
-  共同 A 标签只作补充，不作为 B 优劣的独立否决条件。
-
-- `scripts/run_contact_objective_ablation.py` 是诊断专用的 ContactNet 目标
-  消融：`contact_update(objective="contact_data_only")` 只把
-  `lambda_data * contact_data_weight * L_contact_data` 放入反传目标；
-  PDE/IC/interface 仍计算并逐 step 记录，但不参与反传。默认
-  `objective="full"` 不变；不得把该模式设为正式训练默认，不得用于模型选择。
-  它仍使用正式随机接触采样，不替换成全标签，不取区间中点。`AirNet` 阶段
-  完全复用正式实现；ContactNet 阶段保持梯度隔离和两个优化器历史。
-
-- `scripts/contact_fullcontact_pair.py --analysis direction` 是实际 Adam 方向
-  诊断（汇总 `scripts/summarize_contact_adam_direction.py`）：每个检查点/种子
-  固定 20 个独立配对单步，沿用 B 全标签路径。记录四项加权梯度及总和、真实
-  Adam 更新、`gC·δ`/`gJ·δ`、实际 C/J 变化、同方向 `a=1,1/2,1/4,1/8` 的内存
-  副本评估和中心差分。若 `gC·δ` 为正，按实际 Adam 公式重构 δ，并在固定本次
-  二阶矩分母下把分子拆成历史一阶矩与当前四项贡献；这是代数分解，不是删除
-  某项重跑的因果实验。梯度裁剪、非零 weight_decay、AMSGrad、maximize 等
-  不支持项必须明确拒绝。参数插值后必须恢复参数、优化器状态、AirNet 和 RNG；
-  非目标网络保持冻结；检查点哈希不得变化。
 - 全帧编排与参考数据审计脚本（`prepare_fullframe_data.py`、
   `audit_reference_data.py`、`summarize_fullframe_data.py`、
   `check_similarity_progress.py`）及 `reference_audit_fullframes.yaml` 已于
@@ -218,8 +180,7 @@
 受控 `ann / no_pde / full` 实验接入同一 `AlternatingTrainer` 和同一个
 CLI，不新增第二套物理模型、训练器或参数解析。命令：
 `audit-data`、`build-split`、`check-split`、`plan-experiments`、
-`run-experiment`、`run-matrix`、`evaluate-split`、
-`summarize-experiments`。
+`run-experiment`、`run-matrix`、`evaluate-split`。
 
 - 任务始终是“给定测得 `R_s(t)`/`dR_s/dt` 的同工况流场与接触面重建”；轨迹是
   共同外部输入，不是模型预测，不得表述为自主激波预测。
