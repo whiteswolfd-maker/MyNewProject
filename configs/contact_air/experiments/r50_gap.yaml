@@ -13,10 +13,6 @@
 #   - the PDE, interface and right-boundary targets.
 # Therefore the report must call this "continuous missing air-observation
 # reconstruction", not blind extrapolation or all-information removal.
-#
-# First version: compare the three modes on this one gap manifest using all
-# candidate training labels OUTSIDE the gap.  The three air budgets are NOT
-# stacked on top of the gap experiment.
 inherits: r50_controlled.yaml
 
 contact_air:
@@ -24,4 +20,3 @@ contact_air:
     output_root: outputs/contact_air_experiments_gap
     gap:
       enabled: true
-      tau_range: [0.4, 0.6]
