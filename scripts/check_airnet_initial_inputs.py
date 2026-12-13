@@ -7,9 +7,6 @@ For every case this script checks:
 * the legacy argument ``t0/time_reference_s`` is not zero and differs by case;
 * the theoretical separated-air target and the three output scales are the
   same for all cases;
-* with a common ``R0`` (and the case's own ``t0``/``T_star``), the ordinary and
-  functional paths return the same fields, so at fixed ``zeta`` the remaining
-  cross-case input difference is ``R0`` only;
 * the ordinary AirNet path, ``air_fields_with_derivatives`` and the frozen- or
   live-parameter functional path agree numerically at t0;
 * the official training IC path and the evaluation initial-condition path
@@ -72,14 +69,13 @@ def _norm_fields(fields, case) -> dict[str, np.ndarray]:
 
 def _case_record(trainer, case, zeta: torch.Tensor) -> dict:
     t = torch.full_like(zeta, float(case.t0))
-    r0 = torch.full_like(zeta, float(case.charge_radius_m))
     scales = trainer._scales[case.case_id]
     net = trainer.air_net
 
     with torch.no_grad():
-        ordinary = net(zeta, t, r0, scales, time_input=case.time_input)
+        ordinary = net(zeta, t, scales, time_input=case.time_input)
         functional_frozen = net.forward_functional(
-            zeta, t, r0, scales, detach_parameters=True,
+            zeta, t, scales, detach_parameters=True,
             time_input=case.time_input,
         )
         functional_live = net.forward_functional(
@@ -262,7 +258,6 @@ def main(argv=None) -> int:
             "zeta_grid_kind": "fixed internal normalised coordinate; not a physical radius",
             "t": "each case's physical t0",
             "non_destructive": True,
-            "supersedes": "initial_input_checks_wrong_t0_control.json",
         },
         "models": records,
         "legacy_A_t0_time_argument": {
@@ -271,10 +266,8 @@ def main(argv=None) -> int:
             "max": max(r["x_t_legacy_at_t0"] for r in legacy_records.values()),
         },
         "notes": [
-            "The similarity path is x_t=(t-t0)/(T_star*64); at t=t0 it is zero.",
+            "The similarity input at t0 is zero.",
             "The legacy path is x_t=t/time_reference_s; at t=t0 it is not zero.",
-            "The common-R0 control holds each case's own t=t0, zeta and time_input fixed; only R0 is replaced by 0.5 m.",
-            "The old control used t=0 and is preserved with an explicit error marker in initial_input_checks_wrong_t0_control.json.",
             "Ordinary, helper and functional fields are compared directly, not through a loss.",
             "No gradient, checkpoint or optimizer state is written.",
         ],

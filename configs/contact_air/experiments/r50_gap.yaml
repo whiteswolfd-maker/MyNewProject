@@ -20,4 +20,7 @@ contact_air:
     output_root: outputs/contact_air_experiments_gap
     gap:
       enabled: true
+<<<<<<< HEAD
       radius_range_m: [0.40, 0.50]
+=======
+>>>>>>> ff16f22b42da369f5942b142808c19400f118d1d
