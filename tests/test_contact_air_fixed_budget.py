@@ -576,3 +576,48 @@ def test_fixed_budget_not_selected_by_validation_and_no_best():
         and item["value"] == pytest.approx(-0.5)
         for item in differences
     )
+
+
+def _pair_row(mode, value, budget="1.00", seed=7):
+    return {
+        "mode": mode, "budget_key": budget, "train_seed": seed,
+        "report_valid": True, "score": value,
+        "contact": {"requested": 3, "evaluable_coverage": 1.0},
+        "metrics": {
+            f"contact_violation_{stat}_mm": value
+            for stat in ("mae", "rmse", "p95", "max")
+        },
+    }
+
+
+def test_data_only_summary_pairs_use_same_budget_and_seed():
+    rows = [_pair_row("full", 1), _pair_row("no_pde", 2), _pair_row("data_only", 4)]
+    expected = {"full - no_pde": -1, "full - data_only": -3, "no_pde - data_only": -2}
+    assert ec._report_labels(rows)["data_only"] == "ANN (data only)"
+    assert "supervised" not in ec._report_labels(rows)
+    rows.extend([_pair_row("supervised", 9, "0.50", 3), _pair_row("full", 5, "0.50", 3)])
+    expected["full - supervised"] = -4
+    pairs = ec._paired_differences(rows, "score")["pairs"]
+    assert {p["comparison"]: p["values"] for p in pairs} == {
+        k: [v] for k, v in expected.items()
+    }
+    differences, incomplete = ec._fixed_budget_contact_pairs(rows)
+    assert not incomplete
+    assert len(differences) == 4 * len(expected)
+    assert all(p["value"] == expected[p["comparison"]] for p in differences)
+
+
+def test_data_only_summary_never_substitutes_legacy_supervised():
+    rows = [_pair_row("full", 1), _pair_row("supervised", 2), _pair_row("data_only", 4)]
+    assert ec._report_labels(rows)["supervised"] != ec._report_labels(rows)["data_only"]
+    pairs = ec._paired_differences(rows, "score")["pairs"]
+    assert {p["comparison"]: p["values"] for p in pairs} == {
+        "full - supervised": [-1], "full - data_only": [-3],
+    }
+    rows[-1]["report_valid"] = False
+    differences, incomplete = ec._fixed_budget_contact_pairs(rows)
+    assert {p["comparison"] for p in differences} == {"full - supervised"}
+    assert [p["missing_modes"] for p in incomplete] == [["data_only"]]
+    assert not ec._paired_differences(
+        [_pair_row("full", 1), _pair_row("data_only", 4, seed=8)], "score"
+    )["pairs"]

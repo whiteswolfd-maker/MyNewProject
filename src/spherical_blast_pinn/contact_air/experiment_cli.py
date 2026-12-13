@@ -2672,6 +2672,28 @@ def _summary_group(
     }
 
 
+_REPORT_LABELS = {
+    "full": "Full PINN",
+    "no_pde": "PINN w/o PDE",
+    "data_only": "ANN (data only)",
+    "supervised": "Legacy supervised (includes initial and boundary losses)",
+}
+
+
+def _report_labels(runs: Sequence[Mapping[str, Any]]) -> dict[str, str]:
+    modes = {str(run["mode"]) for run in runs}
+    return {mode: _REPORT_LABELS.get(mode, mode) for mode in sorted(modes)}
+
+
+def _report_pairs(modes: set[str]) -> list[tuple[str, str]]:
+    """Keep the historical control distinct from ANN even in mixed archives."""
+    comparisons = [
+        ("full", "supervised"), ("full", "no_pde"), ("no_pde", "supervised"),
+        ("full", "data_only"), ("no_pde", "data_only"),
+    ]
+    return [(a, b) for a, b in comparisons if a in modes and b in modes]
+
+
 def _paired_differences(
     runs: Sequence[Mapping[str, Any]], metric: str,
 ) -> dict[str, Any]:
@@ -2679,12 +2701,13 @@ def _paired_differences(
         (run["budget_key"], run["train_seed"], run["mode"]): run
         for run in runs
     }
-    pairs = (("full", "supervised"), ("full", "no_pde"), ("no_pde", "supervised"))
     output: list[dict[str, Any]] = []
     for budget in sorted({run["budget_key"] for run in runs}):
-        for left, right in pairs:
+        members = [run for run in runs if run["budget_key"] == budget]
+        seeds = sorted({run["train_seed"] for run in members})
+        for left, right in _report_pairs({run["mode"] for run in members}):
             differences = []
-            for seed in sorted({run["train_seed"] for run in runs}):
+            for seed in seeds:
                 left_run = by_key.get((budget, seed, left))
                 right_run = by_key.get((budget, seed, right))
                 if not left_run or not right_run:
@@ -2963,12 +2986,14 @@ def _fixed_budget_contact_pairs(
         (str(run["budget_key"]), int(run["train_seed"]), str(run["mode"])): run
         for run in runs if run.get("report_valid")
     }
-    pairs = (("full", "supervised"), ("full", "no_pde"), ("no_pde", "supervised"))
     differences: list[dict[str, Any]] = []
     incomplete: list[dict[str, Any]] = []
     budgets = sorted({str(run["budget_key"]) for run in runs})
-    seeds = sorted({int(run["train_seed"]) for run in runs})
     for budget in budgets:
+        # Include expected rows with invalid reports so missing pairs stay visible.
+        members = [run for run in runs if str(run["budget_key"]) == budget]
+        pairs = _report_pairs({str(run["mode"]) for run in members})
+        seeds = sorted({int(run["train_seed"]) for run in members})
         for seed in seeds:
             for left, right in pairs:
                 left_run = by_key.get((budget, seed, left))
@@ -3443,6 +3468,7 @@ def _summarize_fixed_budget(args) -> int:
         "completion_failures": completion_failures,
         "missing_seeds": missing_seeds,
         "incomplete_pairs": incomplete_pairs,
+        "mode_labels": _report_labels(runs),
         "runs": runs,
         "groups": groups,
         "paired_contact_differences": contact_differences,
@@ -3905,6 +3931,7 @@ def command_summarize_experiments(args) -> int:
         "manifest_path": str(manifest_path),
         "manifest_problems": manifest_problems,
         "mode_descriptions": dict(_MODE_DESCRIPTIONS),
+        "mode_labels": _report_labels(runs),
         "expected": len(expected),
         "completed": sum(1 for run in runs if run["status"] == "completed"),
         "summarizable": sum(1 for run in runs if run["summarizable"]),
