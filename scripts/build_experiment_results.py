@@ -6,11 +6,19 @@ import argparse
 import csv
 import json
 import math
+import sys
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
 ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT / "src") not in sys.path:
+    sys.path.insert(0, str(ROOT / "src"))
+
+from spherical_blast_pinn.contact_air import experiment_cli as ec  # noqa: E402
+from spherical_blast_pinn.contact_air.experiment_eval import EVALUATION_PROTOCOL_FINAL  # noqa: E402
+
+FORMAL_LOOPS = 6600
 MODE_ORDER = ("ann", "no_pde", "full")
 MODE_LABEL = {
     "ann": "ANN",
@@ -101,30 +109,97 @@ def _extract(
     return result
 
 
+def _checked_report(path, split, spec, plan, manifest, identity, run_dir):
+    report = _read(path)
+    case_id = spec["case_id"]
+    rows = ec._split_identity(manifest, case_id, split)
+    expected = {
+        "experiment_id": spec["experiment_id"], "case_id": case_id,
+        "manifest_digest": spec["manifest_digest"], "split": split,
+        "mode": spec["mode"], "budget_fraction": spec["budget_fraction"],
+        "experiment_identity_core_sha256": identity["core_sha256"],
+        "evaluation_protocol": EVALUATION_PROTOCOL_FINAL,
+        "checkpoint_role": "final", "checkpoint_loop": spec["target_loops"],
+        "evaluation_rows": rows["air_rows_count"],
+        "contact_rows": rows["contact_rows_count"],
+    }
+    for key, value in expected.items():
+        if report.get(key) != value:
+            raise ValueError(f"{path}: {key} must be {value!r}, got {report.get(key)!r}")
+    if split == "gap":
+        gap = manifest.case_entry(case_id)["labels"]["gap"]
+        if report.get("gap") != gap:
+            raise ValueError(f"{path}: gap metadata does not match the manifest")
+        for region, count in (
+            ("inside_gap", rows["air_rows_count"]),
+            ("outside_gap", gap["outside_test_rows"]),
+            ("full_test_evaluation_set", gap["test_rows_evaluated"]),
+        ):
+            block = _region_report(report, region)
+            if block["air"]["requested"] != count or ec._report_coverage_problems(block):
+                raise ValueError(f"{path}: inconsistent {region} coverage")
+        if _extract(report, "inside_gap") != _extract(report):
+            raise ValueError(f"{path}: inside_gap metrics disagree with the gap report")
+    problems = ec._final_epoch_report_problems(
+        report, spec=spec, plan=plan, identity=identity,
+        run_dir=run_dir, split_identity=rows,
+    )
+    if problems:
+        raise ValueError(f"{path}: " + "; ".join(problems))
+    return report
+
+
 def _plan_jobs(
-    plan_path: Path, evaluation_root: Path | None,
+    plan_path: Path, evaluation_root: Path | None, *, gap: bool,
 ) -> list[dict[str, Any]]:
     plan = _read(plan_path)
+    specs = plan["official"]
+    expected = {(mode, key) for mode in MODE_ORDER
+                for key in (("1.00",) if gap else BUDGET_LABEL)}
+    actual = {(spec["mode"], spec["budget_key"]) for spec in specs}
+    if actual != expected or len(specs) != len(expected):
+        raise ValueError(f"{plan_path}: expected one run per observation/model combination")
+    if plan["target_loops"] != FORMAL_LOOPS:
+        raise ValueError(f"{plan_path}: expected {FORMAL_LOOPS} formal loops")
+    manifest = ec.load_manifest(_resolve(plan["manifest_path"]))
+    digest = manifest.digest()
+    if digest != plan["manifest_digest"] or digest != manifest.metadata["manifest_digest"]:
+        raise ValueError(f"{plan_path}: split manifest digest mismatch")
     root = evaluation_root or (
-        _resolve(plan["output_root"]) / "evaluations" / "final_epoch"
+        _resolve(plan["output_root"]) / "evaluations" / EVALUATION_PROTOCOL_FINAL
     )
     jobs: list[dict[str, Any]] = []
-    for spec in plan.get("official", []):
+    for spec in specs:
         identifier = str(spec["experiment_id"])
         run_dir = _resolve(spec["output_dir"])
+        identity = _read(run_dir / "experiment_identity.json")
+        core = identity["core"]
+        if (spec["gap"] is not gap or spec["case_id"] != plan["case_id"]
+                or spec["manifest_digest"] != digest
+                or spec["target_loops"] != plan["target_loops"]
+                or core["loops"] != spec["target_loops"]
+                or float(spec["budget_key"]) != spec["budget_fraction"]
+                or identity["core_sha256"] != ec.sha256_text(ec.canonical_json(core))):
+            raise ValueError(f"{identifier}: run identity disagrees with the plan")
+        for key in ("experiment_id", "case_id", "manifest_digest", "gap", "mode",
+                    "budget_key", "budget_fraction", "init_seed", "train_seed",
+                    "train_sampling_seed"):
+            if core[key] != spec[key]:
+                raise ValueError(f"{identifier}: identity mismatch for {key}")
         metadata = _read(run_dir / "run_metadata.json")
+        reports = {
+            split: _checked_report(
+                root / split / f"{identifier}.json", split, spec, plan,
+                manifest, identity, run_dir,
+            )
+            for split in (("validation", "test", "gap") if gap else ("validation", "test"))
+        }
         jobs.append({
             "plan_path": str(plan_path),
             "plan": plan,
             "spec": dict(spec),
-            "validation": _read(
-                root / "validation" / f"{identifier}.json"
-            ),
-            "test": _read(root / "test" / f"{identifier}.json"),
-            "gap": (
-                _read(root / "gap" / f"{identifier}.json")
-                if bool(spec.get("gap")) else None
-            ),
+            "gap": None,
+            **reports,
             "training_wall_time_s": metadata.get("wall_time_s"),
             "device": metadata.get("device"),
             "cuda_device_name": metadata.get("cuda_device_name"),
@@ -163,7 +238,9 @@ def _direct_rows(jobs: list[dict[str, Any]], split: str) -> list[dict[str, Any]]
         metrics = _extract(report, region)
         rows.append({
             "combination_id": _combination_id(job),
-            "condition": _condition_label(job),
+            "condition": ("D: validation outside gap"
+                          if split == "validation" and job["spec"]["gap"]
+                          else _condition_label(job)),
             "mode": str(job["spec"]["mode"]),
             "mode_label": MODE_LABEL[str(job["spec"]["mode"])],
             "checkpoint_loop": report.get("checkpoint_loop"),
@@ -242,6 +319,9 @@ def _paired(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
             if a is None or b is None:
                 continue
             for metric in RL2_FIELDS:
+                coverage = metric.split("_", 1)[0] + "_coverage"
+                if a.get(coverage) != 1.0 or b.get(coverage) != 1.0:
+                    continue
                 av = a.get(metric)
                 bv = b.get(metric)
                 if av is None or bv is None:
@@ -307,8 +387,7 @@ def _markdown(
         "`Rs`、`Ds` 是共同外部输入，不是模型输出。",
         "",
         "每个“观测条件 × 模型”组合只训练一次，共 12 个组合。正式评价使用"
-        "该次训练在声明的 6600 轮预算结束时的模型；没有再按验证集挑选另一个"
-        "检查点。",
+        f"第 {FORMAL_LOOPS} 轮结束时的模型，验证集仅用于监控。",
         "",
         "主指标的每个时刻定义为 "
         "`RL2(t)=||prediction(t)-reference(t)||2/||reference(t)||2`。"
@@ -344,7 +423,7 @@ def _markdown(
         "",
         "## 模型配对差值",
         "",
-        "单位是百分点。正值表示左侧模型的相对 L2 误差更大。",
+        "仅比较双方均完整覆盖的变量。单位为百分点，正值表示左侧模型误差更大。",
         "",
         "| 条件 | 比较 | 变量 | ΔRL2 |",
         "|---|---|---|---:|",
@@ -406,12 +485,14 @@ def main(argv: list[str] | None = None) -> int:
     jobs = _plan_jobs(
         main_plan_path,
         _resolve(args.main_evaluation_root)
-        if args.main_evaluation_root else None,
+        if args.main_evaluation_root else None, gap=False,
     ) + _plan_jobs(
         gap_plan_path,
         _resolve(args.gap_evaluation_root)
-        if args.gap_evaluation_root else None,
+        if args.gap_evaluation_root else None, gap=True,
     )
+    if len({job["spec"]["case_id"] for job in jobs}) != 1:
+        raise SystemExit("plans must use the same case")
     if len(jobs) != 12:
         raise SystemExit(
             f"expected 12 single-run combinations, found {len(jobs)}"
@@ -432,7 +513,7 @@ def main(argv: list[str] | None = None) -> int:
     payload = {
         "schema_version": 2,
         "created_utc": datetime.now(timezone.utc).isoformat(),
-        "evaluation_protocol": "final_epoch",
+        "evaluation_protocol": EVALUATION_PROTOCOL_FINAL,
         "aggregation": "one run per observation/model combination",
         "task_statement": (
             "same-condition reconstruction given measured Rs(t), dRs/dt; "
@@ -452,8 +533,8 @@ def main(argv: list[str] | None = None) -> int:
                 "condition": _condition_label(job),
                 "mode": job["spec"]["mode"],
                 "mode_label": MODE_LABEL[str(job["spec"]["mode"])],
-                "checkpoint_role": "final",
-                "checkpoint_loop": 6600,
+                "checkpoint_role": job["test"]["checkpoint_role"],
+                "checkpoint_loop": job["test"]["checkpoint_loop"],
                 "training_wall_time_s": job["training_wall_time_s"],
                 "device": job["device"],
                 "cuda_device_name": job["cuda_device_name"],

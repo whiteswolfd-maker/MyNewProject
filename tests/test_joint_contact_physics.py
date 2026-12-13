@@ -310,6 +310,37 @@ def test_r50_frame_split_and_ordinary_train_entry(tmp_path, monkeypatch):
     assert cli.main(test) == 0
     assert cli.main(test[:-2]) == 0
     assert read("test_final_epoch.json")["split"] == "test"
+    # The table builder must accept the real final report and reject stale
+    # reports, even when the file is still stored under the expected name.
+    from scripts import build_experiment_results as results
+
+    identity = read("experiment_identity.json")
+    spec = dict(identity["core"], target_loops=2)
+    report_path = run / "test_final_epoch.json"
+    report = read(report_path.name)
+
+    def check():
+        return results._checked_report(
+            report_path, "test", spec, {}, manifest, identity, run,
+        )
+
+    assert check()["checkpoint_loop"] == 2
+    for key, bad in (
+        ("checkpoint_loop", 1), ("evaluation_protocol", "other"),
+        ("experiment_id", "other"), ("manifest_digest", "other"),
+        ("split", "validation"), ("checkpoint_role", "intermediate"),
+        ("evaluation_rows", 0), ("checkpoint_sha256", "other"),
+    ):
+        report_path.write_text(json.dumps({**report, key: bad}), encoding="utf-8")
+        with pytest.raises(ValueError):
+            check()
+    report_path.write_text(json.dumps(report), encoding="utf-8")
+    checkpoint_path = run / "last.pt"
+    original = checkpoint_path.read_bytes()
+    checkpoint_path.write_bytes(original + b"changed")
+    with pytest.raises(ValueError, match="checkpoint content changed"):
+        check()
+    checkpoint_path.write_bytes(original)
     # Refusing a backwards resume must leave the completed run intact.
     protected = ["run_status.json", "run_overrides.json", "last.pt", "train_log.jsonl"]
     before = {name: (run / name).read_bytes() for name in protected}

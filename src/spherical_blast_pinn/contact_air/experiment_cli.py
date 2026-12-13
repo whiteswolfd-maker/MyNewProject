@@ -27,7 +27,6 @@ from ..config import Config, load_config
 from .data import CaseData
 from .experiment_eval import (
     EVALUATION_PROTOCOL_FINAL,
-    EVALUATION_PROTOCOLS,
     EVALUATION_RULE_VERSION,
     EvaluationSettings,
     evaluate_batch,
@@ -148,7 +147,7 @@ def _split_settings(section: Mapping[str, Any]) -> SplitSettings:
 
 def _evaluation_settings(section: Mapping[str, Any]) -> EvaluationSettings:
     payload = _experiment_payload(section)
-    return EvaluationSettings.from_mapping(payload.get("selection"))
+    return EvaluationSettings.from_mapping(payload.get("evaluation"))
 
 
 def _output_root(config: Config, section: Mapping[str, Any]) -> Path:
@@ -1440,25 +1439,15 @@ def command_run_matrix(args) -> int:
 # ---------------------------------------------------------------------------
 # evaluate-split
 # ---------------------------------------------------------------------------
-def _checkpoint_path(
-    run_dir: Path, value: str, *,
-    protocol: str = EVALUATION_PROTOCOL_FINAL,
-) -> tuple[Path, bool, str]:
-    """Resolve the completed final model for the sole formal protocol."""
-    if protocol not in EVALUATION_PROTOCOLS:
-        raise ExperimentCommandError(f"unknown evaluation protocol {protocol!r}")
-    if value not in ("auto", "last.pt"):
-        raise ExperimentCommandError(
-            "final_epoch evaluation always uses the completed run's last.pt "
-            f"training state, got {value!r}"
-        )
+def _final_checkpoint_path(run_dir: Path) -> Path:
+    """The final state is the only checkpoint used for formal evaluation."""
     path = run_dir / "last.pt"
     if not path.is_file():
         raise ExperimentCommandError(
             f"{path} does not exist; final_epoch needs a completed training "
             "state at the planned loop budget"
         )
-    return path, False, "final"
+    return path
 
 
 def _split_identity(
@@ -1567,7 +1556,7 @@ def _training_identity_snapshot(
     checkpoint_config = checkpoint_payload.get("config", {}) or {}
     signature = core.get("training_signature", {}) or {}
     train_config = signature.get("train_config", {}) or {}
-    selected_checkpoint_config = {
+    checkpoint_config_fields = {
         key: checkpoint_config.get(key)
         for key in (
             "n_pde", "n_ic", "n_right", "n_data", "n_contact", "loops",
@@ -1596,7 +1585,7 @@ def _training_identity_snapshot(
         "checkpoint_config_sha256": sha256_text(
             canonical_json(checkpoint_config)
         ),
-        "checkpoint_config": selected_checkpoint_config,
+        "checkpoint_config": checkpoint_config_fields,
         "identity_config_sha256": identity.get("config_sha256"),
         "identity_config_path": identity.get("config_path"),
         "identity_code_sha256": sha256_text(
@@ -2005,11 +1994,8 @@ def command_evaluate_split(args) -> int:
     settings = _split_settings(section)
     evaluation_settings = _evaluation_settings(section)
     manifest = load_manifest(args.manifest)
-    protocol = str(
-        getattr(args, "protocol", EVALUATION_PROTOCOL_FINAL)
-        or EVALUATION_PROTOCOL_FINAL
-    )
-    if protocol not in EVALUATION_PROTOCOLS:
+    protocol = args.protocol
+    if protocol != EVALUATION_PROTOCOL_FINAL:
         raise ExperimentCommandError(f"unknown evaluation protocol {protocol!r}")
     run_dir = Path(args.experiment_dir)
     identity_path = run_dir / "experiment_identity.json"
@@ -2053,9 +2039,8 @@ def command_evaluate_split(args) -> int:
             f"sha256 {current_cache_sha!r}, identity {core.get('cache_sha256')!r}"
         )
     batch = fixed_batch_for_split(case, manifest, args.split)
-    checkpoint, _selected, checkpoint_role = _checkpoint_path(
-        run_dir, args.checkpoint, protocol=protocol,
-    )
+    checkpoint = _final_checkpoint_path(run_dir)
+    checkpoint_role = "final"
     contact_net, air_net = _cli()._networks(section)
     payload = _cli()._load_checkpoint(Path(checkpoint), contact_net, air_net)
     saved = payload.get("experiment")
@@ -2169,7 +2154,7 @@ def command_evaluate_split(args) -> int:
             "note": (
                 "inside_gap is the primary D-set metric.  outside_gap and "
                 "full_test_evaluation_set are separate fixed subsets; none is "
-                "used for training or model selection."
+                "used for training or tuning."
             ),
         }
     report.update({
@@ -2298,14 +2283,13 @@ def register(subparsers: Any) -> None:
     )
     evaluate.add_argument(
         "--protocol",
-        choices=EVALUATION_PROTOCOLS,
+        choices=(EVALUATION_PROTOCOL_FINAL,),
         default=EVALUATION_PROTOCOL_FINAL,
         help=(
             "final_epoch: evaluate the completed model at the declared "
             "training budget"
         ),
     )
-    evaluate.add_argument("--checkpoint", default="auto")
     evaluate.add_argument("--include-pde-diagnostic", action="store_true")
     evaluate.add_argument("--pde-points", type=int, default=2048)
     evaluate.add_argument("--output", default=None)

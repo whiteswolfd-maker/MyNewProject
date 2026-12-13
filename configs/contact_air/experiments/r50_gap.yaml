@@ -4,7 +4,7 @@
 # observations at every training time.  The bounds are resolved once by the
 # configured absolute interval [0.40, 0.50] m and written to the manifest before
 # any run.  Held-out test points inside and outside that physical region are
-# both evaluated; neither is used for training or model selection.
+# both evaluated; neither is used for training or tuning.
 #
 # What remains available inside the gap:
 #   - the measured shock trajectory Rs(t), dRs/dt;
