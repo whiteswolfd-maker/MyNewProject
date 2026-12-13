@@ -4,7 +4,7 @@ It reuses :class:`AlternatingTrainer` unchanged for both persistent Adam
 optimizers, the two-stage gradient isolation and the checkpoint machinery.  It
 adds only:
 
-* a fixed term plan (supervised / no_pde / full);
+* a fixed term plan (ann / no_pde / full);
 * fixed validation batches drawn from the split manifest (never resampled by
   the training seed);
 * a fixed validation gate and score rule;
@@ -51,8 +51,6 @@ class ExperimentTrainer(AlternatingTrainer):
             **kwargs,
         )
         self.access_tracker = access_tracker
-        self.validation_history: list[dict[str, Any]] = []
-        self.last_validation_report: dict[str, Any] | None = None
         if int(self.config.n_pde) <= 0:
             raise TrainingError(
                 "controlled experiment modes need n_pde > 0: the same collocation "
@@ -84,9 +82,6 @@ class ExperimentTrainer(AlternatingTrainer):
             report.pop("_per_row", None)
             reports.append(report)
         aggregate = aggregate_reports(reports, self.evaluation_settings)
-        self.last_validation_report = aggregate
-        # ``score`` is None below the coverage gate, so the base training loop
-        # cannot save best.pt for an unqualified model.
         return {
             "score": aggregate["score"],
             "evaluable": aggregate["evaluable"],

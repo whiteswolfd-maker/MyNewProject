@@ -112,7 +112,6 @@ def _air_fields_at(
     net: AirNet,
     zeta: torch.Tensor,
     t: torch.Tensor,
-    r0: torch.Tensor,
     scales: Scales,
     *,
     functional: bool = False,
@@ -120,13 +119,12 @@ def _air_fields_at(
 ) -> AirFields:
     zeta = zeta.reshape(-1, 1)
     t = t.reshape(-1, 1)
-    r0 = r0.reshape(-1, 1)
     if functional:
         return net.forward_functional(
-            zeta, t, r0, scales,
+            zeta, t, scales,
             detach_parameters=True, time_input=time_input,
         )
-    return net(zeta, t, r0, scales, time_input=time_input)
+    return net(zeta, t, scales, time_input=time_input)
 
 
 def residual_scales(case: CaseData) -> dict[str, float]:
@@ -198,9 +196,8 @@ def air_ic_loss(
     if zeta.numel() == 0:
         return TermResult(total=_zero(batch.t_ic), counts={"ic": 0})
     t = torch.full_like(zeta, float(case.t0))
-    r0 = torch.full_like(zeta, float(case.charge_radius_m))
     fields = _air_fields_at(
-        net, zeta, t, r0, scales,
+        net, zeta, t, scales,
         functional=functional, time_input=case.time_input,
     )
     term = (
@@ -285,9 +282,8 @@ def right_loss(
         ambient_pressure=case.ambient_pressure,
     )
     zeta = torch.ones_like(t)
-    r0 = torch.full_like(t, float(case.charge_radius_m))
     fields = _air_fields_at(
-        net, zeta, t, r0, scales,
+        net, zeta, t, scales,
         functional=functional, time_input=case.time_input,
     )
     term = (
@@ -363,9 +359,8 @@ def air_data_loss(
             "domain; training must not report a normal data term after silently "
             "dropping the whole batch"
         )
-    r0 = torch.full_like(batch.t_data, float(case.charge_radius_m))
     fields = _air_fields_at(
-        net, zeta, batch.t_data, r0, scales,
+        net, zeta, batch.t_data, scales,
         functional=functional, time_input=case.time_input,
     )
     if pressure_loss not in ("linear", "log"):
@@ -373,10 +368,16 @@ def air_data_loss(
     total = _zero(fields.density)
     counts: dict[str, int] = {}
     parts: dict[str, float] = {}
+    # For linear MSE, z(pred) - z(target) = (pred - target) / std.
+    # The optional log-pressure term is evaluated on positive physical values.
+    rho_std, u_std, p_std = (
+        net.field_stats[:, 1].unbind() if net.field_normalization == "zscore"
+        else (case.rho_scale, case.u_scale, case.p_scale)
+    )
     for name, pred, target, mask, scale in (
-        ("rho", fields.density, batch.rho_data, batch.valid_rho, case.rho_scale),
-        ("u", fields.velocity, batch.u_data, batch.valid_u, case.u_scale),
-        ("p", fields.pressure, batch.p_data, batch.valid_p, case.p_scale),
+        ("rho", fields.density, batch.rho_data, batch.valid_rho, rho_std),
+        ("u", fields.velocity, batch.u_data, batch.valid_u, u_std),
+        ("p", fields.pressure, batch.p_data, batch.valid_p, p_std),
     ):
         if name == "p" and pressure_loss == "log":
             # The target floor is the documented ambient-pressure convention.
@@ -401,10 +402,18 @@ def air_data_loss(
     return TermResult(total=total, counts=counts, parts=parts)
 
 
-def contact_ic_loss(contact: ContactFields, case: CaseData) -> TermResult:
-    """Initial condition constrains the contact position only."""
+def contact_ic_loss(
+    contact: ContactFields, case: CaseData, *, normalization: str = "separation_radius",
+) -> TermResult:
+    """Keep the theoretical position at t0 as target regardless of error scale."""
+    if normalization == "charge_radius":
+        scale = case.charge_radius_m
+    elif normalization == "separation_radius":
+        scale = case.length_scale
+    else:
+        raise LossError(f"unknown contact IC normalization {normalization!r}")
     target_radius = float(case.precursor["Rc0"])
-    term = _mse(contact.radius - target_radius, case.length_scale)
+    term = _mse(contact.radius - target_radius, scale)
     return TermResult(
         total=term, counts={"contact_ic": int(contact.radius.numel())},
         parts={"contact_ic": float(term.detach())},

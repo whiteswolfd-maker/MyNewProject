@@ -104,13 +104,12 @@ def test_air_time_derivatives_are_taken_at_fixed_zeta_and_r0():
                                    like=torch.zeros(1, 1, dtype=DTYPE))
     zeta = torch.tensor([[0.2], [0.7]], dtype=DTYPE)
     t = torch.tensor([[2.0e-5], [3.0e-5]], dtype=DTYPE)
-    r0 = torch.full_like(t, 0.05)
     fields, derivatives = air_fields_with_derivatives(
-        net, zeta, t, r0, scales, create_graph=False
+        net, zeta, t, scales, create_graph=False
     )
     h = 1.0e-7
-    plus = net(zeta, t + h, r0, scales)
-    minus = net(zeta, t - h, r0, scales)
+    plus = net(zeta, t + h, scales)
+    minus = net(zeta, t - h, scales)
     attributes = {"rho": "density", "u": "velocity", "p": "pressure"}
     for name, plus_value, minus_value in (
         ("rho", plus.density, minus.density),
@@ -120,8 +119,8 @@ def test_air_time_derivatives_are_taken_at_fixed_zeta_and_r0():
         finite = (plus_value - minus_value) / (2.0 * h)
         assert torch.allclose(derivatives[f"{name}_t"], finite, rtol=1.0e-5, atol=1.0e-6), name
         # Spatial derivative at fixed t and R0, checked independently.
-        plus_z = getattr(net(zeta + h, t, r0, scales), attributes[name])
-        minus_z = getattr(net(zeta - h, t, r0, scales), attributes[name])
+        plus_z = getattr(net(zeta + h, t, scales), attributes[name])
+        minus_z = getattr(net(zeta - h, t, scales), attributes[name])
         assert torch.allclose(derivatives[f"{name}_z"], (plus_z - minus_z) / (2.0 * h),
                               rtol=1.0e-5, atol=1.0e-6), name
 

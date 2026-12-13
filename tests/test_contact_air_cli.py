@@ -129,7 +129,7 @@ def test_base_config_does_not_encode_a_default_radius_split():
     assert section["cases"] == []
 
 
-def test_base_and_experiment_configs_select_time_inputs():
+def test_base_and_main_configs_select_time_inputs():
     from spherical_blast_pinn.config import load_config
     from spherical_blast_pinn.contact_air.cli import _networks, _section
 
@@ -138,17 +138,13 @@ def test_base_and_experiment_configs_select_time_inputs():
     assert contact.describe()["time_input"] == "legacy"
     assert air.describe()["time_input"] == "legacy"
 
-    similarity = _section(load_config(
-        ROOT / "configs" / "contact_air"
-        / "split_train_r50_500_fullframes_similarity.yaml"
+    main = _section(load_config(
+        ROOT / "configs" / "contact_air" / "r50_joint.yaml"
     ))
-    contact, air = _networks(similarity)
+    contact, air = _networks(main)
     for net in (contact, air):
         description = net.describe()
-        assert description["time_input"] == "similarity"
-        assert description["time_origin_rule"] == "case.t0"
-        assert description["time_scale_rule"] == "case.t_end - case.t0 (window)"
-        assert description["similarity_input_divisor"] == pytest.approx(64.0)
+        assert description["time_input"] == "zscore"
 
 
 def test_checkpoint_describe_treats_a_missing_time_reference_as_seconds():

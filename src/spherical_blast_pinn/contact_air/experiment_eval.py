@@ -11,6 +11,7 @@ error because it silently dropped hard points.
 """
 from __future__ import annotations
 
+import math
 import time
 from dataclasses import dataclass
 from typing import Any, Mapping, Sequence
@@ -36,72 +37,48 @@ from .models import (
 from .sampling import CaseBatch
 
 
-# Evaluation protocol names are deliberately separate from the training
-# identity.  Adding a protocol never changes how a checkpoint was trained.
-EVALUATION_PROTOCOL_SELECTED = "validation_selected"
-EVALUATION_PROTOCOL_FIXED_BUDGET = "fixed_budget"
-EVALUATION_PROTOCOLS = (
-    EVALUATION_PROTOCOL_SELECTED,
-    EVALUATION_PROTOCOL_FIXED_BUDGET,
-)
-EVALUATION_RULE_VERSION = "2"
+# The formal experiment has one evaluation protocol.  Each observation/model
+# combination is trained once for the declared loop budget and the completed
+# final model is evaluated on fixed validation and test rows.  This mirrors
+# Xu's fixed-epoch evaluation while retaining the paper's separate 15% test
+# split as a project-specific extension.
+EVALUATION_PROTOCOL_FINAL = "final_epoch"
+EVALUATION_PROTOCOLS = (EVALUATION_PROTOCOL_FINAL,)
+EVALUATION_RULE_VERSION = "4"
 
 
 @dataclass(frozen=True)
 class EvaluationSettings:
-    min_air_field_coverage: float = 1.0
-    min_contact_evaluable_coverage: float = 1.0
-    require_full_coverage: bool = True
     chunk_size: int = 8192
-    score: str = "mean_air_plus_contact_violation"
+    score: str = "mean_relative_l2"
 
     def __post_init__(self) -> None:
-        for name in ("min_air_field_coverage", "min_contact_evaluable_coverage"):
-            value = float(getattr(self, name))
-            if not (0.0 <= value <= 1.0):
-                raise LossError(f"{name} must lie in [0, 1]")
-        if not isinstance(self.require_full_coverage, bool):
-            raise LossError("require_full_coverage must be a boolean")
         if int(self.chunk_size) < 1:
             raise LossError("chunk_size must be at least 1")
-        if self.score not in ("mean_air_plus_contact_violation",):
+        if self.score != "mean_relative_l2":
             raise LossError(f"unknown selection score {self.score!r}")
 
     @classmethod
     def from_mapping(cls, payload: Mapping[str, Any] | None) -> "EvaluationSettings":
         payload = dict(payload or {})
         return cls(
-            min_air_field_coverage=float(
-                payload.get("min_air_field_coverage", 1.0)
-            ),
-            min_contact_evaluable_coverage=float(
-                payload.get("min_contact_evaluable_coverage", 1.0)
-            ),
-            require_full_coverage=bool(
-                payload.get("require_full_coverage", True)
-            ),
             chunk_size=int(payload.get("chunk_size", 8192)),
             score=str(
-                payload.get(
-                    "score", "mean_air_plus_contact_violation"
-                )
+                payload.get("score", "mean_relative_l2")
             ),
         )
 
     def as_dict(self) -> dict[str, Any]:
         return {
             "score": self.score,
-            "min_air_field_coverage": self.min_air_field_coverage,
-            "min_contact_evaluable_coverage": self.min_contact_evaluable_coverage,
-            "require_full_coverage": self.require_full_coverage,
             "chunk_size": self.chunk_size,
             "rule": (
-                "best.pt is saved only when every field has FULL coverage "
-                "(evaluable == reference-valid) and the contact evaluable "
-                "coverage is full; partial-coverage results are diagnostics and "
-                "never enter the primary comparison.  Score = mean of the three "
-                "normalized air RMSEs + the R_sep-normalized contact-interval "
-                "violation RMSE.  No test data enters selection."
+                "The completed final model is evaluated once. For each frame, "
+                "RL2 = ||prediction - reference||_2 / ||reference||_2; the "
+                "reported value is the unweighted mean over evaluable frames. "
+                "The three field means are reported separately and their equal "
+                "mean is the validation score. Contact and coverage metrics are "
+                "reported independently and never enter the flow-field score."
             ),
         }
 
@@ -127,6 +104,7 @@ def _air_fields_at(
 ) -> dict[str, Any]:
     if torch is None:  # pragma: no cover
         raise LossError("PyTorch is required")
+    device = next(contact_net.parameters()).device
     if batch.t_data.numel() == 0:
         empty = np.zeros(0, dtype=np.float64)
         return {
@@ -140,8 +118,8 @@ def _air_fields_at(
             },
             "rows": np.zeros(0, dtype=np.int64),
         }
-    t_all = batch.t_data.detach().reshape(-1)
-    radius_all = batch.radius_data.detach().reshape(-1)
+    t_all = batch.t_data.detach().reshape(-1).to(device)
+    radius_all = batch.radius_data.detach().reshape(-1).to(device)
     n = int(t_all.numel())
     inside_all = np.zeros(n, dtype=bool)
     failure_all = np.zeros(n, dtype=bool)
@@ -160,7 +138,7 @@ def _air_fields_at(
                 contact = contact_net(
                     t.reshape(-1, 1), r0.reshape(-1, 1),
                     rs.reshape(-1, 1), ds.reshape(-1, 1),
-                    _closure_for(case), time_input=case.time_input,
+                    _closure_for(case, device), time_input=case.time_input,
                     create_graph=False,
                 )
             except ModelError:
@@ -181,7 +159,7 @@ def _air_fields_at(
                 try:
                     fields = air_net(
                         zeta.detach().reshape(-1, 1), t.reshape(-1, 1),
-                        r0.reshape(-1, 1), _scales_for(case),
+                        _scales_for(case, device),
                         time_input=case.time_input,
                     )
                 except ModelError:
@@ -221,19 +199,25 @@ def _air_fields_at(
     }
 
 
-def _closure_for(case: CaseData) -> JWLClosure:
+def _closure_for(case: CaseData, device=None) -> JWLClosure:
     from .models import closure_from_precursor
 
     return closure_from_precursor(
-        case.precursor, like=torch.zeros(1, dtype=torch.float64)
+        case.precursor, like=torch.zeros(
+            1, dtype=torch.float64,
+            device=torch.device("cpu") if device is None else device,
+        )
     )
 
 
-def _scales_for(case: CaseData) -> Scales:
+def _scales_for(case: CaseData, device=None) -> Scales:
     from .models import scales_from_precursor
 
     return scales_from_precursor(
-        case.precursor, like=torch.zeros(1, dtype=torch.float64)
+        case.precursor, like=torch.zeros(
+            1, dtype=torch.float64,
+            device=torch.device("cpu") if device is None else device,
+        )
     )
 
 
@@ -266,6 +250,60 @@ def _empty_contact_report() -> dict[str, Any]:
     }
 
 
+def _frame_mean_relative_l2(
+    *,
+    prediction: np.ndarray,
+    target: np.ndarray,
+    evaluable: np.ndarray,
+    frame_index: np.ndarray,
+) -> dict[str, Any]:
+    """Xu-style per-time relative L2, then an unweighted mean over frames.
+
+    The numerator and denominator use exactly the same evaluable rows at each
+    frame.  A frame with zero reference norm is reported as undefined rather
+    than assigned a fabricated zero or infinity.
+    """
+    prediction = np.asarray(prediction, dtype=np.float64).reshape(-1)
+    target = np.asarray(target, dtype=np.float64).reshape(-1)
+    evaluable = np.asarray(evaluable, dtype=bool).reshape(-1)
+    frame_index = np.asarray(frame_index, dtype=np.int64).reshape(-1)
+    if not (
+        prediction.size == target.size
+        == evaluable.size == frame_index.size
+    ):
+        raise LossError("relative-L2 per-frame arrays have inconsistent lengths")
+    values: list[float] = []
+    zero_norm_frames = 0
+    incomplete_frames = 0
+    for frame in np.unique(frame_index[evaluable]):
+        rows = evaluable & (frame_index == frame)
+        reference_norm = float(np.sqrt(np.sum(target[rows] ** 2)))
+        if not math.isfinite(reference_norm) or reference_norm <= 0.0:
+            zero_norm_frames += 1
+            continue
+        difference = prediction[rows] - target[rows]
+        if not np.all(np.isfinite(difference)):
+            incomplete_frames += 1
+            continue
+        values.append(
+            float(np.sqrt(np.sum(difference ** 2)) / reference_norm)
+        )
+    mean_value = float(np.mean(values)) if values else None
+    return {
+        "relative_l2": mean_value,
+        "relative_l2_percent": (
+            None if mean_value is None else 100.0 * mean_value
+        ),
+        "relative_l2_frames": len(values),
+        "relative_l2_zero_norm_frames": int(zero_norm_frames),
+        "relative_l2_nonfinite_frames": int(incomplete_frames),
+        "relative_l2_definition": (
+            "for each evaluation frame, ||pred-target||_2/||target||_2 on "
+            "the same evaluable rows; then unweighted mean over valid frames"
+        ),
+    }
+
+
 def _contact_errors(
     contact_net: ContactNet,
     case: CaseData,
@@ -276,13 +314,14 @@ def _contact_errors(
         return _empty_contact_report()
     try:
         with torch.enable_grad():
-            t = batch.t_contact.detach().reshape(-1).clone()
+            device = next(contact_net.parameters()).device
+            t = batch.t_contact.detach().reshape(-1).clone().to(device)
             r0 = torch.full_like(t, float(case.charge_radius_m))
             rs, ds = case.shock_tensors(t)
             fields = contact_net(
                 t.reshape(-1, 1), r0.reshape(-1, 1),
                 rs.reshape(-1, 1), ds.reshape(-1, 1),
-                _closure_for(case), time_input=case.time_input,
+                _closure_for(case, device), time_input=case.time_input,
                 create_graph=False,
             )
     except ModelError as error:
@@ -298,8 +337,8 @@ def _contact_errors(
         }
     radius = fields.radius.detach().reshape(-1)
     finite = torch.isfinite(radius)
-    low = batch.low_contact.detach().reshape(-1)
-    up = batch.up_contact.detach().reshape(-1)
+    low = batch.low_contact.detach().reshape(-1).to(device)
+    up = batch.up_contact.detach().reshape(-1).to(device)
     distance = (
         torch.clamp(low - radius, min=0.0)
         + torch.clamp(radius - up, min=0.0)
@@ -434,6 +473,13 @@ def evaluate_batch(
             maximum = float(np.max(absolute))
         else:
             rmse = mae = maximum = None
+        rows = np.asarray(air["rows"], dtype=np.int64)
+        relative = _frame_mean_relative_l2(
+            prediction=pred,
+            target=target,
+            evaluable=evaluable,
+            frame_index=case.observations.frame_index[rows],
+        )
         fields[name] = {
             "requested": n,
             "reference_valid": reference,
@@ -451,6 +497,7 @@ def evaluate_batch(
             "rmse": rmse,
             "mae": mae,
             "max_abs": maximum,
+            **relative,
         }
         errors[name] = error
     coverage = (total_evaluable / total_reference) if total_reference else None
@@ -474,6 +521,12 @@ def evaluate_batch(
         "fields": fields,
     }
     metrics = {
+        "rho_relative_l2": fields["rho"]["relative_l2"],
+        "u_relative_l2": fields["u"]["relative_l2"],
+        "p_relative_l2": fields["p"]["relative_l2"],
+        "rho_relative_l2_percent": fields["rho"]["relative_l2_percent"],
+        "u_relative_l2_percent": fields["u"]["relative_l2_percent"],
+        "p_relative_l2_percent": fields["p"]["relative_l2_percent"],
         "rho_rmse": fields["rho"]["rmse"],
         "u_rmse": fields["u"]["rmse"],
         "p_rmse": fields["p"]["rmse"],
@@ -549,13 +602,11 @@ def evaluate_batch(
 
 
 def report_coverage_status(report: Mapping[str, Any]) -> dict[str, Any]:
-    """Whether every fixed reference-valid row is evaluable.
+    """Describe air-field coverage without using it as a ranking gate.
 
-    A model that silently drops hard points gets a smaller error on the
-    remaining rows.  This status is intentionally strict: any missing air-field
-    row or non-evaluable contact row makes the result partial.  Partial results
-    are reported but are excluded from the primary comparison and from
-    best-model selection.
+    Out-of-domain and non-finite predictions are explicit diagnostics. They are
+    never clamped or silently replaced, and coverage is reported next to every
+    error so that a smaller evaluable support cannot be hidden.
     """
     reasons: list[str] = []
     fields = report.get("air", {}).get("fields", {}) or {}
@@ -572,15 +623,6 @@ def report_coverage_status(report: Mapping[str, Any]) -> dict[str, Any]:
                 f"{name} coverage {coverage!r} is not full "
                 f"({entry.get('evaluable')}/{reference})"
             )
-    contact = report.get("contact", {}) or {}
-    requested = int(contact.get("requested", 0))
-    if requested > 0:
-        coverage = contact.get("evaluable_coverage")
-        if coverage is None or float(coverage) < 1.0 - 1.0e-12:
-            reasons.append(
-                f"contact evaluable coverage {coverage!r} is not full "
-                f"({contact.get('evaluable')}/{requested})"
-            )
     if not any_reference:
         reasons.append("no air field has any reference-valid row")
     return {"complete": not reasons, "reasons": reasons}
@@ -591,39 +633,18 @@ def selection_from_report(
 ) -> dict[str, Any]:
     gate_reasons: list[str] = []
     coverage_status = report_coverage_status(report)
-    if settings.require_full_coverage and not coverage_status["complete"]:
-        gate_reasons.extend(coverage_status["reasons"])
     fields = report.get("air", {}).get("fields", {})
-    available_rmse: list[float] = []
+    available_rl2: list[float] = []
     for name in ("rho", "u", "p"):
         entry = fields.get(name, {})
-        reference = int(entry.get("reference_valid", 0))
-        coverage = entry.get("coverage")
-        if reference > 0:
-            if coverage is None or float(coverage) < settings.min_air_field_coverage:
-                gate_reasons.append(
-                    f"{name} coverage {coverage!r} < "
-                    f"{settings.min_air_field_coverage}"
-                )
-            if entry.get("rmse") is not None:
-                available_rmse.append(float(entry["rmse"]))
-    contact = report.get("contact", {})
-    requested = int(contact.get("requested", 0))
-    if requested > 0:
-        coverage = contact.get("evaluable_coverage")
-        if coverage is None or float(coverage) < settings.min_contact_evaluable_coverage:
-            gate_reasons.append(
-                f"contact evaluable coverage {coverage!r} < "
-                f"{settings.min_contact_evaluable_coverage}"
-            )
-    if not available_rmse:
-        gate_reasons.append("no air field has any evaluable point")
+        value = entry.get("relative_l2")
+        if value is None or not math.isfinite(float(value)):
+            gate_reasons.append(f"{name} has no finite relative-L2 value")
+        else:
+            available_rl2.append(float(value))
     raw_score = None
-    if available_rmse:
-        raw_score = float(np.mean(available_rmse))
-        if contact.get("violation_rmse") is not None:
-            raw_score += float(contact["violation_rmse"])
-    # De-duplicate gate reasons while preserving order.
+    if len(available_rl2) == 3:
+        raw_score = float(np.mean(available_rl2))
     deduped = list(dict.fromkeys(gate_reasons))
     qualified = not deduped and raw_score is not None
     return {
@@ -634,17 +655,10 @@ def selection_from_report(
         "coverage_complete": bool(coverage_status["complete"]),
         "coverage_reasons": list(coverage_status["reasons"]),
         "partial_coverage": not bool(coverage_status["complete"]),
-        "gate": {
-            "min_air_field_coverage": settings.min_air_field_coverage,
-            "min_contact_evaluable_coverage": (
-                settings.min_contact_evaluable_coverage
-            ),
-            "require_full_coverage": settings.require_full_coverage,
-        },
         "note": (
-            "a run with partial coverage, or below the coverage gate, is not "
-            "eligible for best.pt; last.pt is never relabelled as a "
-            "validation-best model"
+            "validation score = mean of the three finite per-field RL2 values; "
+            "coverage, contact metrics, RMSE, MAE and runtime are reported "
+            "separately and are not ranking terms"
         ),
     }
 
@@ -709,8 +723,8 @@ def aggregate_reports(
         "coverage_reasons": coverage_reasons,
         "partial_coverage": aggregate["partial_coverage"],
         "note": (
-            "aggregate validation selection used by the training loop; it is "
-            "the best.pt selection source"
+            "aggregate validation score over fixed validation cases; it is "
+            "monitoring metadata for the single final-model evaluation"
         ),
     }
     return aggregate
@@ -728,14 +742,15 @@ def pde_diagnostic(
     """Supplementary residual diagnostic on an independent fixed collocation."""
     if torch is None:  # pragma: no cover
         raise LossError("PyTorch is required")
+    device = next(contact_net.parameters()).device
     generator = torch.Generator().manual_seed(int(seed))
     count = int(points)
     t = float(case.t0) + (float(case.t_end) - float(case.t0)) * torch.rand(
         count, dtype=torch.float64, generator=generator
-    )
+    ).to(device)
     zeta = float(zeta_floor) + (1.0 - 2.0 * float(zeta_floor)) * torch.rand(
         count, dtype=torch.float64, generator=generator
-    )
+    ).to(device)
     r0 = torch.full_like(t, float(case.charge_radius_m))
     base = {
         "supplementary": True,
@@ -751,7 +766,7 @@ def pde_diagnostic(
             contact = contact_net(
                 t.reshape(-1, 1), r0.reshape(-1, 1),
                 rs.reshape(-1, 1), ds.reshape(-1, 1),
-                _closure_for(case), time_input=case.time_input,
+                _closure_for(case, device), time_input=case.time_input,
                 create_graph=False,
             )
             contact = _detach_contact(contact)
@@ -759,7 +774,7 @@ def pde_diagnostic(
                 contact.radius, contact.speed, rs, ds, zeta.reshape(-1, 1)
             )
             fields, derivatives = air_fields_with_derivatives(
-                air_net, zeta, t, r0, _scales_for(case),
+                air_net, zeta, t, _scales_for(case, device),
                 create_graph=False, time_input=case.time_input,
             )
             result = pde_loss(
@@ -804,8 +819,7 @@ def per_row_payload(report: Mapping[str, Any]) -> dict[str, np.ndarray]:
 
 __all__ = [
     "EVALUATION_PROTOCOLS",
-    "EVALUATION_PROTOCOL_FIXED_BUDGET",
-    "EVALUATION_PROTOCOL_SELECTED",
+    "EVALUATION_PROTOCOL_FINAL",
     "EVALUATION_RULE_VERSION",
     "EvaluationSettings",
     "aggregate_reports",

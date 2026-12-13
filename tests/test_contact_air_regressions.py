@@ -397,18 +397,6 @@ def test_resume_restores_the_fixed_validation_points_and_rng(tmp_path):
         assert np.array_equal(saved_batch[key], restored[key]), key
 
 
-def test_best_score_zero_survives_checkpoint_round_trip(tmp_path):
-    trainer = _trainer(tmp_path)
-    trainer.step()
-    trainer.history.best_score = 0.0
-    trainer.history.best_loop = 1
-    path = trainer.save(tmp_path / "last.pt")
-    fresh = _trainer(tmp_path / "fresh")
-    fresh.load(path)
-    assert fresh.history.best_score == 0.0
-    assert fresh.history.best_loop == 1
-
-
 # ---------------------------------------------------------------------------
 # 7. prediction compatibility
 # ---------------------------------------------------------------------------

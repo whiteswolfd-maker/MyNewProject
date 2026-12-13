@@ -1,28 +1,12 @@
-# 单半径 R50：ContactNet + AirNet 完整设计（从头到尾）
+# 单半径 R50 联合训练设计
 
-本文记录当前实际跑通的**单半径 R50** 方案：只用 R50 数据训练。
-对应代码在 `src/spherical_blast_pinn/contact_air/`。
-
-这不是旧的交替训练版本。当前版本的关键约定是：
-
-```text
-τ = (t - t0) / (t_end - t0) ∈ [0, 1]
-R_c = R0 + (R_s - R0) * sigmoid(raw)
-联合训练：一次 backward，两个 Adam 同时 step
-接触损失：区间 ReLU，按 R0 归一化
-空气初值：用 t0 时刻的实测数据，不用均匀分离态
-没有 cap，没有 holdout，只训练单半径 R50
-```
-
----
-
-## 0. 一句话概括
+主配置为 [r50_joint.yaml](../configs/contact_air/r50_joint.yaml)。
 
 用 LS-DYNA ALE1D 的 R50 球对称算例，提取接触面区间 `[R_c,low, R_c,up]`、
 外激波 `R_s(t)` 和空气场 `(rho,u,p)`；用前置解给出 `t0, Rc0, R_sep` 和
-归一化尺度；用 ContactNet 预测 `R_c(t)`，用 AirNet 在移动坐标
+物理残差参考尺度，流场统计量来自训练观测。用 ContactNet 预测 `R_c(t)`，用 AirNet 在移动坐标
 `ζ=(r-R_c)/(R_s-R_c)` 上预测空气场；用球对称 Euler 残差、接触界面条件、
-有限马赫 RH 激波条件、空气数据和接触区间数据联合训练。`R_s(t)` 和 `D_s(t)`
+有限马赫 RH 激波条件、空气数据、接触区间数据及两个网络各自的初值联合训练。`R_s(t)` 和 `D_s(t)`
 始终是数据，不是网络输出。
 
 ---
@@ -35,8 +19,7 @@ R_c = R0 + (R_s - R0) * sigmoid(raw)
 - 使用 R50 算例（装药半径 0.05 m）。
 - 50,000 个 ALE 单元，外边界 100 R0（5 m），单元宽
   `Δr = R0/500 = 1.0e-4 m`。
-- 本轮数据使用二阶格式 `METH=2`（strict van Leer）和时间步安全系数
-  `TSSFAC=0.2`，用于消除旧数据在接触面附近的数值抹平。
+- 数值格式为二阶 `METH=2`（strict van Leer），时间步安全系数为 `TSSFAC=0.2`。
 - 材料卡来自 `G:/50-500/50/R50_meth2_tssfac02.k`，`material_source_verified=true`；
   所有半径共用同一 JWL/爆轰/空气参数，只缩放几何。
 - 每个算例输出 1002 个 d3plot state。
@@ -238,7 +221,7 @@ Rs0         = 0.1097014411 m
 数据在 `t0` 的激波半径是 `R_s(t0)=0.11445 m`，与理论 `Rs0` 不完全相同；
 这个差异只报告，不强行抹平。
 
-### 2.4 归一化尺度
+### 2.4 物理参考尺度
 
 ```text
 rho_scale    = rho_a_sep      = 7.35 kg/m^3
@@ -249,7 +232,7 @@ length_scale = R_sep          = 0.1065062535 m
 time_scale   = R_sep/u_a_sep  = 1.5300878162e-5 s
 ```
 
-这些尺度用于网络输出缩放、PDE 残差归一化和误差报告。
+这些尺度用于物理约束和误差报告。主配置的流场输出使用第 5.2 节的训练统计量。
 
 ---
 
@@ -268,36 +251,49 @@ contact frames in [t0,t_end] : 983
 air observations             : 2,504,713
 ```
 
-没有验证集，没有 holdout。983 帧全部用于训练；这是单半径可行性实验。
+### 3.1 固定训练、验证和测试集
+
+主配置启用 `experiments.split_on_train`。`train` 复用受控实验入口，在
+`split/split_manifest.npz` 保存划分。先按时间顺序将有效帧每 10 帧分为一块，
+再在早、中、晚三个时间段内用固定种子分配整块。首块进入训练集。空气标签
+和接触标签按相同的帧归属分配。按 983 个候选帧计算，分配结果如下。
+
+| 集合 | 目标占比 | 时间块 | 帧数 | 用途 |
+|---|---:|---:|---:|---|
+| 训练 | 70% | 69 | 683 | 更新网络参数 |
+| 验证 | 15% | 15 | 150 | 固定验证点上选择模型 |
+| 测试 | 15% | 15 | 150 | 训练结束后独立评价 |
+
+整块分配会造成取整差异，实际数量以清单为准。`holdout_fraction: 0` 禁止
+再次从训练集尾部切出验证帧。对照实验的 100%、50%、10% 指 100、50、10 个
+固定物理半径传感器，不是完整候选池记录数的比例。三个子集嵌套，100% 集合
+覆盖全部 682 个有效训练空气帧。各档共享接触训练标签、训练时刻、固定验证点
+和固定测试点。主入口不自动启动另外两档训练。
+
+这是已知激波轨迹条件下的同工况重构。给定轨迹、时间范围和方程配点
+仍覆盖完整时段，验证和测试集的流场与接触标签不进入参数更新。
 
 ---
 
 ## 4. 时间输入
 
-两个网络都使用同一个无量纲时间：
+主配置采用 `networks.time_input: zscore`。ContactNet 和 AirNet 共用同一时间输入。
 
 ```text
-τ = (t - t0) / (t_end - t0) ∈ [0,1]
+τ* = (t - μ_train) / σ_train
+μ_train = mean(t_i)
+σ_train = sqrt(mean((t_i - μ_train)^2))
 ```
 
-代码位置：`models.py::TimeInput` 与 `TimeInput.window`。`data.py` 中：
+`trainer.py` 在划分完成后，从训练子集的有效接触面帧取出时间，每帧等权，
+使用总体标准差（`ddof=0`）。空间观测点数、空气标签预算和每批随机采样
+均不改变统计量。验证、测试和预测直接复用训练值。两个网络都将
+`time_stats` 随参数保存，续训时核对其与训练集的一致性。
+`run_metadata.json` 的 `time_statistics` 记录均值和标准差（秒）、帧数和自由度修正。
 
-```python
-TimeInput(self.t0, self.time_scale, window=self.t_end - self.t0)
-```
-
-`window` 一旦设置，`scaled_time()` 使用
-
-```text
-(t - origin) / window
-```
-
-而不是旧的 `theta/64`。旧的 `similarity_input_divisor=64` 仍保存在
-`run_metadata.json` 里，但在当前路径中不参与计算。
-
-关键点：只有送进 MLP 的时间被归一化；PDE、界面、RH、接触速度和自动求导
-仍然对**物理秒**求导。因此链式法则里自然出现 `dτ/dt = 1/window`，不需要
-手工乘任何因子。
+标准化时间可为负，也可大于 1。空间坐标 ζ 仍在 [0,1] 内。
+`models.py` 的 `scaled_time` 在计算图内执行变换，保留以秒为单位的自变量，
+自动求导会包含 `dτ*/dt = 1/σ_train`。
 
 ---
 
@@ -305,24 +301,10 @@ TimeInput(self.t0, self.time_scale, window=self.t_end - self.t0)
 
 ### 5.1 ContactNet
 
-输入特征：
-
-```text
-x = [T_1(2τ-1), T_2(2τ-1), ..., T_30(2τ-1), R0]
-```
-
-- `T_k` 是 Chebyshev 多项式，`T_1(x)=x`，递推 `T_k=2xT_{k-1}-T_{k-2}`；
-- 输入维度 `30 + 1 = 31`；
-- MLP：6 个隐藏层 × 100 神经元，`tanh`，`float64`；
-- 另有一条同输入的线性 skip `poly`，初始化为零；
-- 实际输出 `raw = MLP(features) + poly(features)`；
-- 实现上先把 `τ` 截断到 `[0,1]`（`clamp`），再计算 `2τ-1`；训练窗口内与上式
-  完全一致，窗口外特征不再随真实时间变化。做时间外推时必须先说明这一点。
-
-Chebyshev 的作用：接触面 `R_c(τ)` 是一条很光滑、但早期变化很快的曲线。
-普通 tanh MLP 在单半径上会停在 5–7 个单元的误差平台；30 阶 Chebyshev 加
-零初始化线性 skip 给网络一条直接的多项式路径，能把接触误差压到 1 个单元
-左右。
+主配置使用 `time_features: linear`。ContactNet 将单个标准化时间
+`τ*` 直接输入 6 个隐藏层、每层 100 个神经元的全连接网络。隐藏层使用
+`tanh`，计算精度为 `float64`。这里的 `linear` 只描述输入特征的变换。
+网络仍然可以拟合非线性曲线。
 
 输出：
 
@@ -334,13 +316,10 @@ R_c_dot = D_s(t) * s + (R_s(t) - R0) * s * (1-s) * d(raw)/dt
 
 这是 `bounded_rs` 形式：
 
-- 下界是 `R0`，对应论文里的装药半径下界；
+- 下界是原始半径 `R0`。
 - 上界是数据激波 `R_s(t)`，保证 `L=R_s-R_c>0`；
-- 没有硬 cap，没有分段截断，没有零梯度分支；
+- 输出由平滑映射得到。Sigmoid 接近两端时梯度会变小。
 - 速度用完整乘积法则，`D_s` 和 `d(raw)/dt` 都进入。
-
-注意：这里的“没有分段截断”只描述输出 `R_c`；时间特征 `τ` 在 5.1 节另有
-`[0,1]` 截断，那是输入侧的操作，两者不是同一处。
 
 产物压力由 JWL 闭合：
 
@@ -358,9 +337,7 @@ p_c = A exp(-R1 V) + B exp(-R2 V) + C / V^(1+omega)
 参数量：
 
 ```text
-MLP:   31*100+100 + 5*(100*100+100) + 100+1 = 53,801
-skip:  31+1 = 32
-合计:  53,833
+MLP: 1*100+100 + 5*(100*100+100) + 100+1 = 50,801
 ```
 
 ### 5.2 AirNet
@@ -368,28 +345,50 @@ skip:  31+1 = 32
 输入：
 
 ```text
-[ζ, τ, R0]
+[ζ, τ*]
 ```
 
 - `ζ = (r - R_c)/(R_s - R_c) ∈ [0,1]`；
 - 10 个隐藏层 × 64 神经元，`tanh`，`float64`；
 - 三个输出头：`rho_raw, u_raw, p_raw`。
 
-输出：
+主配置使用 `networks.air.field_normalization: zscore`，按水下论文式（3.14）
+对密度、速度、压力分别标准化。对每个变量 q，定义
 
 ```text
-rho = rho_scale * softplus(rho_raw)
-u   = u_scale   * u_raw
-p   = p_scale   * softplus(p_raw)
-e   = p / ((gamma_a - 1) * rho)
+q* = (q - μ_q) / σ_q
+q  = μ_q + σ_q q*
 ```
 
-`softplus` 保证密度和压力为正；速度不约束符号。
+每个变量只统计当前训练池中有效的观测点，每点等权，使用总体标准差
+（`ddof=0`）。训练池已经过划分和标签比例或缺测区间筛选。当前初值来自
+前置模块，因此不纳入首帧观测。统计量在训练开始前确定，不随模型预测的
+域内点、采样批次或训练轮次变化。不同标签比例独立统计。
+若某个变量缺少足够的有效观测或标准差为零，训练会明确报错。
+
+本项目保留密度和压力的正值约束。在标准化坐标中，正物理值对应
+`q* > -μ_q / σ_q`，允许低于均值的负标准分。令 `a = μ_q / σ_q`，
+按以下方式处理各输出头。
+
+```text
+q* = softplus(raw + inverse_softplus(a)) - a     (q = rho, p)
+u* = u_raw
+e  = p / ((gamma_a - 1) * rho)
+```
+
+原始输出为零时还原为训练均值。代码合并了密度和压力反变换中相互抵消的
+均值项。两条计算路径使用相同的反标准化，物理约束使用恢复单位后的变量。
+此处的正值约束和训练池统计规则是本项目的实现选择。
+
+`run_metadata.json` 的 `field_statistics` 记录每个变量的均值、标准差和有效点数。
+这些数量覆盖用于统计的训练池，`label_access.json` 的访问计数仅指训练批次采样。
+AirNet 将统计量存入检查点的 `field_stats`。验证、测试、预测复用训练统计量，
+续训会核对训练池统计量。
 
 参数量：
 
 ```text
-3*64+64 + 9*(64*64+64) + 3*(64+1) = 37,891
+2*64+64 + 9*(64*64+64) + 3*(64+1) = 37,827
 ```
 
 ---
@@ -451,7 +450,7 @@ L_pde = mean((mass/mass_scale)^2)
 
 ### 7.1 联合总损失
 
-当前 `training_mode=joint`，一次 backward：
+当前 `training_mode=joint`，两条路径各反传一次。下式的总和用于日志汇总。
 
 ```text
 L_total = L_flow + L_contact
@@ -460,14 +459,17 @@ L_total = L_flow + L_contact
 其中：
 
 ```text
-L_flow = λ_pde * L_pde
+L_flow = λ_pde * L_pde_air
        + λ_data * L_air_data
+       + L_air_ic
        + L_interface
        + L_RH
 ```
 
 ```text
-L_contact = w_c * mean_i [
+L_contact = w_c * L_interval + L_contact_ic + λ_pde * L_pde_contact
+L_contact_ic = ((R_c(t0) - Rc0) / R0)^2
+L_interval = mean_i [
     (ReLU(low_i - R_c,i)/R0)^2
   + (ReLU(R_c,i - up_i)/R0)^2
 ]
@@ -477,12 +479,43 @@ L_contact = w_c * mean_i [
 
 ```text
 w_c = contact_data_weight = 1.0
-normalization = charge_radius (R0)
+contact_normalization = charge_radius (R0)
+contact_ic_normalization = charge_radius (R0)
 loss_shape = quadratic
 beta = 1.0
 ```
 
-### 7.2 权重 schedule
+`r50_joint.yaml` 启用 `training.joint_contact_physics: true`。每个算例单独在
+`t0` 求一次接触位置，用 `contact_ic_loss` 和前置模块给出的 `Rc0` 计算
+初值损失，系数为 1。该项独立于首帧区间标签和空气观测。区间权重只作用于
+`L_interval`。
+
+参照 Xing 等[预印本](https://arxiv.org/abs/2508.07633)的图 4 和式（3.9），
+主配置采用 `joint_pde_paths: separate`。两个分支共用配点和前向计算结果，
+各自构建残差。空气分支固定接触几何，接触分支固定空气场及其导数。
+这两处 `detach` 保留数值并阻断跨网络的梯度。界面相容项只更新 AirNet。
+
+`air_parts` 和 `contact_parts` 分别记录各自的残差。相同配点与权重下，
+两个残差数值相同，各自只对一个网络求导。日志 `total_loss` 是两个目标的和，包含两份残差。
+正式实验使用 `full`、`no_pde` 和 `ann`。`ann` 是只保留空气普通 MSE 与接触
+区间项的正式 ANN 对照；联合训练诊断内部仍以 `data_only` 表示相同的数据目标。
+
+#### 空气初值来源
+
+单半径主配置设置 `training.joint_air_ic_source: precursor`。前置模块计算
+一组空气分离态标量。训练时沿用 `air_ic_loss` 的均匀近似，将这组数值作为
+初始时刻各内部采样位置的共同目标。前置模块没有逐点求解随位置变化的
+初始剖面。此近似和仿真首帧可能存在偏差。
+
+`L_air_ic` 是密度、速度和压力各自归一化均方误差之和，系数为 1。
+它只更新 AirNet，独立于空气观测项的权重和接触面位置初值。
+训练记录中的 `air_ic_active` 表示实际是否启用，`air_parts.ic` 记录数值，
+`counts["air.ic"]` 记录采样点数。正式 `ann` 和内部 `data_only` 均禁用该损失。
+
+### 7.2 损失权重的余弦调度
+
+主配置中 `lambda_data` 乘空气观测损失，`lambda_pde` 分别乘两个分支的方程残差。
+接触区间损失有独立系数，两个初值项也不参与这组调度。Adam 学习率单独设置。
 
 ```text
 progress = min(max(loop / n_schedule, 0), 1)
@@ -504,7 +537,6 @@ lambda_data = 0.3, lambda_pde = 0.7
 
 `n_schedule=3300`。前 3300 圈走完 schedule；从 3300 resume 到 6600 时，
 `progress` 已经饱和，所以后 3300 圈固定为 `lambda_pde=0.7, lambda_data=0.3`。
-这不是把 `n_schedule` 改成 6600；两者是不同的实验。
 
 ### 7.3 界面条件
 
@@ -553,7 +585,7 @@ L_RH = mean(((rho_air - rho_rh)/rho_scale)^2)
 ζ = (r - R_c(pred)) / (R_s - R_c(pred))
 ```
 
-- `R_c(pred)` 在 flow 分支里被 detach，作为固定几何；
+- `R_c(pred)` 在空气数据项里被 detach，作为固定几何；
 - 只用 `0<=ζ<=1` 的点；
 - 域外点计数后排除，不 clamp；
 - 整批都在域外则硬失败。
@@ -561,27 +593,22 @@ L_RH = mean(((rho_air - rho_rh)/rho_scale)^2)
 损失：
 
 ```text
-rho: mean_valid(((rho-rho_data)/rho_scale)^2)
-u:   mean_valid(((u-u_data)/u_scale)^2)
-p:   mean_valid((ln(max(p,p_amb)) - ln(max(p_data,p_amb)))^2)
+rho: mean_valid(((rho-rho_data)/σ_rho)^2)
+u:   mean_valid(((u-u_data)/σ_u)^2)
+p:   mean_valid(((p-p_data)/σ_p)^2)
 ```
 
-压力用 log 损失的原因：线性损失按 `p_scale=7.12e7 Pa` 归一化，而晚期数据
-压力只有 `1e5–1e6 Pa`；模型把压力塌到 `1e2 Pa` 时线性损失仍然很小。改成
-以环境压力 `p_amb=101320 Pa` 为下限的 log 损失后，压力误差从 0.013 降到
-约 0.001，同时没有改变 pressure 的正性约束。
+预测值和观测值采用同一组训练统计量，二者相减时均值抵消。
+主配置显式设置 `training.pressure_data_loss: linear`。压力和另外两个变量
+一样按各自的训练标准差缩放残差，再计算有效观测点的均方误差。
+网络输出正的绝对压力。
 
-### 7.6 接触损失
+### 7.6 接触损失的尺度
 
-```text
-d_i = max(low_i - R_c,i, 0) + max(R_c,i - up_i, 0)
-L_contact = mean_i (d_i / R0)^2
-```
-
-区间内为零，区间外才有惩罚。R0 是装药半径，当前为 0.05 m；接触单元宽
-`Δr=R0/500=1e-4 m`，所以 `(d/R0)^2 = (d/500Δr)^2`，损失天然以 500 个
-“半单元”为单位。训练日志里的 `contact_data_cells_rmse` 是换算后的单元数，
-仅用于诊断。
+区间内为零，区间外才有惩罚。主配置用原始半径 `R0` 作为两项位置误差的
+共同参考长度。这个选择使同样大小的位置偏差在平方前采用相同尺度。
+`R0` 也是输出映射的下界，`Rc0` 是 `t0` 时刻的理论位置目标。
+训练日志中的 `contact_data_cells_rmse` 以单元宽度计，仅用于诊断。
 
 ---
 
@@ -601,13 +628,10 @@ n_contact = 983
 
 - **PDE**：`t` 在 `[t0,t_end]` 均匀，`ζ` 在 `[1e-4, 1-1e-4]` 均匀；
 - **右边界**：只接受 `D_s>c_inf` 的时间，最多重抽 8 次；
-- **空气数据**：先均匀抽帧，再在帧内抽一个纯空气单元；共 512 个；
-- **t0 数据**：每步额外抽 64 个 `t=t0` 的观测，追加到空气数据；因此**每步**的
-  空气数据预算是 512 个全时段抽样点 + 64 个初始帧抽样点 = 576 个，不是整个
-  训练总共只有 576 个不同标签。6600 步会重新抽样，访问到的不同标签远多于
-  576 个。
-  这就是“初始条件”的来源：不是均匀分离态，而是第一帧实测剖面；
-- **接触**：983 个有效帧全部使用（`n_contact=983`），并强制包含窗口内第一帧。
+- **空气数据**从 `t > t0` 的观测中先抽帧再抽单元，每步抽 512 点。
+- **空气初值**在 `t = t0` 采 64 个内部位置，单独计算理论初值损失。普通
+  空气观测池排除首帧。接触标签和给定轨迹保留首帧。
+- **接触**：`n_contact=983` 为抽样上限，只从训练帧中抽取，包含窗口内首帧。
 
 等权：每帧是采样单元，抽中的点和标签权重相同；没有 `τ` 单元权重，没有
 早/晚帧加权，同一帧抽两次就是两个独立点。
@@ -621,45 +645,51 @@ dtype          : float64
 optimizer      : Adam, ContactNet 和 AirNet 各一个
 learning rate  : 1e-4 (both)
 gradient_clip  : 0
-seed           : 20261110
+internal_random_state : reproducibility/resume only
 loops          : 6600 total
 n_schedule     : 3300
 log_every      : 50
 checkpoint_every: 100
-validate_every : 0
+validate_every : 100
 ```
 
-每个 joint step：
+每轮在同一组参数和配点上完成以下步骤。
 
-1. 采样一个 `CaseBatch`；
-2. ContactNet 在 PDE 时刻算 `R_c, R_c_dot`，**detach** 后送入几何；
-3. AirNet 在 `(ζ,t,R0)` 上算场和 `t/ζ` 导数；
-4. 组装 `L_pde`、`L_interface`、`L_RH`、`L_air_data`，得到 `L_flow`；
-5. ContactNet 在接触标签时刻重新算 `R_c`（**不 detach**），算区间损失；
-6. `L_total = L_flow + L_contact`，一次 `backward()`；
-7. 检查两个网络都有有限梯度；
-8. `opt_air.step()` 和 `opt_contact.step()` 同时更新。
+1. 计算两个网络的输出及所需输入导数。
+2. 空气分支对接触量截断梯度，用空气损失反传。
+3. 接触分支对空气量及其导数截断梯度，用接触损失反传。
+4. 检查两侧梯度后更新两个 Adam 优化器。
 
-因此：
+结果写入 `outputs/r50_joint_r0_losses`。每 100 轮使用固定验证集记录泛化
+指标。最终结果取 6600 轮训练结束时的模型；不做轮次选择，中间训练状态仅用于
+断点续训。
+恢复时核对划分清单、训练配置、数据和检查点身份，并恢复网络参数、优化器和随机数状态。
 
-- AirNet 只从 flow 项拿梯度；
-- ContactNet 只从接触区间项拿梯度；
-- 接触项的 `R_c` 是 live 的，flow 项的 `R_c` 是 detached 的；
-- 没有交替 stage，没有 contact IC 项，没有 uniform air IC 项。
+```bash
+# 第一段：0 -> 3300
+PYTHONPATH=src python -m spherical_blast_pinn.contact_air.cli train \
+  --config configs/contact_air/r50_joint.yaml --cases all
 
-训练分两段：
+# 保存 3300 快照（保留该阶段末尾状态）
+cp outputs/r50_joint_r0_losses/last.pt outputs/r50_joint_r0_losses/last_3300.pt
 
-```text
-第一段：0 -> 3300，从零开始，n_schedule=3300
-第二段：3300 -> 6600，从 last_3300.pt resume
+# 第二段：3300 -> 6600；resume 的目标是绝对总轮数
+PYTHONPATH=src python -m spherical_blast_pinn.contact_air.cli train \
+  --config configs/contact_air/r50_joint.yaml --cases all \
+  --resume outputs/r50_joint_r0_losses/last_3300.pt --max-loops 6600
 ```
 
-resume 恢复网络、Adam 状态、RNG、history 和 case signature；`n_schedule`
-仍是 3300，所以第二段固定使用 schedule 终点权重。
+`training.loops` 记录总计划 6600 轮。`first_stage_loops` 设置首次暂停位置，
+默认 3300 轮；续训默认完成总计划。`--max-loops` 指定本次停止的绝对轮数。
+暂停期间状态为 `paused`，不会自动评价测试集。
 
 ---
 
 ## 10. 预测与评估
+
+正式训练结束后，用 `evaluate-split --protocol final_epoch` 对固定测试点单独
+评价。验证集只记录泛化指标，测试集不参与轮次选择或调参。以下网格预测和通用
+`evaluate` 仅作整场可视化和诊断，不能代替独立测试。
 
 ### 10.1 预测
 
@@ -670,7 +700,7 @@ times  = linspace(t0, t_end, n_t)
 zeta   = linspace(0, 1, n_z)
 ```
 
-最终评估使用 `983 × 64` 网格。输出包括：
+整场诊断可用 `983 × 64` 网格，输出包括以下字段。
 
 ```text
 radius, contact_radius, contact_speed
@@ -693,146 +723,30 @@ p_rmse   = sqrt(mean(((p_pred-p_data)/p_scale)^2))
 ```text
 d_i = max(low_i - R_c,i, 0) + max(R_c,i - up_i, 0)
 mean_violation_over_Rsep = mean(d_i / R_sep)
-coverage = 区间内帧数 / 983
+coverage = 区间内帧数 / 当前评价集合的有效帧数
 ```
 
 另外把 `d_i/Δr` 换算成“接触单元”数，报告 mean、RMSE、median、p90、max。
 
 ---
 
-## 11. 最终结果
-
-### 11.1 接触面
-
-```text
-mean violation       = 0.692 cell
-RMSE                 = 1.304 cell
-median               = 0.392 cell
-p90                  = 1.790 cell
-max                  = 19.93 cell（早期单帧离群）
-coverage             = 27.4% (官方 evaluate，精确帧)
-mean(d)/R_sep        = 6.466e-4
-```
-
-分 τ 区间（预测均匀网格，单位 cell）：
-
-| τ | n | mean | RMSE |
-|---|---:|---:|---:|
-| 0.00–0.05 | 50 | 2.176 | 4.109 |
-| 0.05–0.10 | 49 | 1.574 | 1.980 |
-| 0.10–0.20 | 98 | 1.194 | 1.414 |
-| 0.20–0.40 | 196 | 0.627 | 0.897 |
-| 0.40–0.60 | 197 | 0.345 | 0.516 |
-| 0.60–0.80 | 196 | 0.303 | 0.455 |
-| 0.80–1.00 | 197 | 0.644 | 0.975 |
-
-早期误差大是因为接触面在几微秒内快速加速，一帧的相位差就会变成几个单元；
-中后期已经稳定在半个单元以内。
-
-### 11.2 空气场
-
-```text
-rho_rmse = 0.019728   -> 0.145 kg/m^3
-u_rmse   = 0.002837   -> 19.75 m/s
-p_rmse   = 0.000963   -> 6.86e4 Pa
-```
-
-归一化误差都在 2% 以内；物理上压力误差约 0.07 MPa，相对当地压力随位置变化。
-
-### 11.3 训练损失
-
-最后一圈：
-
-```text
-air_loss       = 4.516e-3
-contact_loss   = 6.899e-6
-```
-
-`contact_loss=6.899e-6` 对应
-
-```text
-sqrt(6.899e-6) * R0 / Δr = 1.313 cell
-```
-
-与评估 RMSE 1.304 cell 一致。
-
----
-
-## 12. 与经验公式对比
-
-脚本：`scripts/compare_empirical.py`。
-
-比较对象是自由空气 TNT 的**峰值入射超压**：
-
-```text
-Z = R_s / W^(1/3)
-W = (4/3) pi R0^3 rho_TNT
-```
-
-R50：`W=0.853466 kg`，`W^(1/3)=0.948554`，`Z=0.1207–1.3376`。
-
-Henrych (1979)，MPa：
-
-```text
-0.05 <= Z <= 0.3:
-  dp = 1.40717/Z + 0.55397/Z^2 - 0.03572/Z^3 + 0.000625/Z^4
-0.3 < Z <= 1:
-  dp = 0.61938/Z - 0.03262/Z^2 + 0.21324/Z^3
-1 < Z <= 10:
-  dp = 0.0662/Z + 0.405/Z^2 + 0.3288/Z^3
-```
-
-Kinney–Graham (1985)，Pa：
-
-```text
-dp = P0 * 808 * (1+(Z/4.5)^2)
-     / [sqrt(1+(Z/0.048)^2)
-        * sqrt(1+(Z/0.32)^2)
-        * sqrt(1+(Z/1.35)^2)]
-```
-
-ALE 峰值取激波后 5 个纯空气单元内的最大压力；模型取 `ζ=1`。
-
-结果：
-
-| 对比 | R50 |
-|---|---:|
-| PINN vs ALE 数据 | 13.82% |
-| ALE 数据 vs Henrych | 18.38% |
-| ALE 数据 vs Kinney–Graham | 34.21% |
-
-结论：模型与数据的差距（约 14%）小于数据与经验公式的差距（18%/34%）。
-也就是说，当前主要的“模型 vs 公式”差异来自 ALE 数据本身与经验公式的差异，
-不是 PINN 没拟合数据。
-
-图：
-
-```text
-outputs/empirical_comparison_r50/peak_overpressure_vs_Z.png
-```
-
----
-
-## 13. 已知限制
+## 11. 已知限制
 
 1. 接触标签只有 0 或 1 个单元宽；`alpha=0.5` 界面不是标签，区间中点也不是。
-2. 早期接触误差受帧相位影响大；单帧离群可达 20 cell。
-3. 压力数据用 log 损失是为了避免压力塌缩；它改变了损失的数值形状，但没有
-   改变压力正性约束。
+2. 按第 1 节和第 2 节所列数值，理论初始位置落在首帧接触区间外，两项位置损失无法在该帧同时为零。
+3. 标准化压力均方误差衡量相对于训练标准差的偏差。它不能直接解释为逐点相对误差。
 4. 激波 `R_s` 和 `D_s` 是数据，不是网络预测；模型是“给定实测激波轨迹求
    空气场和接触面”，不是自主激波预报。
 5. `epsilon` 的 200、接触阈值 0.95、激波 prominence 8 都是配置选择，不是
    独立实验验证常数。
 6. 产物区用均匀状态 + JWL 等熵线闭合，不解析产物区的粘性、热传导、混合和
    内部激波；真实膨胀存在熵增。
-7. **joint 模式是单向耦合**：`_joint_terms` 在进入 PDE/界面/RH 前 detach 了
-   ContactNet 几何，ContactNet 只受接触标签监督；AirNet 才受物理损失监督。
-   “两个网络一起 backward”不等于物理损失会修正接触面。交替模式的 ContactNet
-   阶段会用到 PDE/界面；论文不能宣称物理约束帮助接触面。
+7. 接触分支使用独立的残差计算图。是否改善接触面重构精度仍需在相同
+   数据划分下比较。
 
 ---
 
-## 14. 代码地图与命令
+## 12. 代码地图
 
 | 模块 | 职责 |
 |---|---|
@@ -843,13 +757,6 @@ outputs/empirical_comparison_r50/peak_overpressure_vs_Z.png
 | `models.py` | ContactNet、AirNet、JWL 闭合、`TimeInput` |
 | `mapping.py` | `ζ` 映射、三条球对称 Euler 残差 |
 | `losses.py` | PDE、界面、RH、空气数据、接触区间损失 |
-| `sampling.py` | 帧优先采样、t0 数据、右边界资格、接触标签 |
+| `sampling.py` | 帧优先采样、初值配点、右边界资格、接触标签 |
 | `trainer.py` | joint step、优化器、检查点、梯度检查 |
 | `cli.py` | `precheck/build-cache/train/predict/evaluate` |
-
-当前保留的自包含配置：
-
-```bash
-PYTHONPATH=src python -m spherical_blast_pinn.contact_air.cli train \
-  --config configs/contact_air/ideal_r50_no_r0.yaml
-```
