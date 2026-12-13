@@ -4,7 +4,7 @@ It reuses :class:`AlternatingTrainer` unchanged for both persistent Adam
 optimizers, the two-stage gradient isolation and the checkpoint machinery.  It
 adds only:
 
-* a fixed term plan (supervised / no_pde / full);
+* a fixed term plan (ann / no_pde / full);
 * fixed validation batches drawn from the split manifest (never resampled by
   the training seed);
 * a fixed validation gate and score rule;
@@ -26,6 +26,10 @@ from .trainer import AlternatingTrainer, TermPlan, TrainingError, ValidationSamp
 
 class ExperimentTrainer(AlternatingTrainer):
     is_experiment = True
+    # The formal comparison uses the completed final model at the declared
+    # loop budget. Validation is monitored and reported but never selects a
+    # different checkpoint.
+    save_validation_best = False
 
     def __init__(
         self,
@@ -85,8 +89,6 @@ class ExperimentTrainer(AlternatingTrainer):
             reports.append(report)
         aggregate = aggregate_reports(reports, self.evaluation_settings)
         self.last_validation_report = aggregate
-        # ``score`` is None below the coverage gate, so the base training loop
-        # cannot save best.pt for an unqualified model.
         return {
             "score": aggregate["score"],
             "evaluable": aggregate["evaluable"],

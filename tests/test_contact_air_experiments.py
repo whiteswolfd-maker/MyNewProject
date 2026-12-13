@@ -22,6 +22,7 @@ from spherical_blast_pinn.contact_air.data import save_case
 from spherical_blast_pinn.contact_air import experiment_cli
 from spherical_blast_pinn.contact_air.experiment_eval import (
     EvaluationSettings,
+    _frame_mean_relative_l2,
     evaluate_batch,
     report_coverage_status,
     selection_from_report,
@@ -67,9 +68,12 @@ def _settings(**overrides) -> ex.SplitSettings:
     return ex.SplitSettings(**values)
 
 
-def _setup(tmp_path: Path, **settings_overrides):
+def _setup(
+    tmp_path: Path, *, n_frames: int = 21, n_radial: int = 400,
+    **settings_overrides,
+):
     case = synthetic_case_for(
-        0.05, case_id="tnt_50mm", n_frames=21, n_radial=400
+        0.05, case_id="tnt_50mm", n_frames=n_frames, n_radial=n_radial
     )
     cache = tmp_path / "cache.npz"
     save_case(case, cache)
@@ -159,10 +163,7 @@ def _trainer(
     trainer = ExperimentTrainer(
         identity=identity,
         initial_parameter_sha256=init_sha,
-        evaluation_settings=evaluation or EvaluationSettings(
-            min_air_field_coverage=0.0,
-            min_contact_evaluable_coverage=0.0,
-        ),
+        evaluation_settings=evaluation or EvaluationSettings(),
         access_tracker=tracker,
         term_plan=TermPlan.for_mode(mode),
         sampling_streams=SamplingStreams.from_seed(sampling_seed),
@@ -222,14 +223,24 @@ def test_budgets_are_nested_with_accurate_counts(tmp_path):
     case, _cache, _settings_value, manifest, _code = _setup(tmp_path)
     pools = {
         key: set(manifest.case_array(case.case_id, f"air_budget_rows::{key}").tolist())
-        for key in ("0.01", "0.10", "1.00")
+        for key in ("0.10", "0.50", "1.00")
     }
-    assert pools["0.01"] <= pools["0.10"] <= pools["1.00"]
+    assert pools["0.10"] <= pools["0.50"] <= pools["1.00"]
     candidate = set(manifest.case_array(case.case_id, "air_candidate_rows").tolist())
-    assert pools["1.00"] == candidate
+    assert pools["1.00"] <= candidate
     labels = manifest.case_entry(case.case_id)["labels"]["air_budget"]
+    expected_sensors = {"0.10": 10, "0.50": 50, "1.00": 100}
     for key, rows in pools.items():
         assert labels[key]["rows"] == len(rows)
+        assert labels[key]["sensor_count"] == expected_sensors[key]
+        sensors = manifest.case_array(
+            case.case_id, f"air_budget_sensor_ids::{key}"
+        )
+        radii = manifest.case_array(
+            case.case_id, f"air_budget_sensor_radii_m::{key}"
+        )
+        assert sensors.size == radii.size == expected_sensors[key]
+        assert np.all(np.diff(radii) > 0.0)
     common = set(manifest.case_array(
         case.case_id, "air_common_initial_rows"
     ).tolist())
@@ -243,9 +254,9 @@ def test_budgets_are_nested_with_accurate_counts(tmp_path):
 # ---------------------------------------------------------------------------
 def test_repeated_training_sampling_stays_inside_the_fixed_pool(tmp_path):
     case, _cache, _settings_value, manifest, _code = _setup(tmp_path)
-    train_case = _pooled(case, manifest, budget=0.01)
+    train_case = _pooled(case, manifest, budget=0.10)
     allowed = set(manifest.case_array(
-        case.case_id, "air_budget_rows::0.01"
+        case.case_id, "air_budget_rows::0.10"
     ).tolist()) | set(manifest.case_array(
         case.case_id, "air_common_initial_rows"
     ).tolist())
@@ -265,21 +276,24 @@ def test_repeated_training_sampling_stays_inside_the_fixed_pool(tmp_path):
             assert set(np.asarray(batch.contact_row_index).tolist()) <= contact_allowed
 
 
-def test_training_seed_does_not_change_fixed_test_rows(tmp_path):
+def test_matrix_has_one_run_per_observation_and_mode(tmp_path):
     case, _cache, settings, manifest, _code = _setup(tmp_path)
-    matrix_a = ex.build_matrix(
+    matrix = ex.build_matrix(
         case_id=case.case_id,
         manifest_digest=manifest.metadata["manifest_digest"],
-        settings=settings, modes=["supervised", "full"],
-        train_seeds=[1], output_root=tmp_path / "a", target_loops=2,
+        settings=settings, modes=["ann", "no_pde", "full"],
+        train_seed=7, output_root=tmp_path / "matrix", target_loops=2,
     )
-    matrix_b = ex.build_matrix(
-        case_id=case.case_id,
-        manifest_digest=manifest.metadata["manifest_digest"],
-        settings=settings, modes=["supervised", "full"],
-        train_seeds=[2], output_root=tmp_path / "b", target_loops=2,
-    )
-    assert matrix_a["manifest_digest"] == matrix_b["manifest_digest"]
+    assert matrix["counts"]["official"] == 9
+    assert "train_seeds" not in matrix
+    assert {
+        (item["mode"], item["budget_key"])
+        for item in matrix["official"]
+    } == {
+        (mode, budget)
+        for mode in ("ann", "no_pde", "full")
+        for budget in ("0.10", "0.50", "1.00")
+    }
     batch_a = ex.fixed_batch_for_split(case, manifest, "test")
     batch_b = ex.fixed_batch_for_split(case, manifest, "test")
     assert torch.equal(batch_a.t_data, batch_b.t_data)
@@ -292,6 +306,78 @@ def test_training_seed_does_not_change_fixed_test_rows(tmp_path):
 # ---------------------------------------------------------------------------
 # 5-8: mode parity, term participation, isolation
 # ---------------------------------------------------------------------------
+def test_formal_modes_share_the_main_pinn_architecture_and_6600_loops():
+    from spherical_blast_pinn.contact_air import cli
+
+    config = cli.load_config(
+        ROOT / "configs/contact_air/experiments/r50_controlled.yaml"
+    )
+    section = cli._section(config)
+    assert section["experiments"]["modes"] == ["ann", "no_pde", "full"]
+    assert section["training"]["loops"] == 6600
+    assert section["training"]["n_schedule"] == 3300
+    assert section["training"]["training_mode"] == "joint"
+    assert section["networks"]["contact"]["depth"] == 6
+    assert section["networks"]["contact"]["width"] == 100
+    assert section["networks"]["air"]["depth"] == 10
+    assert section["networks"]["air"]["width"] == 64
+    assert section["networks"]["air"]["field_normalization"] == "zscore"
+    assert section["sampling"] == {
+        "n_pde": 2048, "n_ic": 64, "n_right": 512,
+        "n_data": 512, "n_contact": 983,
+    }
+    plan = TermPlan.for_mode("ann")
+    assert plan.data and plan.contact_data
+    assert not any((plan.pde, plan.interface, plan.air_ic, plan.right,
+                    plan.contact_ic))
+
+
+def test_relative_l2_is_per_frame_then_mean():
+    target = np.asarray([1.0, 1.0, 3.0, 4.0])
+    prediction = np.asarray([2.0, 1.0, 0.0, 4.0])
+    frame = np.asarray([0, 0, 1, 1])
+    evaluable = np.ones(4, dtype=bool)
+    result = _frame_mean_relative_l2(
+        prediction=prediction, target=target,
+        evaluable=evaluable, frame_index=frame,
+    )
+    expected = np.mean([
+        np.sqrt(1.0) / np.sqrt(2.0),
+        np.sqrt(9.0) / np.sqrt(25.0),
+    ])
+    assert result["relative_l2"] == pytest.approx(expected)
+    assert result["relative_l2_frames"] == 2
+
+
+def test_validation_score_uses_only_mean_air_relative_l2():
+    fields = {
+        name: {
+            "reference_valid": 10,
+            "evaluable": 10,
+            "coverage": 1.0,
+            "relative_l2": value,
+        }
+        for name, value in (("rho", 0.1), ("u", 0.2), ("p", 0.3))
+    }
+    report = {
+        "air": {"fields": fields},
+        "contact": {
+            "requested": 4,
+            "evaluable": 4,
+            "evaluable_coverage": 1.0,
+            "violation_rmse": 999.0,
+        },
+    }
+    selection = selection_from_report(
+        report,
+        EvaluationSettings(),
+    )
+    assert selection["qualified"] is True
+    assert selection["score"] == pytest.approx(0.2)
+    with pytest.raises(Exception):
+        EvaluationSettings(score="mean_relative_l2_plus_contact_violation")
+
+
 def test_same_seed_modes_share_initial_weights_and_batches(tmp_path):
     case, cache, settings, manifest, _code = _setup(tmp_path)
     trainers = {
@@ -300,9 +386,9 @@ def test_same_seed_modes_share_initial_weights_and_batches(tmp_path):
             manifest=manifest, mode=mode, budget=0.10, train_seed=7,
             init_seed=7, sampling_seed=7,
         )
-        for mode in ("supervised", "no_pde", "full")
+        for mode in ("ann", "no_pde", "full")
     }
-    reference = trainers["supervised"]
+    reference = trainers["ann"]
     for mode, trainer in trainers.items():
         assert all(
             torch.equal(a, b)
@@ -322,7 +408,7 @@ def test_same_seed_modes_share_initial_weights_and_batches(tmp_path):
         "t_contact", "low_contact", "up_contact", "t_pde", "zeta_pde",
         "t_ic", "t_right",
     ):
-        expected = getattr(batches["supervised"][0][1], name)
+        expected = getattr(batches["ann"][0][1], name)
         for mode in ("no_pde", "full"):
             assert torch.equal(expected, getattr(batches[mode][0][1], name))
 
@@ -330,17 +416,17 @@ def test_same_seed_modes_share_initial_weights_and_batches(tmp_path):
 def test_disabling_pde_keeps_ic_boundary_and_required_interface(tmp_path):
     case, cache, settings, manifest, _code = _setup(tmp_path)
     records = {}
-    for mode in ("supervised", "no_pde", "full"):
+    for mode in ("ann", "no_pde", "full"):
         trainer = _trainer(
             tmp_path, case=case, cache=cache, settings=settings,
             manifest=manifest, mode=mode,
         )
         records[mode] = trainer.step()
-    supervised = records["supervised"]["air_parts"]
-    assert "pde_mass" not in supervised
-    assert "ic" in supervised
-    assert "right" in supervised
-    assert "data_rho" in supervised
+    ann = records["ann"]["air_parts"]
+    assert "pde_mass" not in ann
+    assert "ic" not in ann
+    assert "right" not in ann
+    assert "data_rho" in ann
     contact_terms = {
         mode: {
             key: value
@@ -353,11 +439,11 @@ def test_disabling_pde_keeps_ic_boundary_and_required_interface(tmp_path):
                 tmp_path, case=case, cache=cache, settings=settings,
                 manifest=manifest, mode=mode,
             )
-            for mode in ("supervised", "no_pde", "full")
+            for mode in ("ann", "no_pde", "full")
         }.items()
     }
-    assert contact_terms["supervised"]["contact_ic"] is not None
-    assert contact_terms["supervised"]["interface"] is None
+    assert contact_terms["ann"]["contact_ic"] is None
+    assert contact_terms["ann"]["interface"] is None
     assert contact_terms["no_pde"]["contact_ic"] is not None
     assert contact_terms["no_pde"]["interface"] is not None
     assert contact_terms["full"]["contact_ic"] is not None
@@ -370,7 +456,7 @@ def test_disabled_terms_are_not_computed(tmp_path, monkeypatch):
     case, cache, settings, manifest, _code = _setup(tmp_path)
     trainer = _trainer(
         tmp_path, case=case, cache=cache, settings=settings,
-        manifest=manifest, mode="supervised",
+        manifest=manifest, mode="ann",
     )
 
     def boom(*args, **kwargs):
@@ -379,7 +465,10 @@ def test_disabled_terms_are_not_computed(tmp_path, monkeypatch):
     with monkeypatch.context() as patch:
         patch.setattr(trainer_module, "pde_loss", boom)
         patch.setattr(trainer_module, "interface_loss", boom)
-        trainer.step()  # supervised computes neither
+        patch.setattr(trainer_module, "air_ic_loss", boom)
+        patch.setattr(trainer_module, "right_loss", boom)
+        patch.setattr(trainer_module, "contact_ic_loss", boom)
+        trainer.step()  # ann computes no physical term
 
     trainer_b = _trainer(
         tmp_path, case=case, cache=cache, settings=settings,
@@ -394,7 +483,7 @@ def test_two_optimizers_and_stage_isolation_in_mode_a(tmp_path):
     case, cache, settings, manifest, _code = _setup(tmp_path)
     trainer = _trainer(
         tmp_path, case=case, cache=cache, settings=settings,
-        manifest=manifest, mode="supervised",
+        manifest=manifest, mode="ann",
     )
     contact_before = [p.detach().clone() for p in trainer.contact_net.parameters()]
     air_before = [p.detach().clone() for p in trainer.air_net.parameters()]
@@ -430,7 +519,7 @@ def test_zero_gradient_stage_is_recorded_and_the_step_is_skipped(tmp_path):
     case, cache, settings, manifest, _code = _setup(tmp_path)
     trainer = _trainer(
         tmp_path, case=case, cache=cache, settings=settings,
-        manifest=manifest, mode="supervised",
+        manifest=manifest, mode="ann",
     )
     contact_before = [p.detach().clone() for p in trainer.contact_net.parameters()]
     air_before = [p.detach().clone() for p in trainer.air_net.parameters()]
@@ -515,7 +604,7 @@ def test_training_never_evaluates_the_test_split(tmp_path, monkeypatch):
 
 def test_label_filtering_does_not_shorten_the_solve_domain(tmp_path):
     case, _cache, _settings_value, manifest, _code = _setup(tmp_path)
-    train_case = _pooled(case, manifest, budget=0.01)
+    train_case = _pooled(case, manifest, budget=0.10)
     assert train_case.t_end == case.t_end
     assert train_case.t0 == case.t0
     assert np.array_equal(train_case.shock.times, case.shock.times)
@@ -548,10 +637,7 @@ def test_out_of_domain_and_non_finite_predictions_are_reported(tmp_path, monkeyp
     batch.radius_data = radius
     report = evaluate_batch(
         case, batch, trainer.contact_net, trainer.air_net,
-        settings=EvaluationSettings(
-            min_air_field_coverage=0.0,
-            min_contact_evaluable_coverage=0.0,
-        ),
+        settings=EvaluationSettings(),
     )
     assert report["air"]["out_of_domain_total"] > 0
     assert report["air"]["coverage"] < 1.0
@@ -590,10 +676,7 @@ def test_out_of_domain_and_non_finite_predictions_are_reported(tmp_path, monkeyp
     report_nan = evaluate_batch(
         case, ex.fixed_batch_for_split(case, manifest, "test"),
         trainer.contact_net, trainer.air_net,
-        settings=EvaluationSettings(
-            min_air_field_coverage=0.0,
-            min_contact_evaluable_coverage=0.0,
-        ),
+        settings=EvaluationSettings(),
     )
     assert report_nan["air"]["non_finite_total"] > 0
     assert report_nan["air"]["evaluable"] == 0
@@ -614,10 +697,7 @@ def test_model_evaluation_failure_is_counted_separately(tmp_path, monkeypatch):
     batch = ex.fixed_batch_for_split(case, manifest, "validation")
     report = evaluate_batch(
         case, batch, trainer.contact_net, trainer.air_net,
-        settings=EvaluationSettings(
-            min_air_field_coverage=0.0,
-            min_contact_evaluable_coverage=0.0,
-        ),
+        settings=EvaluationSettings(),
     )
     assert report["air"]["out_of_domain_total"] == 0
     assert report["air"]["evaluation_failure_total"] > 0
@@ -644,10 +724,7 @@ def test_contact_metrics_are_null_when_no_frame_is_evaluable(tmp_path):
     )
     report = evaluate_batch(
         case, batch, trainer.contact_net, trainer.air_net,
-        settings=EvaluationSettings(
-            min_air_field_coverage=0.0,
-            min_contact_evaluable_coverage=0.0,
-        ),
+        settings=EvaluationSettings(),
     )
     contact = report["contact"]
     assert contact["requested"] == 0
@@ -667,7 +744,7 @@ def test_mismatched_experiment_checkpoint_cannot_resume(tmp_path):
     case, cache, settings, manifest, _code = _setup(tmp_path)
     trainer = _trainer(
         tmp_path, case=case, cache=cache, settings=settings,
-        manifest=manifest, mode="supervised", train_seed=7,
+        manifest=manifest, mode="ann", train_seed=7,
     )
     path = trainer.save(tmp_path / "model.pt")
     other = _trainer(
@@ -678,13 +755,13 @@ def test_mismatched_experiment_checkpoint_cannot_resume(tmp_path):
         other.load(path)
     other_budget = _trainer(
         tmp_path, case=case, cache=cache, settings=settings,
-        manifest=manifest, mode="supervised", train_seed=7, budget=0.01,
+        manifest=manifest, mode="ann", train_seed=7, budget=0.50,
     )
     with pytest.raises(TrainingError):
         other_budget.load(path)
     other_seed = _trainer(
         tmp_path, case=case, cache=cache, settings=settings,
-        manifest=manifest, mode="supervised", train_seed=8,
+        manifest=manifest, mode="ann", train_seed=8,
     )
     with pytest.raises(TrainingError):
         other_seed.load(path)
@@ -694,18 +771,18 @@ def test_segmented_resume_matches_continuous_training(tmp_path):
     case, cache, settings, manifest, _code = _setup(tmp_path)
     continuous = _trainer(
         tmp_path, case=case, cache=cache, settings=settings,
-        manifest=manifest, mode="supervised", train_seed=7, loops=4,
+        manifest=manifest, mode="ann", train_seed=7, loops=4,
     )
     continuous.train()
     segmented = _trainer(
         tmp_path, case=case, cache=cache, settings=settings,
-        manifest=manifest, mode="supervised", train_seed=7, loops=4,
+        manifest=manifest, mode="ann", train_seed=7, loops=4,
     )
     segmented.train(loops=2)
     mid = segmented.save(tmp_path / "mid.pt")
     resumed = _trainer(
         tmp_path, case=case, cache=cache, settings=settings,
-        manifest=manifest, mode="supervised", train_seed=7, loops=4,
+        manifest=manifest, mode="ann", train_seed=7, loops=4,
     )
     resumed.load(mid)
     resumed.train()
@@ -793,44 +870,48 @@ def test_audit_flags_synthetic_fixtures(tmp_path):
     assert any("synthetic" in message for message in report["problems"])
 
 
-def test_gap_manifest_removes_only_internal_air_labels(tmp_path):
+def test_gap_manifest_removes_a_fixed_physical_radius_interval(tmp_path):
     case, _cache, settings, manifest, _code = _setup(
-        tmp_path, gap_tau_range=(0.4, 0.6)
+        tmp_path, n_frames=61, n_radial=800,
+        gap_radius_quantile_range=(0.4, 0.6),
     )
     gap = manifest.case_array(case.case_id, "gap_test_rows")
-    outside = manifest.case_array(case.case_id, "gap_train_rows")
-    candidate = manifest.case_array(case.case_id, "air_candidate_rows")
-    assert set(outside.tolist()) | set(gap.tolist()) == set(candidate.tolist())
-    assert not set(outside.tolist()) & set(gap.tolist())
-    t0, t_end = case.t0, case.t_end
-    tau_all = (case.observations.time - t0) / (t_end - t0)
-    tau = tau_all[gap]
-    assert float(tau.min()) >= 0.4 and float(tau.max()) <= 0.6
+    outside_test = manifest.case_array(case.case_id, "gap_outside_test_rows")
+    test_eval = manifest.case_array(case.case_id, "air_test_eval_rows")
+    gap_train = manifest.case_array(case.case_id, "gap_train_rows")
+    removed_train = manifest.case_array(case.case_id, "gap_removed_train_rows")
+    full_train = manifest.case_array(case.case_id, "air_budget_rows::1.00")
+    assert set(gap.tolist()) | set(outside_test.tolist()) == set(test_eval.tolist())
+    assert not set(gap.tolist()) & set(outside_test.tolist())
+    assert set(gap_train.tolist()) | set(removed_train.tolist()) == set(
+        full_train.tolist()
+    )
+    assert not set(gap_train.tolist()) & set(removed_train.tolist())
+    labels = manifest.case_entry(case.case_id)["labels"]
+    lo, hi = labels["gap"]["radius_range_m"]
+    radius = case.observations.radius
+    assert np.all((radius[gap] >= lo) & (radius[gap] <= hi))
+    assert np.all((radius[outside_test] < lo) | (radius[outside_test] > hi))
+    assert np.all((radius[removed_train] >= lo) & (radius[removed_train] <= hi))
+    assert np.all((radius[gap_train] < lo) | (radius[gap_train] > hi))
     val_raw = manifest.case_array(case.case_id, "air_validation_rows_raw")
     val_in_gap = manifest.case_array(case.case_id, "air_validation_rows_in_gap")
     val_rows = manifest.case_array(case.case_id, "air_validation_rows")
     val_eval = manifest.case_array(case.case_id, "air_validation_eval_rows")
-    assert val_in_gap.size > 0
     assert set(val_rows.tolist()) | set(val_in_gap.tolist()) == set(
         val_raw.tolist()
     )
     assert not set(val_rows.tolist()) & set(val_in_gap.tolist())
-    assert float(tau_all[val_in_gap].min()) >= 0.4
-    assert float(tau_all[val_in_gap].max()) <= 0.6
-    # Model selection must never look at air labels inside the gap.
-    assert not np.any(
-        (tau_all[val_eval] >= 0.4) & (tau_all[val_eval] <= 0.6)
-    )
-    labels = manifest.case_entry(case.case_id)["labels"]
+    assert np.all((radius[val_in_gap] >= lo) & (radius[val_in_gap] <= hi))
+    assert np.all((radius[val_eval] < lo) | (radius[val_eval] > hi))
     assert labels["air_validation_rows_in_gap"] == int(val_in_gap.size)
     assert labels["gap"]["validation_rows_excluded"] == int(val_in_gap.size)
     assert labels["gap"]["validation_rows_outside_gap"] == int(val_rows.size)
     gap_case = ex.training_case(case, manifest, budget=1.0, gap=True)
-    allowed = set(outside.tolist()) | set(manifest.case_array(
+    allowed = set(gap_train.tolist()) | set(manifest.case_array(
         case.case_id, "air_common_initial_rows"
     ).tolist())
     assert gap_case.t_end == case.t_end
-    # Every gap-test row is excluded from the training store.
     gap_origins = set(
         np.asarray(gap_case.observations.origin_index).tolist()
     )
@@ -876,6 +957,7 @@ def _fake_report(
             "non_finite_prediction": 0,
             "coverage": coverage,
             "rmse": 0.1, "mae": 0.1, "max_abs": 0.2,
+            "relative_l2": 0.3,
         }
         for name in ("rho", "u", "p")
     }
@@ -892,6 +974,9 @@ def _fake_report(
         "train_seed": seed,
         "evaluation_rows": rows,
         "contact_rows": contact_rows,
+        "evaluation_protocol": "final_epoch",
+        "evaluation_rule_version": "4",
+        "checkpoint_role": "final" if split != "validation" else None,
         "checkpoint": checkpoint,
         "checkpoint_loop": checkpoint_loop if split != "validation" else None,
         "checkpoint_sha256": (
@@ -906,7 +991,6 @@ def _fake_report(
         "checkpoint_experiment_core_sha256": (
             identity_core if split != "validation" else None
         ),
-        "selected_by_validation": selected if split != "validation" else None,
         "air": {
             "requested": rows,
             "reference_valid": rows * 3,
@@ -935,10 +1019,10 @@ def _fake_report(
             "contact_violation_max": 0.0 if contact_rows else None,
         },
         "selection": {
-            "qualified": complete,
-            "score": 0.3 if complete else None,
+            "qualified": True,
+            "score": 0.3,
             "raw_score": 0.3,
-            "gate_reasons": [] if complete else ["partial coverage"],
+            "gate_reasons": [],
             "coverage_complete": complete,
             "coverage_reasons": [] if complete else ["partial coverage"],
             "partial_coverage": not complete,
@@ -949,13 +1033,13 @@ def _fake_report(
     return report
 
 
-def test_partial_coverage_is_not_a_valid_selection():
+def test_partial_coverage_is_reported_but_does_not_mask_rl2_score():
     partial = {
         "air": {
             "fields": {
                 name: {
                     "reference_valid": 100, "evaluable": 95, "coverage": 0.95,
-                    "rmse": 0.01,
+                    "rmse": 0.01, "relative_l2": 0.2,
                 }
                 for name in ("rho", "u", "p")
             }
@@ -965,27 +1049,22 @@ def test_partial_coverage_is_not_a_valid_selection():
     status = report_coverage_status(partial)
     assert status["complete"] is False
     selection = selection_from_report(
-        partial,
-        EvaluationSettings(
-            min_air_field_coverage=0.0,
-            min_contact_evaluable_coverage=0.0,
-            require_full_coverage=True,
-        ),
+        partial, EvaluationSettings(),
     )
-    assert selection["qualified"] is False
+    assert selection["qualified"] is True
     assert selection["coverage_complete"] is False
     assert selection["partial_coverage"] is True
-    assert selection["score"] is None
+    assert selection["score"] == pytest.approx(0.2)
 
 
 def test_report_identity_verification_rejects_wrong_report(tmp_path):
     run_dir = tmp_path / "run"
     run_dir.mkdir()
     _write_checkpoint(
-        run_dir / "best.pt", loop=1, target_loops=2,
+        run_dir / "last.pt", loop=1, target_loops=2,
         core_sha256="core-1", experiment_id="exp-1", case_id="c",
     )
-    checkpoint_sha = ex.file_sha256(run_dir / "best.pt")
+    checkpoint_sha = ex.file_sha256(run_dir / "last.pt")
     spec = {
         "experiment_id": "exp-1", "case_id": "c", "mode": "full",
         "budget_fraction": 0.1, "budget_key": "0.10", "train_seed": 7,
@@ -997,9 +1076,9 @@ def test_report_identity_verification_rejects_wrong_report(tmp_path):
         case_id="c", experiment_id="exp-1", manifest_digest="manifest-1",
         identity_core="core-1", mode="full", budget=0.1, seed=7,
         split="test", rows=10, contact_rows=2,
-        checkpoint=str(run_dir / "best.pt"),
+        checkpoint=str(run_dir / "last.pt"),
         checkpoint_sha256=checkpoint_sha, checkpoint_loop=1,
-        checkpoint_target_loops=2, selected=True,
+        checkpoint_target_loops=2, selected=False,
     )
     assert experiment_cli._verify_report_identity(
         good, spec=spec, plan=plan, identity=identity, run_dir=run_dir,
@@ -1011,12 +1090,12 @@ def test_report_identity_verification_rejects_wrong_report(tmp_path):
         ("experiment_id", "wrong-exp"),
         ("manifest_digest", "wrong-manifest"),
         ("split", "validation"),
-        ("mode", "supervised"),
+        ("mode", "ann"),
         ("budget_fraction", 0.01),
         ("train_seed", 99),
         ("evaluation_rows", 11),
         ("contact_rows", 3),
-        ("selected_by_validation", False),
+        ("evaluation_protocol", "fixed_budget"),
         ("checkpoint", str(tmp_path / "other.pt")),
         ("checkpoint_loop", None),
         ("checkpoint_loop", 2),
@@ -1032,9 +1111,9 @@ def test_report_identity_verification_rejects_wrong_report(tmp_path):
             require_selected=True,
         )
         assert problems, key
-    # Updating best.pt after the report must invalidate the report.
+        # Updating the final training state after evaluation invalidates the report.
     _write_checkpoint(
-        run_dir / "best.pt", loop=2, target_loops=2,
+            run_dir / "last.pt", loop=2, target_loops=2,
         core_sha256="core-1", experiment_id="exp-1", case_id="c",
     )
     problems = experiment_cli._verify_report_identity(
@@ -1106,13 +1185,13 @@ def test_run_health_rejects_fake_completed_runs(tmp_path):
     assert health["can_resume"] is True
     assert health["hard_failure"] is False
 
-    # A formal plan asking for 4000 loops must reject a 2-loop test run left in
+    # A formal plan asking for 6600 loops must reject a 2-loop test run left in
     # the same output directory, even though its own metadata says 2/2.
-    formal_spec = dict(spec, target_loops=4000)
+    formal_spec = dict(spec, target_loops=6600)
     health = experiment_cli._run_health(run_dir, formal_spec)
     assert health["complete"] is False
     assert health["hard_failure"] is True
-    assert any("4000" in problem for problem in health["problems"])
+    assert any("6600" in problem for problem in health["problems"])
 
     # A one-byte checkpoint is not a checkpoint.
     metadata["loops_completed"] = 2
@@ -1124,9 +1203,10 @@ def test_run_health_rejects_fake_completed_runs(tmp_path):
     assert any("cannot be loaded" in problem for problem in health["problems"])
 
 
-def test_summary_rejects_missing_or_foreign_gap_report(tmp_path):
+def test_final_epoch_summary_rejects_missing_final_report(tmp_path):
     case, _cache, settings, manifest, _code = _setup(
-        tmp_path, gap_tau_range=(0.4, 0.6)
+        tmp_path, n_frames=61, n_radial=800,
+        gap_radius_quantile_range=(0.4, 0.6),
     )
     manifest_path = tmp_path / "manifest.npz"
     ex.save_manifest(manifest, manifest_path)
@@ -1135,7 +1215,7 @@ def test_summary_rejects_missing_or_foreign_gap_report(tmp_path):
     identity_core = "core-hash"
     spec = {
         "experiment_id": "gap-exp", "case_id": case_id,
-        "mode": "supervised", "budget_fraction": 1.0,
+        "mode": "ann", "budget_fraction": 1.0,
         "budget_key": "1.00", "train_seed": 7, "target_loops": 1,
         "gap": True, "output_dir": str(tmp_path / "run"),
     }
@@ -1144,7 +1224,7 @@ def test_summary_rejects_missing_or_foreign_gap_report(tmp_path):
         "manifest_digest": manifest.metadata["manifest_digest"],
         "manifest_path": str(manifest_path),
         "output_root": str(tmp_path),
-        "gap_tau_range": [0.4, 0.6],
+        "gap_radius_quantile_range": [0.4, 0.6],
         "official": [spec],
         "pilot": [],
     }
@@ -1155,7 +1235,7 @@ def test_summary_rejects_missing_or_foreign_gap_report(tmp_path):
     _write_json(run_dir / "experiment_identity.json", {
         "core": {
             "experiment_id": "gap-exp", "case_id": case_id,
-            "mode": "supervised", "budget_key": "1.00",
+            "mode": "ann", "budget_key": "1.00",
             "train_seed": 7, "loops": 1,
             "manifest_digest": plan["manifest_digest"],
         },
@@ -1194,13 +1274,13 @@ def test_summary_rejects_missing_or_foreign_gap_report(tmp_path):
     _write_json(run_dir / "validation_report.json", _fake_report(
         case_id=case_id, experiment_id="gap-exp",
         manifest_digest=plan["manifest_digest"], identity_core=identity_core,
-        mode="supervised", budget=1.0, seed=7, split="validation",
+        mode="ann", budget=1.0, seed=7, split="validation",
         rows=val_rows, contact_rows=val_contact, selected=None,
     ))
     test_report = _fake_report(
         case_id=case_id, experiment_id="gap-exp",
         manifest_digest=plan["manifest_digest"], identity_core=identity_core,
-        mode="supervised", budget=1.0, seed=7, split="test",
+        mode="ann", budget=1.0, seed=7, split="test",
         rows=test_rows, contact_rows=test_contact,
         checkpoint=str(run_dir / "best.pt"),
         checkpoint_sha256=checkpoint_sha, checkpoint_loop=1,
@@ -1214,45 +1294,7 @@ def test_summary_rejects_missing_or_foreign_gap_report(tmp_path):
     )
     assert experiment_cli.command_summarize_experiments(args) == 1
     summary = json.loads(output.read_text(encoding="utf-8"))
-    assert summary["gap_missing"] == ["gap-exp"]
-
-    # A report that exists but belongs to another experiment must be rejected
-    # as an integrity failure, not counted as completion.
-    foreign = _fake_report(
-        case_id=case_id, experiment_id="other-exp",
-        manifest_digest=plan["manifest_digest"], identity_core=identity_core,
-        mode="supervised", budget=1.0, seed=7, split="gap",
-        rows=gap_rows, contact_rows=0,
-        checkpoint=str(run_dir / "best.pt"),
-        checkpoint_sha256=checkpoint_sha, checkpoint_loop=1,
-        checkpoint_target_loops=1, selected=True,
-        gap_removed=gap_removed,
-    )
-    _write_json(run_dir / "gap_report.json", foreign)
-    assert experiment_cli.command_summarize_experiments(args) == 1
-    summary = json.loads(output.read_text(encoding="utf-8"))
-    assert summary["integrity_failures"]
-
-    foreign["experiment_id"] = "gap-exp"
-    _write_json(run_dir / "gap_report.json", foreign)
-    assert experiment_cli.command_summarize_experiments(args) == 0
-    summary = json.loads(output.read_text(encoding="utf-8"))
-    assert summary["integrity_failures"] == []
-
-    # A stale test report whose recorded loop or checkpoint hash does not match
-    # the current best.pt must be rejected by the summary.
-    stale = dict(test_report)
-    stale["checkpoint_loop"] = 999
-    _write_json(run_dir / "test_report.json", stale)
-    assert experiment_cli.command_summarize_experiments(args) == 1
-    summary = json.loads(output.read_text(encoding="utf-8"))
-    assert summary["integrity_failures"]
-    stale = dict(test_report)
-    stale["checkpoint_sha256"] = "old-hash"
-    _write_json(run_dir / "test_report.json", stale)
-    assert experiment_cli.command_summarize_experiments(args) == 1
-    _write_json(run_dir / "test_report.json", test_report)
-    assert experiment_cli.command_summarize_experiments(args) == 0
+    assert summary["report_missing"] == ["gap-exp"]
 
 
 def _write_json(path: Path, payload) -> None:

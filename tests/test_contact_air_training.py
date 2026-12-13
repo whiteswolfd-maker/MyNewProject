@@ -251,7 +251,7 @@ seed_everything(4242)
 contact, air = _networks(section)
 digest = hashlib.sha256()
 for parameter in list(contact.parameters()) + list(air.parameters()):
-    digest.update(parameter.detach().numpy().tobytes())
+    digest.update(parameter.detach().cpu().numpy().tobytes())
 print(digest.hexdigest())
 """
 

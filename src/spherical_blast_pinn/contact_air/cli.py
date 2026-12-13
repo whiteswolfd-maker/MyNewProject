@@ -363,14 +363,56 @@ def _make_prediction_case(
     return case.prediction_view()
 
 
+def _resolve_network_device(value: Any) -> torch.device:
+    requested = str(value or "auto").strip().lower()
+    if requested in ("auto", "cuda", "gpu"):
+        if torch.cuda.is_available():
+            try:
+                probe = torch.ones(1, device="cuda")
+                del probe
+                return torch.device("cuda")
+            except RuntimeError as error:
+                if requested != "auto":
+                    raise CommandError(
+                        f"requested network device {requested!r} is unavailable: "
+                        f"{error}"
+                    ) from error
+        elif requested != "auto":
+            raise CommandError(
+                f"requested network device {requested!r}, but CUDA is unavailable"
+            )
+        if requested == "auto":
+            return torch.device("cpu")
+    if requested == "cpu":
+        return torch.device("cpu")
+    if requested.startswith("cuda:"):
+        try:
+            device = torch.device(requested)
+            probe = torch.ones(1, device=device)
+            del probe
+            return device
+        except (RuntimeError, ValueError) as error:
+            raise CommandError(
+                f"requested network device {requested!r} is unavailable: {error}"
+            ) from error
+    raise CommandError(
+        f"networks.device must be auto, cpu, cuda, cuda:N, or gpu; got {value!r}"
+    )
+
+
 def _networks(section: Mapping[str, Any]):
     if torch is None:  # pragma: no cover
         raise CommandError("PyTorch is required")
     net_section = section.get("networks", {})
     dtype_name = str(net_section.get("dtype", "float64"))
     dtype = getattr(torch, dtype_name, torch.float64)
+    device = _resolve_network_device(net_section.get("device", "auto"))
     contact_section = net_section.get("contact", {})
     air_section = net_section.get("air", {})
+    if (net_section.get("r0_input_gate", "none") != "none"
+            or air_section.get("include_r0", False)
+            or contact_section.get("include_r0_feature", False)):
+        raise CommandError("R0 is a geometry bound, not a supported network input")
     time_reference_s = float(net_section.get("time_reference_s", 1.0))
     time_input_mode = str(net_section.get("time_input", "legacy"))
     similarity_input_divisor = float(
@@ -382,7 +424,7 @@ def _networks(section: Mapping[str, Any]):
     contact = ContactNet(
         width=int(contact_section.get("width", 50)),
         depth=int(contact_section.get("depth", 5)),
-        dtype=dtype, device="cpu",
+        dtype=dtype, device=device,
         time_reference_s=time_reference_s,
         time_input_mode=time_input_mode,
         similarity_input_divisor=similarity_input_divisor,
@@ -391,9 +433,10 @@ def _networks(section: Mapping[str, Any]):
         chebyshev_degree=contact_chebyshev_degree,
     )
     air = AirNet(
+        field_normalization=str(air_section.get("field_normalization", "physical")),
         width=int(air_section.get("width", 32)),
         depth=int(air_section.get("depth", 10)),
-        dtype=dtype, device="cpu",
+        dtype=dtype, device=device,
         time_reference_s=time_reference_s,
         time_input_mode=time_input_mode,
         similarity_input_divisor=similarity_input_divisor,
@@ -436,6 +479,9 @@ def _train_config(
         "contact_normalization": str(
             training.get("contact_normalization", "separation_radius")
         ),
+        "contact_ic_normalization": str(
+            training.get("contact_ic_normalization", "separation_radius")
+        ),
         "contact_loss_shape": str(
             training.get("contact_loss_shape", "quadratic")
         ),
@@ -448,6 +494,9 @@ def _train_config(
             training.get("contact_point_scale", "separation_radius")
         ),
         "training_mode": str(training.get("training_mode", "alternating")),
+        "joint_contact_physics": training.get("joint_contact_physics", False),
+        "joint_air_ic_source": training.get("joint_air_ic_source", "observations"),
+        "joint_pde_paths": training.get("joint_pde_paths", "shared"),
         "pressure_data_loss": str(
             training.get("pressure_data_loss", "linear")
         ),
@@ -637,10 +686,34 @@ def command_build_cache(args) -> int:
     return 0
 
 
+def _apply_lr_overrides(trainer, args) -> None:
+    # Public override first, then the ContactNet-specific override.  Both are
+    # applied after resume because load() restores each optimizer's old lr.
+    if args.learning_rate is not None:
+        rate = float(args.learning_rate)
+        if not math.isfinite(rate) or rate <= 0.0:
+            raise CommandError(
+                "--learning-rate must be a finite positive number"
+            )
+        for optimizer in (trainer.opt_contact, trainer.opt_air):
+            for group in optimizer.param_groups:
+                group["lr"] = rate
+        print(f"learning rate overridden to {rate:.3e} for both optimizers")
+    if args.contact_learning_rate is not None:
+        trainer.set_contact_learning_rate(float(args.contact_learning_rate))
+        print(
+            "ContactNet learning rate overridden to "
+            f"{trainer.effective_learning_rates()['contact']:.3e}"
+        )
+
+
 def command_train(args) -> int:
     config = load_config(args.config)
     section = _section(config)
     specs = _select_specs(section, args.cases)
+    if section.get("experiments", {}).get("split_on_train", False):
+        from .experiment_cli import train_with_split
+        return train_with_split(args, config, section, specs)
     cases = [_make_case(section, spec, config, allow_synthetic=not args.no_synthetic)
              for spec in specs]
     # Explicit role: validation cases are scored every validate_every loops and
@@ -675,24 +748,7 @@ def command_train(args) -> int:
         info = trainer.load(args.resume)
         print(f"resumed from {args.resume} at loop {info['loop']}")
     start_loop = int(trainer.loop)
-    # Public override first, then the ContactNet-specific override.  Both are
-    # applied after resume because load() restores each optimizer's old lr.
-    if args.learning_rate is not None:
-        rate = float(args.learning_rate)
-        if not math.isfinite(rate) or rate <= 0.0:
-            raise CommandError(
-                "--learning-rate must be a finite positive number"
-            )
-        for optimizer in (trainer.opt_contact, trainer.opt_air):
-            for group in optimizer.param_groups:
-                group["lr"] = rate
-        print(f"learning rate overridden to {rate:.3e} for both optimizers")
-    if args.contact_learning_rate is not None:
-        trainer.set_contact_learning_rate(float(args.contact_learning_rate))
-        print(
-            "ContactNet learning rate overridden to "
-            f"{trainer.effective_learning_rates()['contact']:.3e}"
-        )
+    _apply_lr_overrides(trainer, args)
     effective = trainer.effective_learning_rates()
     _write_json(output_dir / "run_metadata.json", {
         "config": str(args.config),
@@ -708,10 +764,17 @@ def command_train(args) -> int:
             else float(args.contact_learning_rate)
         ),
         "effective_learning_rates": effective,
+        "device": str(trainer.device),
+        "torch_cuda": torch.version.cuda,
+        "cuda_device_name": (
+            torch.cuda.get_device_name(trainer.device)
+            if trainer.device.type == "cuda" else None
+        ),
         "start_loop": start_loop,
         "target_loop": int(train_config.loops),
         "contact_data_weight": float(train_config.contact_data_weight),
         "contact_normalization": str(train_config.contact_normalization),
+        "contact_ic_normalization": train_config.contact_ic_normalization,
         "contact_loss_shape": str(train_config.contact_loss_shape),
         "contact_loss_beta": float(train_config.contact_loss_beta),
         "contact_smooth_l1_delta": float(
@@ -720,10 +783,15 @@ def command_train(args) -> int:
         "contact_target": str(train_config.contact_target),
         "contact_point_scale": str(train_config.contact_point_scale),
         "training_mode": str(train_config.training_mode),
+        "joint_contact_physics": train_config.joint_contact_physics,
+        "joint_air_ic_source": train_config.joint_air_ic_source,
+        "joint_pde_paths": train_config.joint_pde_paths,
         "physics_terms": str(train_config.physics_terms),
         "phase_weighting": "uniform",
         "n_schedule": int(train_config.n_schedule),
         "seed": int(train_config.seed),
+        "time_statistics": trainer.time_statistics,
+        "field_statistics": trainer.field_statistics,
         "time_input": str(section.get("networks", {}).get("time_input", "legacy")),
         "similarity_input_divisor": float(
             section.get("networks", {}).get("similarity_input_divisor", 64.0)
@@ -775,6 +843,15 @@ def _load_checkpoint(path: Path, contact: ContactNet, air: AirNet) -> dict[str, 
                 f"{path}: {key} model convention/architecture metadata does not "
                 "match the configured network"
             )
+    if air.field_normalization == "zscore" and not air.valid_field_stats(
+        payload["air_net"]["field_stats"]
+    ):
+        raise CommandError(f"{path}: invalid training field statistics")
+    if contact.time_input_mode == "zscore":
+        stats = payload["contact_net"]["time_stats"]
+        if (not torch.isfinite(stats).all() or stats[1] <= 0
+                or not torch.equal(stats, payload["air_net"]["time_stats"])):
+            raise CommandError(f"{path}: invalid or inconsistent training time statistics")
     contact.load_state_dict(payload["contact_net"])
     air.load_state_dict(payload["air_net"])
     contact.eval()
@@ -829,10 +906,15 @@ def command_predict(args) -> int:
     times = np.linspace(case.t0, case.t_end, n_t)
     zetas = np.linspace(0.0, 1.0, n_z)
     t_grid, z_grid = np.meshgrid(times, zetas, indexing="ij")
-    t_tensor = torch.as_tensor(t_grid.reshape(-1, 1), dtype=torch.float64)
-    z_tensor = torch.as_tensor(z_grid.reshape(-1, 1), dtype=torch.float64)
+    device = next(contact.parameters()).device
+    t_tensor = torch.as_tensor(
+        t_grid.reshape(-1, 1), dtype=torch.float64, device=device
+    )
+    z_tensor = torch.as_tensor(
+        z_grid.reshape(-1, 1), dtype=torch.float64, device=device
+    )
     r0 = torch.full_like(t_tensor, float(case.charge_radius_m))
-    rs, ds = case.shock_tensors(t_grid.reshape(-1))
+    rs, ds = case.shock_tensors(t_tensor.reshape(-1))
     rs = rs.reshape(-1, 1).to(torch.float64)
     ds = ds.reshape(-1, 1).to(torch.float64)
     from .models import closure_from_precursor, scales_from_precursor
@@ -864,15 +946,17 @@ def command_predict(args) -> int:
         "checkpoint_loop": payload.get("loop"),
         "times": times,
         "zeta": zetas,
-        "radius": radius.detach().numpy().reshape(n_t, n_z),
-        "contact_radius": c_fields.radius.detach().numpy().reshape(n_t, n_z),
-        "contact_speed": c_fields.speed.detach().numpy().reshape(n_t, n_z),
-        "shock_radius": rs.detach().numpy().reshape(n_t, n_z),
-        "shock_speed": ds.detach().numpy().reshape(n_t, n_z),
-        "density": air_fields.density.detach().numpy().reshape(n_t, n_z),
-        "velocity": air_fields.velocity.detach().numpy().reshape(n_t, n_z),
-        "pressure": air_fields.pressure.detach().numpy().reshape(n_t, n_z),
-        "specific_energy": air_fields.specific_energy.detach().numpy().reshape(n_t, n_z),
+        "radius": radius.detach().cpu().numpy().reshape(n_t, n_z),
+        "contact_radius": c_fields.radius.detach().cpu().numpy().reshape(n_t, n_z),
+        "contact_speed": c_fields.speed.detach().cpu().numpy().reshape(n_t, n_z),
+        "shock_radius": rs.detach().cpu().numpy().reshape(n_t, n_z),
+        "shock_speed": ds.detach().cpu().numpy().reshape(n_t, n_z),
+        "density": air_fields.density.detach().cpu().numpy().reshape(n_t, n_z),
+        "velocity": air_fields.velocity.detach().cpu().numpy().reshape(n_t, n_z),
+        "pressure": air_fields.pressure.detach().cpu().numpy().reshape(n_t, n_z),
+        "specific_energy": (
+            air_fields.specific_energy.detach().cpu().numpy().reshape(n_t, n_z)
+        ),
         "prediction_data_scope": np.asarray(json.dumps({
             "loaded_fields": ["metadata", "shock_times", "shock_radius", "shock_valid"],
             "not_loaded": ["internal observations", "contact interval"],

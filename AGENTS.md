@@ -1,8 +1,8 @@
 # 仓库约定
 
-本仓库只有一个当前方案：`src/spherical_blast_pinn/contact_air/`。共享
-`ContactNet(t)->R_c` 与 `AirNet(zeta,t)->(rho,u,p)`，两个持久 Adam 交替
-更新，几何为 `R_c(t) <= r <= R_s(t)`，`R_s` 是压力梯度识别出的外传空气激波。
+核心实现位于 `src/spherical_blast_pinn/contact_air/`。主配置 `r50_joint.yaml` 使用联合训练，
+交替训练的受控实验单独配置。两者共享 `ContactNet(t)->R_c` 与 `AirNet(zeta,t)->(rho,u,p)`，
+几何为 `R_c(t) <= r <= R_s(t)`，`R_s` 是压力梯度识别出的外传空气激波。
 前置为 CJ + JWL 等熵释放 + 空气 Hugoniot 匹配。
 
 只保留这一套入口，不要重建第二套实现，也不要为兼容旧测试重新提供别名。
@@ -12,11 +12,12 @@
 ## 不得改变的物理选择
 
 - 时间 `t` 是物理秒；`t0=t_sep+epsilon`。
-  两个 MLP 有两种显式输入约定：默认 `networks.time_input: legacy` 使用
+  主配置 `networks.time_input: zscore` 使用训练帧的时间均值和总体标准差。
+  其他配置可使用 `legacy` 或 `similarity`。`legacy` 使用
   `x_t = t / time_reference_s`；显式 `similarity` 使用
   `T_star=case.time_scale=R_sep/u_a_sep`、`theta=(t-case.t0)/T_star`、
-  `x_t=theta/similarity_input_divisor`（本轮 divisor=64.0，仅数值缩放，不是
-  物理常数，不得按各例 `t_end` 或验证误差选择）。两种模式的缩放都必须留在
+  `x_t=theta/similarity_input_divisor`（默认 divisor=64.0，仅作数值缩放，
+  不得按各例 `t_end` 或验证误差选择）。缩放必须留在
   自动求导图内，激波轨迹、速度、PDE 和边界条件仍按秒，速度仍是 m/s。
   检查点记录模式、原点规则、尺度规则和 divisor；模式或 divisor 不一致必须
   拒绝续训/预测，旧检查点只能按 legacy 解释。
@@ -31,21 +32,19 @@
   Rs0     = R_sep + D_s_sep * epsilon
   ```
 
-  `epsilon_denominator_factor` 是配置值（本轮 200），真正参与计算。固定
+  `epsilon_denominator_factor` 是配置值，参与计算。固定
   `epsilon_s` 输入拒绝。`D_s_sep > u_c_sep`、`epsilon > 0`、初始厚度为正都是
   硬检查。
-- AirNet 初值只在 `0 < zeta < 1` 使用分离态 `(rho_a_sep,u_a_sep,p_a_sep)`；
-  没有未扰动空气子区，没有旧 `zeta_s0` 分段初场。
+- AirNet 初值只在 `0 < zeta < 1` 使用分离态 `(rho_a_sep,u_a_sep,p_a_sep)`。
 - 右边界是有限马赫数 RH 波后状态；`D_s > c_inf`、`M_s > 1` 才能进入该项。
   不恢复静止环境 `rho_inf/0/p_inf`。
-- ContactNet 初值只约束位置；独立初始速度损失已删除。
+- ContactNet 初值只约束位置。
 - 接触区间取与爆心主产物区外缘相连混合段的**实际单元边界**；不使用
   `alpha=0.5` 单点。不计算、不返回也不缓存区间中点；训练对象只有
   `[R_c,low, R_c,up]`。
 - ContactNet 压力闭合用与前置一致的相对比容
   `V=V_sep (R_c/R_sep)^3`；不要与有量纲 `1/rho` 混用。
-- 当前材料卡来自 R50 的 v4 deck（`G:/50-500/50/R50_d3plot_v4.k`），
-  `material_source_verified: true`；其余半径只改输出块，使用同一材料卡。
+- 材料卡来源和 `material_source_verified` 标记以对应配置为准。
   改动材料卡或换 deck 必须重新核验，不得沿用旧标记。
 
 ## 一维数据与几何契约
@@ -97,8 +96,9 @@
 
 ## 模型与损失契约
 
-- 默认网络：ContactNet 5×50，AirNet 10×32；smoke 可显式缩小并标明是工程配置。
-- `R_c = R_s sigmoid(raw)`；
+- R50 联合训练的网络结构与 `bounded_rs` 映射见 [模型设计](docs/single_radius_r50_design.md)。
+  smoke 可显式缩小并标明是工程配置。
+- `sigmoid_rs` 配置使用 `R_c = R_s sigmoid(raw)`，
   `R_c_dot = D_s s + R_s s(1-s) raw_t`；`L=R_s-R_c` 必须为正，不 clamp 厚度。
 - 空气 PDE 三条残差在 `mapping.py` 只实现一次；两网络复用。能量尺度是单位体积
   总能量 `s_E=s_p/(gamma-1)+0.5 s_rho s_u^2`，`s_fE=s_E/T_star`。
@@ -106,10 +106,10 @@
   `zeta=(r-R_c)/(R_s-R_c)`。域外点计数后排除，不 clamp；整批全筛掉硬失败。
 - 预测/目标/掩码先规范形状再按掩码选择，禁止 `[N,1]` 与 `[N]` 广播成 `[N,N]`。
 - 接触标签在自己的 `t_contact` 上重新计算 ContactNet；不借用 PDE 时刻预测。
-- 两阶段交替：空气阶段只更新 AirNet；接触阶段只更新 ContactNet。接触阶段用
+- 交替训练模式下，空气阶段只更新 AirNet；接触阶段只更新 ContactNet。接触阶段用
   参数冻结、输入导数保留的 functional AirNet，不用 `no_grad`/整体 detach 包住
   物理残差。
-- 每次反传检查：目标网络有非零有限梯度、非目标网络无梯度、参数未移动。
+  交替训练的每次反传检查目标网络有非零有限梯度、非目标网络无梯度、参数未移动。
 - 两个优化器持久存在；不要每轮重建。学习率覆盖顺序：配置 <
   `--learning-rate`（两个优化器）< `--contact-learning-rate`（只覆盖
   ContactNet）；后两者都在 `load()` 恢复 Adam 状态之后应用。每个 loop 的
@@ -123,13 +123,16 @@
   `lambda_data * L_c_data`；初值、界面、空气数据和 PDE 权重不变。历史记录保留
   实际权重。
 - 接触标签和空气观测**按帧等权**，不设 theta 单元权重，不读 raw 输出节奏。
-  抽样仍是帧优先：空气先均匀抽帧、再抽帧内一个单元；接触标签在合法帧中均匀
-  抽取（超过预算时无放回随机子集）。损失对选中的标签/观测做普通均值；不得
+  空气先均匀抽帧、再抽帧内一个单元。接触标签在合法帧内无放回抽取，
+  必选的首帧计入总预算。损失对选中的标签/观测做普通均值。不得
   再乘 cadence/theta 权重，也不得按权重改抽样概率。初值、界面、PDE、网络、
   优化器、归一化尺度和所有其他损失系数不变。验证评分同样使用未加权按帧指标。
-  `training.contact_phase_weighting` 键已删除；旧检查点（version 4）及其
-  `contact_weights`/`data_weights` 字段不再兼容，必须重训。检查点签名仍包含
-  完整 raw 时钟，用于核对数据身份，但它不进入损失。
+  检查点签名包含完整 raw 时钟，用于核对数据身份，不进入损失。
+- `networks.device: auto` 只有在真实 CUDA 分配/内核探测成功后才选择 GPU；显式
+  `cuda` 失败必须报错，不得静默回退。ContactNet 与 AirNet 必须同设备，采样批次
+  在进入损失前统一搬到该设备。CPU/GPU 是执行设备，不改变模型或实验身份；
+  `run_metadata.json` 必须记录实际设备、CUDA 版本和 GPU 名称。RTX 50 系列
+  (`sm_120`) 需要支持 Blackwell 的 CUDA 12.8+ PyTorch 构建。
 
 ## 硬失败，不是警告
 
@@ -151,9 +154,10 @@
 
 - `train --cases all` 或显式 `case_id` 集合；只选配置中 `role: train` 的算例。
   无固定 50/80/100；`role: test` 不得进入训练。
-- 配置中整例 `role: validation` 的算例参与验证评分与 `best.pt` 选择，不进入
-  训练采样；不能与训练算例重复 `case_id`。`validation.holdout_fraction: 0`
-  表示训练算例全部帧可用，验证完全由 `role: validation` 的算例提供。
+- 通用训练器中整例 `role: validation` 的算例参与验证评分，不进入训练采样，
+  不能与训练算例重复 `case_id`。`validation.holdout_fraction: 0` 禁用额外
+  尾段留出。受控 A/B/C/D 正式实验只使用 `final_epoch`；启用
+  `experiments.split_on_train` 时按清单隔离训练、验证与测试标签。
 - `build-cache --source <标准一维文件或目录> --case ... --radius ... --role ... --out ...`。
 - 观测采样使用加载时建立的帧索引，但**不得改变抽样分布或随机数调用顺序**：
   仍是先均匀选帧、再均匀选帧内点，重复抽样规则不变；非单调数组走
@@ -211,68 +215,60 @@
 
 ## 对照实验合同（2026-12）
 
-受控 `supervised / no_pde / full` 实验接入同一 `AlternatingTrainer` 和同一个
+受控 `ann / no_pde / full` 实验接入同一 `AlternatingTrainer` 和同一个
 CLI，不新增第二套物理模型、训练器或参数解析。命令：
 `audit-data`、`build-split`、`check-split`、`plan-experiments`、
-`run-experiment`、`run-pilot`、`run-matrix`、`evaluate-split`、
+`run-experiment`、`run-matrix`、`evaluate-split`、
 `summarize-experiments`。
 
 - 任务始终是“给定测得 `R_s(t)`/`dR_s/dt` 的同工况流场与接触面重建”；轨迹是
   共同外部输入，不是模型预测，不得表述为自主激波预测。
 - split manifest 是版本化文件，记录代码/数据/配置指纹、稳定帧/观测/接触 ID、
-  求解区间、块划分、固定验证/测试点和三档空气标签池。训练只从固定池抽样；
-  不得在训练中重新从完整数据抽取新的“1%”。100% 是完整候选训练池，不含
-  验证/测试标签。
+  求解区间、块划分、固定验证/测试点、100 个固定物理半径传感器和三档嵌套
+  子集。A/B/C 的 100/50/10 指传感器数，不指逐帧随机记录数；训练中不得重新
+  抽样空间位置。100% 集合必须覆盖每个候选训练空气帧，且不读取验证/测试标签。
 - 划分按连续帧块和早/中/晚时间层固定种子生成；训练/验证/测试互斥；`t0`
   帧强制在训练块，共同初始条件记录不作为验证/测试标签。
 - 标签限制只替换观测池/接触标签表，**不得**用 `subset_frames` 重算或缩短
   `t_end`；给定 `R_s/D_s`、初始几何和 PDE 采样范围保持不变。
-- 三模式只通过 `TermPlan` 关闭项：`supervised` 关闭 PDE 与界面，`no_pde`
-  只关闭 PDE，`full` 保持原语义。禁用项不构建计算图；关闭 PDE 不得删除初值、
-  右边界或 B 的界面约束。实验训练器要求 `n_pde > 0`。
+- 三模式只通过 `TermPlan` 关闭项：`ann` 只保留空气 MSE 和接触区间数据项；
+  `no_pde` 只关闭 PDE 残差；`full` 保持原语义。禁用项不构建计算图；关闭 PDE
+  不得删除初值、右边界或界面约束。三组统一采用主 PINN 架构/映射/归一化/
+  优化器/采样预算和 6600 轮训练；ANN 的普通数据项不乘数据/PDE 余弦权重。
 - `full` 默认路径必须与旧行为一致：不传 term plan 时仍使用原组合函数和原
   采样调用顺序；按用途分离的 RNG 只在实验模式启用。
 - 零梯度要与图断开区分：目标网络有梯度张量但全零时可记录并跳过该阶段
   `step`；梯度全 `None`、非有限、泄漏到非目标网络仍硬失败。不得虚构损失或
   扰动参数制造梯度。
-- 验证/测试点由 manifest 固定，不随模型/种子改变；各模型用自身预测 `R_c`
+- 验证/测试点由 manifest 固定，不随模型改变；各模型用自身预测 `R_c`
   映射坐标，不用参考区间中点；域外/非有限/求值失败分别计数，不删分母、不填
-  零、不 clamp。默认 `validation_selected` 协议仍只在**完全覆盖**（每个空气场
-  `evaluable == reference_valid`，接触可评价覆盖率为 1）且分数改进时保存
-  `best.pt`；部分覆盖只作诊断，不进入该协议主比较。没有合格模型时明确报告，
-  不得把 `last.pt` 当验证最优。
-- 2026-12-02 用户明确授权新增 `fixed_budget` 评价协议：使用正式计划
-  `target_loops` 的 `last.pt`，要求
-  `checkpoint.loop == metadata.loops_completed == target_loops`，不要求
-  `best.pt`，不因空气覆盖率不足 100% 拒绝评价，并记录
-  `selected_by_validation=false`。它不是“最佳模型”或“验证最优”，也不是
-  `--allow-unselected` 的别名；旧 `validation_selected` 协议继续保留且是默认。
-  `evaluate-split --protocol fixed_budget` 和
-  `summarize-experiments --protocol fixed_budget` 必须显式指定。fixed_budget
-  报告保存评价协议/规则版本、checkpoint role/SHA/loop/target、训练与划分身份、
-  配置指纹来源、覆盖率及域外/非有限/求值失败计数；汇总重算检查点内容。
-- 测试只在训练和选模规则固定后单独评价；训练循环不得读取测试集。只有完全
-  覆盖的验证/测试/gap 结果进入旧协议组均值、标准差和配对差值；部分覆盖结果
-  单独列出，禁止与完整覆盖结果直接排名；共同可评价子集只能标为补充。
-  fixed_budget 则保留所有预期运行及部分覆盖结果，空气条件误差标注支持集
-  随模型变化且不做跨支持集排名；只有固定接触帧完全可评价时才输出配对接触
-  差值，缺失/不完整配对必须单列。共同可评价交集只作补充，保存交集行号、
-  数量、排除数量和参与模型，不替代固定评价集合。
+  零、不 clamp。验证选模 score 只等于 `mean(RL2_rho, RL2_u, RL2_p)`；接触
+  误差、命中率、覆盖率和训练耗时只独立报告，不得混入该排名。
+- 正式评价只有一个协议 `final_epoch`：每个观测条件与模型组合只训练一次，
+  完成计划中的 6600 轮后评价该次最终模型。正式实验只产生一个结果模型；
+  中间训练状态仅服务于断点续训。
+- 测试只在固定训练预算完成后单独评价；训练循环不得读取测试集。验证与测试
+  结果按每个时刻的相对 L2 计算后对时刻取等权平均，逐变量报告。覆盖率、
+  域外/非有限/求值失败计数必须与误差同时报告，不能 clamp、填零或静默删除。
+- 正式实验不把随机数起点作为实验变量，不比较或报告多起点重复；内部随机状态
+  只保证可复现和续训。最终表每个“观测条件 × 模型”组合恰好一行，不输出重复
+  训练均值或标准差。
 - 汇总必须核对每份报告的 experiment_id、manifest digest、split、checkpoint
-  （测试/gap 必须是 `best.pt` 且 `selected_by_validation=true`）、固定评价点
-  数量和 gap 移除数量；还必须重新计算 `checkpoint_sha256`，核对检查点内部
+  （必须是最终训练状态、`checkpoint_role=final`）、固定评价点数量和 gap
+  移除数量；还必须重新计算 `checkpoint_sha256`，核对检查点内部
   loop/身份/目标轮数与报告一致；任一不匹配都拒绝汇总并非零退出，检查点内容
   变化后旧报告必须重新评价。
 - `run-matrix` 不能只看 `state=completed`：以计划 `target_loops` 为正式轮数
-  基准，要求身份文件、可加载的 `last.pt`、按规则应有的 `best.pt`、metadata
-  与检查点内部目标/完成轮数一致，且 `loops_completed == target_loop`；空目录、
-  1 字节/损坏检查点、`--max-loops` 短试跑都不得当作完成。否则记录失败或按同一
-  身份续训，不得静默跳过。
-- 实验检查点包含模式、预算、划分 digest、全部种子、网络/权重策略、初始化
+  基准，要求身份文件、可加载的最终检查点、metadata 与检查点内部目标/完成
+  轮数一致，且 `loops_completed == target_loop`；空目录、1 字节/损坏检查点、
+  `--max-loops` 短试跑都不得当作完成。否则记录失败或按同一身份续训，不得
+  静默跳过。
+- 实验检查点包含模式、预算、划分 digest、内部随机状态、网络/权重策略、初始化
   指纹、两个优化器、全部 RNG 和标签访问状态；身份或数据不匹配必须拒绝续训。
-  不加载旧 joint/全标签检查点。
-- gap 实验固定内部 `tau` 区间，该区间空气标签同时从训练和验证中移除；缺口外
-  另设固定验证点，缺口内空气标签作为专用 gap-test，不能进入训练或选模。
+  不加载不匹配的检查点。
+- gap 实验固定内部**物理半径区间**，所有时刻进入该区间的固定传感器同样从训练
+  和验证中移除；缺口外另设固定验证点。固定测试评价点按半径划分为 inside/outside，
+  并同时报告 full-test、outside 和缺口内误差；缺口内标签不得进入训练。
   激波轨迹、接触标签、初值/边界仍在，只能称“连续缺失空气观测重建”。
 - 新实验输出使用独立根目录；已有目录身份不符时拒绝覆盖。批量汇总必须核对
   预期实验清单、身份、报告完整性和缺失/失败，不能只汇总成功文件。
@@ -283,9 +279,7 @@ CLI，不新增第二套物理模型、训练器或参数解析。命令：
 python -m pytest -q
 ```
 
-必须使用本仓库解释器并核对 `spherical_blast_pinn.__file__`。旧的 541 数字与
-其他环境的输出不能作为本工作树的证据。另需在新进程执行 README 的
+必须使用本仓库解释器并核对 `spherical_blast_pinn.__file__`。另需在新进程执行 README 的
 标准 `.npz → build-cache → train → resume → predict → evaluate` 全链路。
 
-测试通过不等于真实数据验证；当前使用 LS-DYNA ASCII `*DATABASE_PROFILE` 输出
-（不是二进制 ALE1D 槽位读取），二进制读取仍未实现。
+测试通过不等于真实数据验证。

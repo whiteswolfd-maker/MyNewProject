@@ -31,9 +31,4 @@ contact_air:
 
   experiments:
     output_root: outputs/contact_air_experiments_smoke
-    train_seeds: [20261211]
-    modes: [supervised, no_pde, full]
-    pilot:
-      modes: [supervised, full]
-      budget: 0.10
-      seed: 20261211
+    modes: [ann, no_pde, full]

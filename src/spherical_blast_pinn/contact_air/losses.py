@@ -368,10 +368,16 @@ def air_data_loss(
     total = _zero(fields.density)
     counts: dict[str, int] = {}
     parts: dict[str, float] = {}
+    # For linear MSE, z(pred) - z(target) = (pred - target) / std.
+    # The optional log-pressure term is evaluated on positive physical values.
+    rho_std, u_std, p_std = (
+        net.field_stats[:, 1].unbind() if net.field_normalization == "zscore"
+        else (case.rho_scale, case.u_scale, case.p_scale)
+    )
     for name, pred, target, mask, scale in (
-        ("rho", fields.density, batch.rho_data, batch.valid_rho, case.rho_scale),
-        ("u", fields.velocity, batch.u_data, batch.valid_u, case.u_scale),
-        ("p", fields.pressure, batch.p_data, batch.valid_p, case.p_scale),
+        ("rho", fields.density, batch.rho_data, batch.valid_rho, rho_std),
+        ("u", fields.velocity, batch.u_data, batch.valid_u, u_std),
+        ("p", fields.pressure, batch.p_data, batch.valid_p, p_std),
     ):
         if name == "p" and pressure_loss == "log":
             # The target floor is the documented ambient-pressure convention.
@@ -396,10 +402,18 @@ def air_data_loss(
     return TermResult(total=total, counts=counts, parts=parts)
 
 
-def contact_ic_loss(contact: ContactFields, case: CaseData) -> TermResult:
-    """Initial condition constrains the contact position only."""
+def contact_ic_loss(
+    contact: ContactFields, case: CaseData, *, normalization: str = "separation_radius",
+) -> TermResult:
+    """Keep the theoretical position at t0 as target regardless of error scale."""
+    if normalization == "charge_radius":
+        scale = case.charge_radius_m
+    elif normalization == "separation_radius":
+        scale = case.length_scale
+    else:
+        raise LossError(f"unknown contact IC normalization {normalization!r}")
     target_radius = float(case.precursor["Rc0"])
-    term = _mse(contact.radius - target_radius, case.length_scale)
+    term = _mse(contact.radius - target_radius, scale)
     return TermResult(
         total=term, counts={"contact_ic": int(contact.radius.numel())},
         parts={"contact_ic": float(term.detach())},

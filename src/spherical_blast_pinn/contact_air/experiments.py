@@ -1,7 +1,7 @@
 """Versioned, reproducible split manifests and controlled-experiment plumbing.
 
-This module implements the data-side machinery for the supervised / no-PDE /
-full comparison.  It does **not** create a second physical model:
+This module implements the data-side machinery for the ANN / no-PDE / full
+comparison.  It does **not** create a second physical model:
 
 * the shock trajectory, initial conditions, right-boundary state and the three
   PDE residuals stay exactly the sources already used by the trainer;
@@ -53,8 +53,8 @@ from .sampling import CaseBatch
 
 
 MANIFEST_FORMAT = "spherical_blast_pinn.contact_air_split_manifest"
-MANIFEST_VERSION = 1
-IDENTITY_SCHEMA_VERSION = 1
+MANIFEST_VERSION = 2
+IDENTITY_SCHEMA_VERSION = 2
 SPLIT_NAMES = ("train", "validation", "test")
 SPLIT_CODES = {"train": 0, "validation": 1, "test": 2}
 
@@ -200,11 +200,13 @@ class SplitSettings:
     train_fraction: float = 0.70
     validation_fraction: float = 0.15
     test_fraction: float = 0.15
-    budgets: tuple[float, ...] = (0.01, 0.10, 1.00)
+    budgets: tuple[float, ...] = (0.10, 0.50, 1.00)
+    sensor_count: int = 100
     validation_max_points_per_case: int = 8192
     test_max_points_per_case: int = 16384
     min_candidate_frames: int = 9
-    gap_tau_range: tuple[float, float] | None = None
+    gap_radius_range_m: tuple[float, float] | None = None
+    gap_radius_quantile_range: tuple[float, float] | None = None
 
     def __post_init__(self) -> None:
         for name in (
@@ -243,6 +245,15 @@ class SplitSettings:
             raise ExperimentError("the budget list must include 1.00")
         if tuple(sorted(budgets)) != budgets:
             raise ExperimentError("budgets must be sorted ascending")
+        if int(self.sensor_count) < 1:
+            raise ExperimentError("sensor_count must be positive")
+        if len(set(
+            max(1, int(math.floor(float(value) * int(self.sensor_count) + 0.5)))
+            for value in budgets
+        )) != len(budgets):
+            raise ExperimentError(
+                "budget fractions must select distinct sensor counts"
+            )
         if int(self.validation_max_points_per_case) < 0:
             raise ExperimentError("validation_max_points_per_case must be non-negative")
         if int(self.test_max_points_per_case) < 0:
@@ -251,20 +262,60 @@ class SplitSettings:
             raise ExperimentError(
                 "min_candidate_frames must be at least n_strata"
             )
-        if self.gap_tau_range is not None:
-            lo, hi = (float(self.gap_tau_range[0]), float(self.gap_tau_range[1]))
+        if (
+            self.gap_radius_range_m is not None
+            and self.gap_radius_quantile_range is not None
+        ):
+            raise ExperimentError(
+                "specify either gap.radius_range_m or gap.radius_quantile_range"
+            )
+        if self.gap_radius_range_m is not None:
+            lo, hi = (
+                float(self.gap_radius_range_m[0]),
+                float(self.gap_radius_range_m[1]),
+            )
+            if not (
+                math.isfinite(lo) and math.isfinite(hi)
+                and 0.0 <= lo < hi
+            ):
+                raise ExperimentError(
+                    "gap radius range must be finite and satisfy 0 <= lo < hi"
+                )
+            object.__setattr__(self, "gap_radius_range_m", (lo, hi))
+        if self.gap_radius_quantile_range is not None:
+            lo, hi = (
+                float(self.gap_radius_quantile_range[0]),
+                float(self.gap_radius_quantile_range[1]),
+            )
             if not (math.isfinite(lo) and math.isfinite(hi) and 0.0 <= lo < hi <= 1.0):
-                raise ExperimentError("gap tau range must satisfy 0 <= lo < hi <= 1")
-            object.__setattr__(self, "gap_tau_range", (lo, hi))
+                raise ExperimentError(
+                    "gap radius quantile range must satisfy 0 <= lo < hi <= 1"
+                )
+            object.__setattr__(self, "gap_radius_quantile_range", (lo, hi))
 
     @classmethod
     def from_mapping(cls, payload: Mapping[str, Any] | None) -> "SplitSettings":
         payload = dict(payload or {})
         fractions = dict(payload.get("fractions", {}) or {})
         gap = payload.get("gap", {}) or {}
-        gap_range = gap.get("tau_range") if bool(gap.get("enabled", False)) else None
+        gap_range = (
+            gap.get("radius_quantile_range")
+            if bool(gap.get("enabled", False)) else None
+        )
+        gap_physical = (
+            gap.get("radius_range_m")
+            if bool(gap.get("enabled", False)) else None
+        )
+        if bool(gap.get("enabled", False)) and (
+            gap_range is None and gap_physical is None
+        ):
+            raise ExperimentError(
+                "gap.enabled=true requires radius_range_m or radius_quantile_range"
+            )
         if gap_range is not None:
             gap_range = (float(gap_range[0]), float(gap_range[1]))
+        if gap_physical is not None:
+            gap_physical = (float(gap_physical[0]), float(gap_physical[1]))
         return cls(
             split_seed=int(payload.get("split_seed", 20261201)),
             subset_seed=int(payload.get("subset_seed", 20261202)),
@@ -278,9 +329,10 @@ class SplitSettings:
             test_fraction=float(fractions.get("test", 0.15)),
             budgets=tuple(
                 float(value) for value in payload.get(
-                    "budgets", (0.01, 0.10, 1.00)
+                    "budgets", (0.10, 0.50, 1.00)
                 )
             ),
+            sensor_count=int(payload.get("sensor_count", 100)),
             validation_max_points_per_case=int(
                 payload.get("validation_max_points_per_case", 8192)
             ),
@@ -288,7 +340,8 @@ class SplitSettings:
                 payload.get("test_max_points_per_case", 16384)
             ),
             min_candidate_frames=int(payload.get("min_candidate_frames", 9)),
-            gap_tau_range=gap_range,
+            gap_radius_range_m=gap_physical,
+            gap_radius_quantile_range=gap_range,
         )
 
     def as_dict(self) -> dict[str, Any]:
@@ -306,14 +359,22 @@ class SplitSettings:
                 "test": self.test_fraction,
             },
             "budgets": [budget_key(value) for value in self.budgets],
+            "sensor_count": self.sensor_count,
             "validation_max_points_per_case": self.validation_max_points_per_case,
             "test_max_points_per_case": self.test_max_points_per_case,
             "min_candidate_frames": self.min_candidate_frames,
             "gap": {
-                "enabled": self.gap_tau_range is not None,
-                "tau_range": (
-                    None if self.gap_tau_range is None
-                    else list(self.gap_tau_range)
+                "enabled": (
+                    self.gap_radius_range_m is not None
+                    or self.gap_radius_quantile_range is not None
+                ),
+                "radius_range_m": (
+                    None if self.gap_radius_range_m is None
+                    else list(self.gap_radius_range_m)
+                ),
+                "radius_quantile_range": (
+                    None if self.gap_radius_quantile_range is None
+                    else list(self.gap_radius_quantile_range)
                 ),
             },
             "algorithm": (
@@ -323,21 +384,30 @@ class SplitSettings:
                 "initial-condition frame is never a held-out test label"
             ),
             "budget_sampling": (
-                "per-frame seeded permutation of candidate observation records; "
-                "each budget takes a prefix, so S_1% ⊆ S_10% ⊆ S_100%, every "
-                "training frame contributes, and the 100% pool is the complete "
-                "candidate training pool.  Per-field valid scalar counts are "
-                "reported separately."
+                "fixed physical-radius sensors selected from the training-only "
+                "candidate pool.  A deterministic interval-stabbing cover makes "
+                "the 100% set touch every training frame; remaining sensors fill "
+                "the largest radial gaps.  At every training time, each sensor "
+                "receives the nearest valid air observation inside that frame's "
+                "observed radial support; an invalid/out-of-range sensor is omitted "
+                "rather than replaced.  Budget subsets are nested and selected by "
+                "training-time coverage, beginning with the 10% set so sparse "
+                "budgets do not collapse into the earliest radial band."
             ),
             "rounding": (
-                "rows per frame = max(1, floor(fraction*n_rows + 0.5)), capped "
-                "at n_rows; 100% = all candidate rows"
+                "sensor count = max(1, floor(fraction*100 + 0.5)); the selected "
+                "tiers are deterministic, nested and coverage-ranked.  Rows are counted "
+                "separately because a fixed radius is not observable at every time."
             ),
             "stable_id_definitions": {
                 "frame": "<case_id>:frame:<raw_index>:<raw_time_s>",
                 "observation": (
                     "<case_id>:obs:<global_cache_row>; the cache SHA-256 "
                     "identifies the row table, so this is never a subset-local index"
+                ),
+                "sensor": (
+                    "<case_id>:sensor:<rank>:<fixed_radius_m>; rank is nested "
+                    "across A/B/C"
                 ),
                 "contact": "<case_id>:contact:<raw_index>:<raw_time_s>",
             },
@@ -672,6 +742,271 @@ def _stratified_eval_rows(
     return np.sort(np.concatenate(picks).astype(np.int64))
 
 
+def sensor_count_for_fraction(fraction: float, total: int = 100) -> int:
+    """Map a sensor fraction to the declared fixed-sensor count."""
+    value = float(fraction)
+    if not (0.0 < value <= 1.0):
+        raise ExperimentError("sensor fraction must lie in (0, 1]")
+    return min(
+        int(total),
+        max(1, int(math.floor(value * int(total) + 0.5))),
+    )
+
+
+def _nested_sensor_subsets(
+    frame_sensor_ids: Mapping[int, np.ndarray],
+    sensor_radii: np.ndarray,
+    settings: SplitSettings,
+) -> dict[str, np.ndarray]:
+    """Choose nested physical-sensor subsets by training-time coverage.
+
+    The 10% set is chosen first to cover as many training frames as possible,
+    the 50% set extends it, and 100% contains all declared sensors.  This keeps
+    A/B/C nested without placing every sparse gauge in the earliest-time radial
+    band.
+    """
+    total = int(settings.sensor_count)
+    sensor_radii = np.asarray(sensor_radii, dtype=np.float64)
+    if sensor_radii.size != total:
+        raise ExperimentError("sensor radii do not match sensor_count")
+    presence = np.zeros((total, 0), dtype=bool)
+    frames = sorted(int(value) for value in frame_sensor_ids)
+    if frames:
+        presence = np.zeros((total, len(frames)), dtype=bool)
+        for column, frame in enumerate(frames):
+            ids = np.asarray(frame_sensor_ids[frame], dtype=np.int64)
+            presence[ids, column] = True
+    uncovered = np.ones(len(frames), dtype=bool)
+    selected: list[int] = []
+    out: dict[str, np.ndarray] = {}
+    for fraction in settings.budgets:
+        target = sensor_count_for_fraction(fraction, total)
+        while len(selected) < target:
+            remaining = np.asarray(
+                [index for index in range(total) if index not in selected],
+                dtype=np.int64,
+            )
+            if remaining.size == 0:
+                raise ExperimentError("sensor subset exhausted before its target")
+            new_coverage = (
+                presence[remaining][:, uncovered].sum(axis=1)
+                if np.any(uncovered) else np.zeros(remaining.size, dtype=np.int64)
+            )
+            # Ties favour the largest nearest-neighbour radial gap among the
+            # currently selected set, keeping fillers spread across the domain.
+            if selected:
+                gap = np.min(
+                    np.abs(
+                        sensor_radii[np.asarray(selected, dtype=np.int64)][None, :]
+                        - sensor_radii[remaining][:, None]
+                    ),
+                    axis=1,
+                )
+            else:
+                gap = np.zeros(remaining.size, dtype=np.float64)
+            position = min(
+                range(remaining.size),
+                key=lambda index: (
+                    -int(new_coverage[index]),
+                    -float(gap[index]),
+                    int(remaining[index]),
+                ),
+            )
+            chosen = int(remaining[position])
+            selected.append(chosen)
+            uncovered &= ~presence[chosen]
+        out[budget_key(fraction)] = np.asarray(
+            sorted(selected), dtype=np.int64
+        )
+    # The final set must contain every declared fixed sensor.
+    if out and out[budget_key(1.0)].size != total:
+        raise ExperimentError("the 100% sensor tier is not complete")
+    return out
+
+
+def _fixed_sensor_layout(
+    case: CaseData,
+    candidate_rows: np.ndarray,
+    settings: SplitSettings,
+) -> dict[str, Any]:
+    """Assign training observations to fixed physical-radius sensors.
+
+    The sensor centres come from the union of training-only air supports.  A
+    deterministic 1-D interval-stabbing step guarantees that the 100% sensor
+    set covers every training frame; the remaining sensors are spread through
+    the largest radial gaps.  A sensor is observed at another time only if its
+    fixed physical radius lies inside that frame's observed air support; then
+    the nearest valid cell is used.  Missing support is never replaced by a
+    moving normalized coordinate or an arbitrary cell.
+    """
+    store = case.observations
+    candidate_rows = np.asarray(candidate_rows, dtype=np.int64)
+    if candidate_rows.size == 0:
+        raise ExperimentError("cannot select fixed sensors from an empty pool")
+    total = int(settings.sensor_count)
+    obs_frame = np.asarray(store.frame_index, dtype=np.int64)
+    obs_radius = np.asarray(store.radius, dtype=np.float64)
+    frames = np.unique(obs_frame[candidate_rows])
+    all_radii = np.unique(obs_radius[candidate_rows])
+    if all_radii.size < total:
+        raise ExperimentError(
+            f"only {all_radii.size} unique physical radii are available; "
+            f"{total} fixed sensors were requested"
+        )
+    intervals: list[tuple[float, float]] = []
+    for frame in frames:
+        radius = obs_radius[
+            candidate_rows[obs_frame[candidate_rows] == int(frame)]
+        ]
+        intervals.append((float(np.min(radius)), float(np.max(radius))))
+    # Minimum interval-stabbing cover of all training-frame air supports.
+    # Choosing an interval's high endpoint places the sensor inside that frame
+    # and tends to cover subsequent overlapping intervals as well.
+    cover: list[float] = []
+    for lo, hi in sorted(intervals, key=lambda pair: (pair[1], pair[0])):
+        if any(lo <= point <= hi for point in cover):
+            continue
+        cover.append(hi)
+    cover = sorted(set(cover))
+    if len(cover) > total:
+        raise ExperimentError(
+            f"the training-frame supports require {len(cover)} physical "
+            f"sensors to cover every time, exceeding sensor_count={total}"
+        )
+    selected = list(cover)
+    # Fill remaining slots by repeatedly bisecting the largest radial gap.
+    # This keeps the 100 gauges distributed over the full time-support envelope
+    # instead of stacking every filler at its inner edge.
+    while len(selected) < total:
+        ordered = np.asarray(sorted(selected), dtype=np.float64)
+        gaps = np.diff(ordered)
+        if gaps.size == 0:
+            midpoint = 0.5 * (float(all_radii[0]) + float(all_radii[-1]))
+        else:
+            index = int(np.argmax(gaps))
+            midpoint = 0.5 * (ordered[index] + ordered[index + 1])
+        nearest = float(all_radii[int(np.argmin(np.abs(all_radii - midpoint)))])
+        if any(math.isclose(
+            nearest, existing, rel_tol=0.0, abs_tol=1.0e-12
+        ) for existing in selected):
+            # The observed-radii set can contain a midpoint candidate already
+            # selected; move to the nearest unused physical radius.
+            candidates = all_radii[np.argsort(np.abs(all_radii - midpoint))]
+            nearest = float(next(
+                value for value in candidates
+                if not any(math.isclose(
+                    float(value), existing, rel_tol=0.0, abs_tol=1.0e-12
+                ) for existing in selected)
+            ))
+        selected.append(nearest)
+    if len(selected) < total:
+        raise ExperimentError(
+            "could not construct distinct fixed sensors over the training support"
+        )
+    sensor_radii = np.asarray(sorted(selected[:total]), dtype=np.float64)
+    if (
+        np.unique(sensor_radii).size != total
+        or np.any(np.diff(sensor_radii) <= 0.0)
+    ):
+        raise ExperimentError("fixed sensor radii are not unique and increasing")
+
+    frame_rows: dict[int, np.ndarray] = {}
+    frame_sensor_ids: dict[int, np.ndarray] = {}
+    for frame in frames:
+        rows = candidate_rows[obs_frame[candidate_rows] == int(frame)]
+        if rows.size == 0:
+            continue
+        radius = obs_radius[rows]
+        lo = float(np.min(radius))
+        hi = float(np.max(radius))
+        possible = np.flatnonzero(
+            (sensor_radii >= lo - _tolerance(lo))
+            & (sensor_radii <= hi + _tolerance(hi))
+        )
+        if possible.size == 0:
+            continue
+        delta = np.abs(radius[:, None] - sensor_radii[possible][None, :])
+        used_rows: set[int] = set()
+        chosen_rows: list[int] = []
+        chosen_sensors: list[int] = []
+        # Greedy nearest assignment with one cache row per physical sensor.
+        # The number of local rows is normally far larger than the sensor
+        # count, so duplicates are rare and only the duplicate case sorts.
+        for local_sensor, sensor_id in enumerate(possible):
+            column = delta[:, local_sensor]
+            row_position = int(np.argmin(column))
+            if row_position in used_rows:
+                order = np.argsort(column)
+                unused = [
+                    int(position) for position in order
+                    if int(position) not in used_rows
+                ]
+                if not unused:
+                    continue
+                row_position = unused[0]
+            if row_position in used_rows:
+                continue
+            used_rows.add(row_position)
+            chosen_rows.append(int(rows[row_position]))
+            chosen_sensors.append(int(sensor_id))
+        if chosen_rows:
+            order = np.argsort(np.asarray(chosen_sensors, dtype=np.int64))
+            frame_rows[int(frame)] = np.asarray(chosen_rows, dtype=np.int64)[order]
+            frame_sensor_ids[int(frame)] = np.asarray(
+                chosen_sensors, dtype=np.int64
+            )[order]
+
+    subset_ids = _nested_sensor_subsets(
+        frame_sensor_ids, sensor_radii, settings
+    )
+    budgets: dict[str, dict[str, Any]] = {}
+    for fraction in settings.budgets:
+        key = budget_key(fraction)
+        ranks = np.asarray(subset_ids[key], dtype=np.int64)
+        selected = set(int(value) for value in ranks)
+        rows_parts: list[np.ndarray] = []
+        sensor_parts: list[np.ndarray] = []
+        present_frames = 0
+        for frame in frames:
+            values = frame_rows.get(int(frame))
+            ids = frame_sensor_ids.get(int(frame))
+            if values is None or ids is None:
+                continue
+            keep = np.isin(ids, ranks)
+            if not np.any(keep):
+                continue
+            present_frames += 1
+            rows_parts.append(values[keep])
+            sensor_parts.append(ids[keep])
+        budgets[key] = {
+            "sensor_ids": ranks.astype(np.int64),
+            "sensor_count": int(ranks.size),
+            "sensor_radii_m": sensor_radii[ranks].astype(np.float64),
+            "rows": (
+                np.concatenate(rows_parts).astype(np.int64)
+                if rows_parts else np.zeros(0, dtype=np.int64)
+            ),
+            "row_sensor_ids": (
+                np.concatenate(sensor_parts).astype(np.int64)
+                if sensor_parts else np.zeros(0, dtype=np.int64)
+            ),
+            "present_frames": int(present_frames),
+            "selected_rank_count": len(selected),
+        }
+        if math.isclose(float(fraction), 1.0) and present_frames != frames.size:
+            raise ExperimentError(
+                "the 100% fixed-sensor set does not cover every training frame "
+                f"({present_frames}/{frames.size})"
+            )
+    return {
+        "source_frame_count": int(frames.size),
+        "sensor_radii_m": sensor_radii.astype(np.float64),
+        "frame_rows": frame_rows,
+        "frame_sensor_ids": frame_sensor_ids,
+        "budgets": budgets,
+    }
+
+
 def build_label_pools(
     case: CaseData,
     frame_split: np.ndarray,
@@ -691,6 +1026,7 @@ def build_label_pools(
     if obs_frame.size and (obs_frame.min() < 0 or obs_frame.max() >= n_frames):
         raise ExperimentError("observation frame indices are out of range")
     obs_time = np.asarray(store.time, dtype=np.float64)
+    obs_radius = np.asarray(store.radius, dtype=np.float64)
     t0 = float(case.t0)
     t_end = float(case.t_end)
     tol = _tolerance(t0)
@@ -709,21 +1045,35 @@ def build_label_pools(
     def split_rows(name: str) -> np.ndarray:
         return np.flatnonzero(valid_any & frame_mask(name) & ~initial & in_range)
 
+    layout = _fixed_sensor_layout(case, candidate, settings)
+    gap_radius_range_m: tuple[float, float] | None = None
+    in_gap_all: np.ndarray | None = None
     validation_rows_raw = split_rows("validation")
     validation_rows_in_gap = np.zeros(0, dtype=np.int64)
-    tau_all: np.ndarray | None = None
-    in_gap_all: np.ndarray | None = None
-    if settings.gap_tau_range is not None:
-        # The gap is a fixed physical-time interval.  Its air labels must be
-        # absent from BOTH training and validation: otherwise best.pt would be
-        # selected while looking at the very observations the gap experiment
-        # is supposed to reconstruct.  Contact labels remain available.
-        tau_all = (
-            (obs_time - t0) / (t_end - t0)
-            if t_end > t0 else np.full(n_obs, np.nan)
+    if (
+        settings.gap_radius_range_m is not None
+        or settings.gap_radius_quantile_range is not None
+    ):
+        # The gap is a continuous interval of fixed physical radius.  Its air
+        # labels are absent from both training and model-selection validation;
+        # contact labels and the given shock trajectory remain available.
+        if settings.gap_radius_range_m is not None:
+            lo, hi = settings.gap_radius_range_m
+        else:
+            quantiles = settings.gap_radius_quantile_range
+            if quantiles is None:
+                raise ExperimentError("spatial gap bounds are not configured")
+            bounds = np.quantile(
+                layout["sensor_radii_m"], np.asarray(quantiles, dtype=np.float64)
+            )
+            lo, hi = float(bounds[0]), float(bounds[1])
+        if not (math.isfinite(lo) and math.isfinite(hi) and lo < hi):
+            raise ExperimentError("resolved spatial gap bounds are invalid")
+        gap_radius_range_m = (lo, hi)
+        in_gap_all = (
+            (obs_radius >= lo - _tolerance(lo))
+            & (obs_radius <= hi + _tolerance(hi))
         )
-        lo, hi = settings.gap_tau_range
-        in_gap_all = (tau_all >= lo) & (tau_all <= hi)
         validation_rows_in_gap = validation_rows_raw[
             in_gap_all[validation_rows_raw]
         ]
@@ -738,46 +1088,26 @@ def build_label_pools(
     else:
         validation_rows = validation_rows_raw
     test_rows = split_rows("test")
-
-    # Budget selection: one seeded permutation of candidate observation rows
-    # per training frame; every budget takes a prefix, so S_1% ⊆ S_10% ⊆ S_100%
-    # by construction and every training frame with labels contributes at every
-    # budget.  The budget counts **observation records**, not field scalars;
-    # per-field valid counts are recorded separately below.
-    frames = np.unique(obs_frame[candidate]) if candidate.size else np.zeros(0, np.int64)
-    by_frame = {
-        int(frame): candidate[obs_frame[candidate] == frame]
-        for frame in frames
-    }
-    rng = np.random.default_rng(int(settings.subset_seed))
     keys = [budget_key(value) for value in settings.budgets]
-    picks: dict[str, list[np.ndarray]] = {key: [] for key in keys}
-    for frame in frames:
-        rows = by_frame[int(frame)]
-        order = rng.permutation(rows)
-        for key, fraction in zip(keys, settings.budgets):
-            if math.isclose(float(fraction), 1.0):
-                take = rows.size
-            else:
-                take = max(1, int(math.floor(
-                    float(fraction) * rows.size + 0.5
-                )))
-                take = min(take, rows.size)
-            picks[key].append(order[:take])
-    budget_rows: dict[str, np.ndarray] = {}
-    for key in keys:
-        parts = picks[key]
-        budget_rows[key] = (
-            np.unique(np.concatenate(parts).astype(np.int64))
-            if parts else np.zeros(0, np.int64)
+    budget_rows = {
+        key: np.asarray(layout["budgets"][key]["rows"], dtype=np.int64)
+        for key in keys
+    }
+    budget_sensor_ids = {
+        key: np.asarray(layout["budgets"][key]["sensor_ids"], dtype=np.int64)
+        for key in keys
+    }
+    budget_row_sensor_ids = {
+        key: np.asarray(
+            layout["budgets"][key]["row_sensor_ids"], dtype=np.int64
         )
-    full_key = budget_key(1.0)
-    if full_key in budget_rows and not np.array_equal(
-        np.sort(budget_rows[full_key]), np.sort(candidate)
-    ):
-        raise ExperimentError(
-            "the 100% budget must equal the complete candidate training pool"
-        )
+        for key in keys
+    }
+    for previous, current in zip(keys, keys[1:]):
+        if not np.all(np.isin(budget_rows[previous], budget_rows[current])):
+            raise ExperimentError(
+                f"sensor budget {previous} is not a row subset of {current}"
+            )
 
     validation_eval = _stratified_eval_rows(
         validation_rows, obs_frame, int(settings.validation_max_points_per_case),
@@ -788,10 +1118,71 @@ def build_label_pools(
             "no fixed validation evaluation point remains after the gap "
             "exclusion; refusing to select a model without held-out air labels"
         )
-    test_eval = _stratified_eval_rows(
-        test_rows, obs_frame, int(settings.test_max_points_per_case),
-        int(settings.test_seed),
-    )
+    gap_test_rows = np.zeros(0, dtype=np.int64)
+    gap_outside_test_rows = np.zeros(0, dtype=np.int64)
+    gap_train_rows = np.zeros(0, dtype=np.int64)
+    gap_removed_train_rows = np.zeros(0, dtype=np.int64)
+    if gap_radius_range_m is None:
+        test_eval = _stratified_eval_rows(
+            test_rows, obs_frame, int(settings.test_max_points_per_case),
+            int(settings.test_seed),
+        )
+    else:
+        if in_gap_all is None:
+            raise ExperimentError("internal spatial gap mask was not constructed")
+        inside_test_rows = np.asarray(
+            test_rows[in_gap_all[test_rows]], dtype=np.int64
+        )
+        outside_test_rows = np.asarray(
+            test_rows[~in_gap_all[test_rows]], dtype=np.int64
+        )
+        if inside_test_rows.size == 0 or outside_test_rows.size == 0:
+            raise ExperimentError(
+                "the fixed spatial gap leaves an empty inside or outside test "
+                "pool; move the gap or check the held-out frames"
+            )
+        requested = int(settings.test_max_points_per_case)
+        target = (
+            min(requested, test_rows.size)
+            if requested > 0 else int(test_rows.size)
+        )
+        if target < 2:
+            raise ExperimentError(
+                "the spatial-gap experiment needs at least two fixed test points"
+            )
+        n_inside = int(math.floor(
+            target * inside_test_rows.size / float(test_rows.size) + 0.5
+        ))
+        n_inside = max(1, min(n_inside, inside_test_rows.size, target - 1))
+        n_outside = target - n_inside
+        n_outside = max(1, min(n_outside, outside_test_rows.size))
+        n_inside = target - n_outside
+        n_inside = max(1, min(n_inside, inside_test_rows.size))
+        gap_test_rows = _stratified_eval_rows(
+            inside_test_rows, obs_frame, n_inside, int(settings.test_seed)
+        )
+        gap_outside_test_rows = _stratified_eval_rows(
+            outside_test_rows, obs_frame, n_outside,
+            int(settings.test_seed) + 1,
+        )
+        test_eval = np.sort(np.concatenate([
+            gap_test_rows, gap_outside_test_rows
+        ]).astype(np.int64))
+        full_key = budget_key(1.0)
+        if full_key not in budget_rows:
+            raise ExperimentError("spatial gap requires a 100% sensor budget")
+        full_rows = budget_rows[full_key]
+        full_inside = in_gap_all[full_rows]
+        gap_removed_train_rows = np.asarray(
+            full_rows[full_inside], dtype=np.int64
+        )
+        gap_train_rows = np.asarray(
+            full_rows[~full_inside], dtype=np.int64
+        )
+        if gap_removed_train_rows.size == 0 or gap_train_rows.size == 0:
+            raise ExperimentError(
+                "the requested fixed-radius gap removes no sensor or every sensor"
+            )
 
     contact_valid = np.asarray(case.contact.valid, bool)
     contact_times = np.asarray(case.contact.times, dtype=np.float64)
@@ -839,17 +1230,23 @@ def build_label_pools(
     }
     for key in keys:
         out[f"air_budget_rows::{key}"] = budget_rows[key]
-    if settings.gap_tau_range is not None:
-        if tau_all is None or in_gap_all is None:
-            raise ExperimentError("internal gap mask was not constructed")
-        gap_rows = candidate[in_gap_all[candidate]]
-        outside = candidate[~in_gap_all[candidate]]
-        if gap_rows.size == 0:
-            raise ExperimentError("the requested gap removes no air training labels")
-        if outside.size == 0:
-            raise ExperimentError("the requested gap removes every air training label")
-        out["gap_test_rows"] = gap_rows.astype(np.int64)
-        out["gap_train_rows"] = outside.astype(np.int64)
+        out[f"air_budget_sensor_ids::{key}"] = budget_sensor_ids[key]
+        out[f"air_budget_row_sensor_ids::{key}"] = budget_row_sensor_ids[key]
+        out[f"air_budget_sensor_radii_m::{key}"] = np.asarray(
+            layout["budgets"][key]["sensor_radii_m"], dtype=np.float64
+        )
+    out["air_sensor_radii_m"] = np.asarray(
+        layout["sensor_radii_m"], dtype=np.float64
+    )
+    out["air_sensor_source_frame_count"] = np.asarray(
+        [int(layout["source_frame_count"])], dtype=np.int64
+    )
+    if gap_radius_range_m is not None:
+        out["gap_radius_range_m"] = np.asarray(gap_radius_range_m, dtype=np.float64)
+        out["gap_test_rows"] = gap_test_rows
+        out["gap_outside_test_rows"] = gap_outside_test_rows
+        out["gap_train_rows"] = gap_train_rows
+        out["gap_removed_train_rows"] = gap_removed_train_rows
     return out
 
 
@@ -1073,6 +1470,14 @@ def build_manifest(
                     pools["air_validation_eval_rows"].size
                 ),
                 "air_test_eval_rows": int(pools["air_test_eval_rows"].size),
+                "air_sensor_count": int(pools["air_sensor_radii_m"].size),
+                "air_sensor_source_frame_count": int(
+                    pools["air_sensor_source_frame_count"][0]
+                ),
+                "air_sensor_radius_range_m": [
+                    float(np.min(pools["air_sensor_radii_m"])),
+                    float(np.max(pools["air_sensor_radii_m"])),
+                ],
                 "contact_valid": int(np.count_nonzero(case.contact.valid)),
                 "contact_usable": int(pools["contact_usable"].size),
                 "contact_train": int(pools["contact_train"].size),
@@ -1111,8 +1516,8 @@ def build_manifest(
                 },
                 "normalisation": {
                     "source": (
-                        "fixed precursor physical scales (rho_a_sep, u_a_sep, "
-                        "p_a_sep, R_sep); never fitted on validation/test labels"
+                        "Physical reference scales for residuals and reporting. "
+                        "Network scaling is recorded separately for each training pool."
                     ),
                     "scales": case.scale_dict(),
                 },
@@ -1140,9 +1545,20 @@ def build_manifest(
         }
         for key in [budget_key(value) for value in settings.budgets]:
             rows = pools[f"air_budget_rows::{key}"]
+            sensor_ids = pools[f"air_budget_sensor_ids::{key}"]
+            sensor_radii = pools[f"air_budget_sensor_radii_m::{key}"]
             entry["labels"]["air_budget"][key] = {
+                "sensor_count": int(sensor_radii.size),
+                "sensor_ids": sensor_ids.astype(np.int64).tolist(),
+                "sensor_radius_range_m": [
+                    float(np.min(sensor_radii)),
+                    float(np.max(sensor_radii)),
+                ],
                 "rows": int(rows.size),
                 "frames": _unique_frames(store, rows),
+                "present_frames": int(
+                    np.unique(store.frame_index[rows]).size
+                ) if rows.size else 0,
                 "valid": _field_counts(store, rows),
                 "time_range_model_s": (
                     None if rows.size == 0 else [
@@ -1151,15 +1567,30 @@ def build_manifest(
                     ]
                 ),
             }
-        if settings.gap_tau_range is not None:
+        if (
+            settings.gap_radius_range_m is not None
+            or settings.gap_radius_quantile_range is not None
+        ):
             gap_rows = pools["gap_test_rows"]
+            gap_outside_rows = pools["gap_outside_test_rows"]
+            gap_train_rows = pools["gap_train_rows"]
+            removed_train_rows = pools["gap_removed_train_rows"]
             gap_frames = np.unique(store.frame_index[gap_rows])
             raw_times = (
                 np.asarray(case.raw_times_s, dtype=np.float64)
                 if case.raw_times_s is not None else None
             )
+            radius_range = [float(value) for value in pools["gap_radius_range_m"]]
             entry["labels"]["gap"] = {
-                "tau_range": list(settings.gap_tau_range),
+                "radius_quantile_range": list(
+                    settings.gap_radius_quantile_range
+                ) if settings.gap_radius_quantile_range is not None else None,
+                "configured_radius_range_m": (
+                    None if settings.gap_radius_range_m is None
+                    else list(settings.gap_radius_range_m)
+                ),
+                "radius_range_m": radius_range,
+                "radius_width_m": float(radius_range[1] - radius_range[0]),
                 "model_time_range_s": [
                     float(np.min(store.time[gap_rows])),
                     float(np.max(store.time[gap_rows])),
@@ -1173,7 +1604,18 @@ def build_manifest(
                 "removed_rows": int(gap_rows.size),
                 "removed_frames": int(gap_frames.size),
                 "removed_valid": _field_counts(store, gap_rows),
-                "train_rows_outside_gap": int(pools["gap_train_rows"].size),
+                "removed_training_rows": int(removed_train_rows.size),
+                "removed_training_sensors": int(
+                    np.unique(pools["air_budget_row_sensor_ids::1.00"][
+                        np.isin(
+                            pools["air_budget_rows::1.00"],
+                            removed_train_rows,
+                        )
+                    ]).size
+                ),
+                "train_rows_outside_gap": int(gap_train_rows.size),
+                "outside_test_rows": int(gap_outside_rows.size),
+                "test_rows_evaluated": int(gap_rows.size + gap_outside_rows.size),
                 "validation_rows_excluded": int(
                     pools["air_validation_rows_in_gap"].size
                 ),
@@ -1181,9 +1623,11 @@ def build_manifest(
                     pools["air_validation_rows"].size
                 ),
                 "note": (
-                    "air-field observations are removed inside the tau interval "
-                    "from BOTH the training pool and the model-selection "
-                    "validation rows; validation is taken outside the gap.  The "
+                    "air-field sensors are removed inside one fixed continuous "
+                    "physical-radius interval at every observation time.  The "
+                    "same physical interval is excluded from training and from "
+                    "model-selection validation; fixed held-out test rows are "
+                    "partitioned into inside-gap and outside-gap reports.  The "
                     "shock trajectory, contact labels, initial and boundary "
                     "conditions remain.  This is continuous missing-observation "
                     "reconstruction, not blind extrapolation."
@@ -1345,6 +1789,28 @@ def check_manifest(
                 key: manifest.case_array(case_id, f"air_budget_rows::{key}")
                 for key in entry.get("labels", {}).get("air_budget", {})
             }
+            budget_sensors = {
+                key: manifest.case_array(
+                    case_id, f"air_budget_sensor_ids::{key}"
+                )
+                for key in entry.get("labels", {}).get("air_budget", {})
+            }
+            budget_radii = {
+                key: manifest.case_array(
+                    case_id, f"air_budget_sensor_radii_m::{key}"
+                )
+                for key in entry.get("labels", {}).get("air_budget", {})
+            }
+            budget_row_sensors = {
+                key: manifest.case_array(
+                    case_id, f"air_budget_row_sensor_ids::{key}"
+                )
+                for key in entry.get("labels", {}).get("air_budget", {})
+            }
+            sensor_radii = manifest.case_array(case_id, "air_sensor_radii_m")
+            sensor_source_frames = manifest.case_array(
+                case_id, "air_sensor_source_frame_count"
+            )
             contact_usable = manifest.case_array(case_id, "contact_usable")
             contact_train = manifest.case_array(case_id, "contact_train")
             contact_validation = manifest.case_array(case_id, "contact_validation")
@@ -1408,17 +1874,84 @@ def check_manifest(
                     )
         except ExperimentError as error:
             row["problems"].append(str(error))
+        labels = entry.get("labels", {})
         keys = sorted(budgets)
+        if sensor_radii.size != int(
+            labels.get("air_sensor_count", sensor_radii.size)
+        ):
+            row["problems"].append(
+                "fixed-sensor array count does not match metadata"
+            )
+        if (
+            sensor_radii.size == 0
+            or np.any(~np.isfinite(sensor_radii))
+            or np.any(np.diff(sensor_radii) <= 0.0)
+        ):
+            row["problems"].append(
+                "fixed sensor radii must be finite and strictly increasing"
+            )
+        if sensor_source_frames.size != 1:
+            row["problems"].append(
+                "fixed sensor source-frame count must be a one-element array"
+            )
+        elif int(sensor_source_frames[0]) != int(labels.get(
+            "air_candidate_frames", -1
+        )):
+            row["problems"].append(
+                "fixed sensor source-frame count does not match candidate frames"
+            )
         for previous, current_key in zip(keys, keys[1:]):
             if not np.all(np.isin(budgets[previous], budgets[current_key])):
                 row["problems"].append(
                     f"budget {previous} is not a subset of {current_key}"
                 )
+            if not np.all(np.isin(
+                budget_sensors[previous], budget_sensors[current_key]
+            )):
+                row["problems"].append(
+                    f"sensor budget {previous} is not a subset of {current_key}"
+                )
         if keys:
             full = budgets[keys[-1]]
-            if not np.array_equal(np.sort(full), np.sort(candidate)):
+            if not np.all(np.isin(full, candidate)):
                 row["problems"].append(
-                    "the largest budget is not the complete candidate training pool"
+                    "fixed-sensor training rows are not inside the candidate pool"
+                )
+        for key in keys:
+            ids = budget_sensors[key]
+            radii = budget_radii[key]
+            if ids.size != radii.size:
+                row["problems"].append(
+                    f"air_budget[{key}] sensor id/radius lengths differ"
+                )
+                continue
+            if ids.size and (
+                ids.min() < 0 or ids.max() >= sensor_radii.size
+                or not np.array_equal(radii, sensor_radii[ids])
+            ):
+                row["problems"].append(
+                    f"air_budget[{key}] sensors do not reference the fixed layout"
+                )
+            expected_sensor_count = sensor_count_for_fraction(
+                float(key), sensor_radii.size
+            )
+            if ids.size != expected_sensor_count:
+                row["problems"].append(
+                    f"air_budget[{key}] has {ids.size} sensors, expected "
+                    f"{expected_sensor_count}"
+                )
+            if np.unique(budgets[key]).size != budgets[key].size:
+                row["problems"].append(
+                    f"air_budget[{key}] repeats a cache row"
+                )
+            row_sensor_ids = budget_row_sensors[key]
+            if row_sensor_ids.size != budgets[key].size:
+                row["problems"].append(
+                    f"air_budget[{key}] row/sensor-id lengths differ"
+                )
+            elif not np.all(np.isin(row_sensor_ids, ids)):
+                row["problems"].append(
+                    f"air_budget[{key}] rows reference an unselected sensor"
                 )
         sets = {
             "train": candidate,
@@ -1434,7 +1967,6 @@ def check_manifest(
                     row["problems"].append(
                         f"{left}/{right} air rows overlap: {overlap.size}"
                     )
-        labels = entry.get("labels", {})
         if np.intersect1d(common, candidate).size:
             row["problems"].append("common initial rows overlap the candidate pool")
         if np.intersect1d(common, np.concatenate([val_rows, test_rows])).size:
@@ -1451,28 +1983,28 @@ def check_manifest(
             row["problems"].append(
                 "gap-excluded validation rows overlap the retained validation rows"
             )
-        tau_range = labels.get("gap", {}).get("tau_range")
-        if tau_range is not None:
-            lo, hi = float(tau_range[0]), float(tau_range[1])
-            obs_time = np.asarray(case.observations.time, dtype=np.float64)
-            tau_all = (
-                (obs_time - float(case.t0))
-                / (float(case.t_end) - float(case.t0))
+        radius_range = labels.get("gap", {}).get("radius_range_m")
+        if radius_range is not None:
+            lo, hi = float(radius_range[0]), float(radius_range[1])
+            obs_radius = np.asarray(case.observations.radius, dtype=np.float64)
+            in_gap_all = (
+                (obs_radius >= lo - _tolerance(lo))
+                & (obs_radius <= hi + _tolerance(hi))
             )
             if val_rows_in_gap.size and (
-                float(tau_all[val_rows_in_gap].min()) < lo - 1.0e-12
-                or float(tau_all[val_rows_in_gap].max()) > hi + 1.0e-12
+                float(obs_radius[val_rows_in_gap].min()) < lo - _tolerance(lo)
+                or float(obs_radius[val_rows_in_gap].max()) > hi + _tolerance(hi)
             ):
                 row["problems"].append(
-                    "gap-excluded validation rows are outside the tau interval"
+                    "gap-excluded validation rows are outside the radius interval"
                 )
             for name, values in (
                 ("validation rows", val_rows),
                 ("validation eval rows", val_eval),
             ):
                 if values.size and np.any(
-                    (tau_all[values] >= lo - 1.0e-12)
-                    & (tau_all[values] <= hi + 1.0e-12)
+                    (obs_radius[values] >= lo - _tolerance(lo))
+                    & (obs_radius[values] <= hi + _tolerance(hi))
                 ):
                     row["problems"].append(
                         f"{name} still contain air labels inside the gap"
@@ -1500,7 +2032,6 @@ def check_manifest(
                     row["problems"].append(
                         f"{left}/{right} contact frames overlap"
                     )
-        labels = entry.get("labels", {})
         expected_counts = {
             "air_candidate_train_rows": candidate.size,
             "air_common_initial_rows": common.size,
@@ -1510,6 +2041,7 @@ def check_manifest(
             "air_test_rows": test_rows.size,
             "air_validation_eval_rows": val_eval.size,
             "air_test_eval_rows": test_eval.size,
+            "air_sensor_count": sensor_radii.size,
             "contact_usable": contact_usable.size,
             "contact_train": contact_train.size,
             "contact_validation": contact_validation.size,
@@ -1522,43 +2054,95 @@ def check_manifest(
                     f"{name}: metadata {labels.get(name)!r}, array {int(value)}"
                 )
         for key, values in budgets.items():
-            recorded_count = (
-                labels.get("air_budget", {}).get(key, {}).get("rows")
-            )
+            budget_meta = labels.get("air_budget", {}).get(key, {})
+            recorded_count = budget_meta.get("rows")
             if recorded_count != int(values.size):
                 row["problems"].append(
                     f"air_budget[{key}] rows: metadata {recorded_count!r}, "
                     f"array {int(values.size)}"
                 )
-        if f"{case_id}::gap_test_rows" in manifest.arrays:
-            gap_rows = manifest.case_array(case_id, "gap_test_rows")
-            gap_train = manifest.case_array(case_id, "gap_train_rows")
-            if not np.array_equal(
-                np.sort(np.concatenate([gap_rows, gap_train])),
-                np.sort(candidate),
+            if budget_meta.get("sensor_count") != int(
+                budget_sensors[key].size
             ):
                 row["problems"].append(
-                    "gap-test and outside-gap rows do not partition the "
-                    "candidate training pool"
+                    f"air_budget[{key}] sensor count metadata mismatch"
                 )
-            if np.intersect1d(gap_rows, gap_train).size:
+        if f"{case_id}::gap_test_rows" in manifest.arrays:
+            gap_rows = manifest.case_array(case_id, "gap_test_rows")
+            gap_outside_test = manifest.case_array(
+                case_id, "gap_outside_test_rows"
+            )
+            gap_train = manifest.case_array(case_id, "gap_train_rows")
+            gap_removed_train = manifest.case_array(
+                case_id, "gap_removed_train_rows"
+            )
+            if not np.array_equal(
+                np.sort(np.concatenate([gap_rows, gap_outside_test])),
+                np.sort(test_eval),
+            ):
                 row["problems"].append(
-                    "gap-test rows overlap the outside-gap training rows"
+                    "inside-gap and outside-gap rows do not partition the fixed "
+                    "test evaluation set"
                 )
-            tau_range = labels.get("gap", {}).get("tau_range")
-            if tau_range is not None and gap_rows.size:
-                tau = (
-                    (np.asarray(case.observations.time)[gap_rows] - float(case.t0))
-                    / (float(case.t_end) - float(case.t0))
+            if np.intersect1d(gap_rows, gap_outside_test).size:
+                row["problems"].append(
+                    "inside-gap test rows overlap outside-gap test rows"
                 )
-                lo, hi = float(tau_range[0]), float(tau_range[1])
-                if float(tau.min()) < lo - 1.0e-12 or float(tau.max()) > hi + 1.0e-12:
+            full_key = budget_key(1.0)
+            if full_key not in budgets:
+                row["problems"].append(
+                    "spatial gap manifest has no 100% sensor budget"
+                )
+            else:
+                if not np.array_equal(
+                    np.sort(np.concatenate([gap_train, gap_removed_train])),
+                    np.sort(budgets[full_key]),
+                ):
                     row["problems"].append(
-                        "gap-test rows fall outside the declared tau interval"
+                        "retained and removed spatial-gap rows do not partition "
+                        "the 100% sensor training pool"
                     )
-                if labels.get("gap", {}).get("removed_rows") != int(gap_rows.size):
+                if np.intersect1d(gap_train, gap_removed_train).size:
                     row["problems"].append(
-                        "gap removed_rows metadata does not match the array"
+                        "removed spatial-gap rows overlap retained training rows"
+                    )
+            radius_range = labels.get("gap", {}).get("radius_range_m")
+            if radius_range is not None:
+                lo, hi = float(radius_range[0]), float(radius_range[1])
+                obs_radius = np.asarray(case.observations.radius, dtype=np.float64)
+                in_gap = (
+                    (obs_radius >= lo - _tolerance(lo))
+                    & (obs_radius <= hi + _tolerance(hi))
+                )
+                if gap_rows.size and not np.all(in_gap[gap_rows]):
+                    row["problems"].append(
+                        "inside-gap test rows fall outside the fixed radius interval"
+                    )
+                if gap_outside_test.size and np.any(in_gap[gap_outside_test]):
+                    row["problems"].append(
+                        "outside-gap test rows contain labels inside the gap"
+                    )
+                if gap_removed_train.size and not np.all(
+                    in_gap[gap_removed_train]
+                ):
+                    row["problems"].append(
+                        "removed training rows fall outside the fixed radius interval"
+                    )
+                if gap_train.size and np.any(in_gap[gap_train]):
+                    row["problems"].append(
+                        "retained training rows still contain sensors inside the gap"
+                    )
+                if labels.get("gap", {}).get("removed_rows") != int(
+                    gap_rows.size
+                ):
+                    row["problems"].append(
+                        "gap removed_rows metadata does not match the test array"
+                    )
+                if labels.get("gap", {}).get(
+                    "removed_training_rows"
+                ) != int(gap_removed_train.size):
+                    row["problems"].append(
+                        "gap removed_training_rows metadata mismatch"
                     )
         elif labels.get("gap"):
             row["problems"].append(
@@ -1705,7 +2289,8 @@ def fixed_batch_for_split(
             )
         rows = manifest.case_array(case.case_id, "gap_test_rows")
         # The gap experiment evaluates the missing AIR observations only.
-        # Contact labels inside the gap remain training inputs by design.
+        # These rows come from held-out test frames inside the fixed physical
+        # radius interval; contact labels remain training inputs by design.
         contact = np.zeros(0, dtype=np.int64)
     else:
         raise ExperimentError(
@@ -1950,10 +2535,15 @@ def build_identity(
         "budget_fraction": float(budget),
         "budget_key": budget_key(budget),
         "gap": bool(gap),
-        "gap_tau_range": (
-            None if settings.gap_tau_range is None
-            else list(settings.gap_tau_range)
+        "gap_radius_range_m": (
+            None if settings.gap_radius_range_m is None
+            else list(settings.gap_radius_range_m)
         ),
+        "gap_radius_quantile_range": (
+            None if settings.gap_radius_quantile_range is None
+            else list(settings.gap_radius_quantile_range)
+        ),
+        "sensor_count": int(settings.sensor_count),
         "split_seed": settings.split_seed,
         "subset_seed": settings.subset_seed,
         "validation_seed": settings.validation_seed,
@@ -1966,11 +2556,20 @@ def build_identity(
         "training_signature": dict(signature),
         "term_plan": dict(term_plan),
         "initial_parameter_sha256": initial_parameter_sha256,
-        "normalisation": "fixed precursor physical scales; not fitted on held-out labels",
+        "normalisation": {
+            "time_input": signature.get("time_input", {}).get("mode", "legacy"),
+            "air_fields": signature.get("networks", {}).get("air", {}).get(
+                "describe", {}
+            ).get("field_normalization", "physical"),
+            "contact_interval": signature.get("train_config", {}).get("contact_normalization"),
+            "contact_ic": signature.get("train_config", {}).get("contact_ic_normalization"),
+            "statistics_source": "training subset only for zscore",
+        },
         "ratio_note": (
-            "air_budget_fraction refers only to the air-field training labels; "
-            "contact labels, the given shock trajectory and boundary data are "
-            "common across budgets"
+            "air_budget_fraction is a fraction of the 100 fixed physical-radius "
+            "sensors, not a fraction of cache rows or all observation times. "
+            "Contact labels, the given shock trajectory, initial/boundary data "
+            "and training times are common across sensor budgets"
         ),
         **dict(extra or {}),
     }
@@ -2006,14 +2605,11 @@ def build_matrix(
     manifest_digest: str,
     settings: SplitSettings,
     modes: Sequence[str],
-    train_seeds: Sequence[int],
+    train_seed: int,
     output_root: Path | str,
     target_loops: int,
     init_seed_offset: int = 0,
     sampling_seed_offset: int = 100000,
-    pilot_modes: Sequence[str] = ("supervised", "full"),
-    pilot_budget: float = 0.10,
-    pilot_seed: int | None = None,
     gap: bool = False,
 ) -> dict[str, Any]:
     from .trainer import EXPERIMENT_MODES
@@ -2023,11 +2619,14 @@ def build_matrix(
     modes = [str(value) for value in modes]
     if not modes or any(value not in EXPERIMENT_MODES for value in modes):
         raise ExperimentError(f"modes must be from {EXPERIMENT_MODES}, got {modes!r}")
-    seeds = [int(value) for value in train_seeds]
-    if not seeds or len(set(seeds)) != len(seeds):
-        raise ExperimentError("train_seeds must be non-empty and unique")
-    if gap and settings.gap_tau_range is None:
-        raise ExperimentError("gap matrix requested without a gap tau range")
+    seed = int(train_seed)
+    if gap and (
+        settings.gap_radius_range_m is None
+        and settings.gap_radius_quantile_range is None
+    ):
+        raise ExperimentError(
+            "gap matrix requested without a spatial radius quantile range"
+        )
     budget_list = (
         (1.0,) if gap else tuple(float(value) for value in settings.budgets)
     )
@@ -2053,53 +2652,30 @@ def build_matrix(
             "manifest_digest": manifest_digest,
         }
 
-    official: list[dict[str, Any]] = []
-    first_batch_modes = [value for value in modes if value in ("supervised", "full")]
-    second_batch_modes = [value for value in modes if value not in ("supervised", "full")]
-    for mode in first_batch_modes:
-        for budget in budget_list:
-            for seed in seeds:
-                official.append(spec(mode, budget, seed))
-    second_batch: list[dict[str, Any]] = []
-    for mode in second_batch_modes:
-        for budget in budget_list:
-            for seed in seeds:
-                second_batch.append(spec(mode, budget, seed))
-    official.extend(second_batch)
-    pilot_seed_value = int(pilot_seed if pilot_seed is not None else seeds[0])
-    pilot = [
-        spec(mode, float(pilot_budget), pilot_seed_value)
-        for mode in pilot_modes
-        if mode in modes
+    official = [
+        spec(mode, budget, seed)
+        for mode in modes
+        for budget in budget_list
     ]
-    if gap:
-        pilot = []
-    expected = len(modes) * len(budget_list) * len(seeds)
+    expected = len(modes) * len(budget_list)
     if len(official) != expected:
         raise ExperimentError("matrix construction produced an inconsistent count")
     return {
-        "schema_version": 1,
+        "schema_version": 2,
         "case_id": case_id,
         "manifest_digest": manifest_digest,
         "settings": settings.as_dict(),
         "modes": modes,
-        "train_seeds": seeds,
         "budgets": [budget_key(value) for value in budget_list],
         "output_root": str(output_root),
-        "pilot": pilot,
         "official": official,
-        "batch_1": official[: len(first_batch_modes) * len(budget_list) * len(seeds)],
-        "batch_2": second_batch,
         "counts": {
             "official": len(official),
-            "batch_1": len(first_batch_modes) * len(budget_list) * len(seeds),
-            "batch_2": len(second_batch),
-            "pilot": len(pilot),
         },
         "note": (
-            "Fixed split and label subsets; only init/training seeds vary across "
-            "the three runs.  Variation across seeds is training variation under "
-            "one fixed split, not independent-case uncertainty.  No setting is "
+            "One run per observation/model combination at a fixed 6600-loop "
+            "budget. The internal random state supports reproducibility and "
+            "resume only; it is not an experimental factor. No setting is "
             "selected by test performance."
         ),
     }
