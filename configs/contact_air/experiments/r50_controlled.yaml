@@ -30,7 +30,7 @@ contact_air:
     sensor_count: 100
     init_seed_offset: 0
     sampling_seed_offset: 100000
-    selection:
+    evaluation:
       score: mean_relative_l2
       chunk_size: 8192
     output_root: outputs/contact_air_experiments

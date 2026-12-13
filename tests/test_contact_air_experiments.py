@@ -24,7 +24,7 @@ from spherical_blast_pinn.contact_air.experiment_eval import (
     _frame_mean_relative_l2,
     evaluate_batch,
     report_coverage_status,
-    selection_from_report,
+    score_from_report,
 )
 from spherical_blast_pinn.contact_air.experiment_trainer import ExperimentTrainer
 from spherical_blast_pinn.contact_air.models import (
@@ -366,12 +366,12 @@ def test_validation_score_uses_only_mean_air_relative_l2():
             "violation_rmse": 999.0,
         },
     }
-    selection = selection_from_report(
+    summary = score_from_report(
         report,
         EvaluationSettings(),
     )
-    assert selection["qualified"] is True
-    assert selection["score"] == pytest.approx(0.2)
+    assert summary["qualified"] is True
+    assert summary["score"] == pytest.approx(0.2)
     with pytest.raises(Exception):
         EvaluationSettings(score="mean_relative_l2_plus_contact_violation")
 
@@ -956,13 +956,13 @@ def test_partial_coverage_is_reported_but_does_not_mask_rl2_score():
     }
     status = report_coverage_status(partial)
     assert status["complete"] is False
-    selection = selection_from_report(
+    summary = score_from_report(
         partial, EvaluationSettings(),
     )
-    assert selection["qualified"] is True
-    assert selection["coverage_complete"] is False
-    assert selection["partial_coverage"] is True
-    assert selection["score"] == pytest.approx(0.2)
+    assert summary["qualified"] is True
+    assert summary["coverage_complete"] is False
+    assert summary["partial_coverage"] is True
+    assert summary["score"] == pytest.approx(0.2)
 
 
 def test_run_health_rejects_fake_completed_runs(tmp_path):

@@ -570,9 +570,8 @@ class AlternatingTrainer:
                 )
         if not train_cases:
             raise TrainingError("the frame split left no training frames")
-        # External validation cases are used only for scoring and best-model
-        # selection.  They are never sampled for training and never share an
-        # id with a training case.
+        # External validation cases are used only for monitoring. They are
+        # never sampled for training or assigned a training case ID.
         validation_cases.extend(external)
         contact_device = next(contact_net.parameters()).device
         air_device = next(air_net.parameters()).device
@@ -1572,7 +1571,7 @@ class AlternatingTrainer:
             "reason": (
                 None if scores else
                 "no validation case has any valid data or contact label; the score "
-                "is not evaluable and must not be used for best-model selection"
+                "is not evaluable"
             ),
             "cases": per_case,
         }

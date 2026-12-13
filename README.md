@@ -259,7 +259,7 @@ src/spherical_blast_pinn/
     trainer.py     联合与交替训练、梯度检查、检查点
     cli.py         precheck/build-cache/train/predict/evaluate
     experiments.py      版本化 split manifest、固定标签池、审计、身份、矩阵
-    experiment_eval.py  固定验证/测试/gap 评价、覆盖率、选模门槛、补充 PDE 诊断
+    experiment_eval.py  固定验证/测试/gap 评价、覆盖率、最终模型评价、补充 PDE 诊断
     experiment_trainer.py  受控模式训练器扩展（复用 AlternatingTrainer）
     experiment_cli.py   受控实验命令，注册在同一个 CLI
     testing.py     小型工程夹具默认值

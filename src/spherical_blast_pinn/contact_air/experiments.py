@@ -1055,7 +1055,7 @@ def build_label_pools(
         or settings.gap_radius_quantile_range is not None
     ):
         # The gap is a continuous interval of fixed physical radius.  Its air
-        # labels are absent from both training and model-selection validation;
+        # labels are absent from both training and validation;
         # contact labels and the given shock trajectory remain available.
         if settings.gap_radius_range_m is not None:
             lo, hi = settings.gap_radius_range_m
@@ -1082,8 +1082,7 @@ def build_label_pools(
         ]
         if validation_rows.size == 0:
             raise ExperimentError(
-                "the gap removes every air validation row; a model cannot be "
-                "selected without using air labels inside the gap"
+                "the gap leaves no air validation rows outside the gap"
             )
     else:
         validation_rows = validation_rows_raw
@@ -1626,7 +1625,7 @@ def build_manifest(
                     "air-field sensors are removed inside one fixed continuous "
                     "physical-radius interval at every observation time.  The "
                     "same physical interval is excluded from training and from "
-                    "model-selection validation; fixed held-out test rows are "
+                    "validation; fixed held-out test rows are "
                     "partitioned into inside-gap and outside-gap reports.  The "
                     "shock trajectory, contact labels, initial and boundary "
                     "conditions remain.  This is continuous missing-observation "

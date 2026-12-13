@@ -43,7 +43,6 @@ from .sampling import CaseBatch
 # Xu's fixed-epoch evaluation while retaining the paper's separate 15% test
 # split as a project-specific extension.
 EVALUATION_PROTOCOL_FINAL = "final_epoch"
-EVALUATION_PROTOCOLS = (EVALUATION_PROTOCOL_FINAL,)
 EVALUATION_RULE_VERSION = "4"
 
 
@@ -56,7 +55,7 @@ class EvaluationSettings:
         if int(self.chunk_size) < 1:
             raise LossError("chunk_size must be at least 1")
         if self.score != "mean_relative_l2":
-            raise LossError(f"unknown selection score {self.score!r}")
+            raise LossError(f"unknown evaluation score {self.score!r}")
 
     @classmethod
     def from_mapping(cls, payload: Mapping[str, Any] | None) -> "EvaluationSettings":
@@ -567,12 +566,12 @@ def evaluate_batch(
             "midpoint truth is constructed.  Predicted R_c uses the model's own "
             "contact network at the label time.  violation_mean/mae are mm-free "
             "normalized values; *_mm fields are millimetres.  coverage is the "
-            "legacy fraction inside the interval; evaluable_coverage is the "
+            "fraction inside the interval; evaluable_coverage is the "
             "fraction with a finite prediction.  below/inside/above partition "
             "the evaluable frames."
         ),
     }
-    report["selection"] = selection_from_report(report, settings)
+    report["field_score"] = score_from_report(report, settings)
     if include_pde:
         report["pde_diagnostic"] = pde_diagnostic(
             case, contact_net, air_net, points=pde_points,
@@ -628,7 +627,7 @@ def report_coverage_status(report: Mapping[str, Any]) -> dict[str, Any]:
     return {"complete": not reasons, "reasons": reasons}
 
 
-def selection_from_report(
+def score_from_report(
     report: Mapping[str, Any], settings: EvaluationSettings,
 ) -> dict[str, Any]:
     gate_reasons: list[str] = []
@@ -675,27 +674,27 @@ def aggregate_reports(
             "cases": [],
         }
     scores = [
-        report.get("selection", {}).get("score") for report in reports
+        report.get("field_score", {}).get("score") for report in reports
     ]
     qualified = all(
-        bool(report.get("selection", {}).get("qualified")) for report in reports
+        bool(report.get("field_score", {}).get("qualified")) for report in reports
     )
     reasons = [
         f"{report.get('case_id')}: {reason}"
         for report in reports
-        for reason in report.get("selection", {}).get("gate_reasons", [])
+        for reason in report.get("field_score", {}).get("gate_reasons", [])
     ]
     available = [float(value) for value in scores if value is not None]
     coverage_complete = all(
         bool(
-            report.get("selection", {}).get("coverage_complete")
+            report.get("field_score", {}).get("coverage_complete")
         )
         for report in reports
     )
     coverage_reasons = [
         f"{report.get('case_id')}: {reason}"
         for report in reports
-        for reason in report.get("selection", {}).get("coverage_reasons", [])
+        for reason in report.get("field_score", {}).get("coverage_reasons", [])
     ]
     aggregate_score = (
         float(np.mean(available)) if qualified and available else None
@@ -713,19 +712,6 @@ def aggregate_reports(
         ),
         "gate": settings.as_dict(),
         "cases": list(reports),
-    }
-    aggregate["selection"] = {
-        "qualified": aggregate["qualified"],
-        "score": aggregate["score"],
-        "raw_score": aggregate["raw_score"],
-        "gate_reasons": list(reasons),
-        "coverage_complete": aggregate["coverage_complete"],
-        "coverage_reasons": coverage_reasons,
-        "partial_coverage": aggregate["partial_coverage"],
-        "note": (
-            "aggregate validation score over fixed validation cases; it is "
-            "monitoring metadata for the single final-model evaluation"
-        ),
     }
     return aggregate
 
@@ -818,7 +804,6 @@ def per_row_payload(report: Mapping[str, Any]) -> dict[str, np.ndarray]:
 
 
 __all__ = [
-    "EVALUATION_PROTOCOLS",
     "EVALUATION_PROTOCOL_FINAL",
     "EVALUATION_RULE_VERSION",
     "EvaluationSettings",
@@ -827,5 +812,5 @@ __all__ = [
     "pde_diagnostic",
     "per_row_payload",
     "report_coverage_status",
-    "selection_from_report",
+    "score_from_report",
 ]
