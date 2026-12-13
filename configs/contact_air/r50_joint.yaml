@@ -115,13 +115,7 @@ contact_air:
     fractions: {train: 0.70, validation: 0.15, test: 0.15}
     budgets: [0.10, 0.50, 1.00]
     modes: [full]
-<<<<<<< HEAD
     sampling_seed_offset: 0
-=======
-    train_seeds: [20261110]
-    sampling_seed_offset: 0
-    pilot: {modes: [full], budget: 1.00, seed: 20261110}
->>>>>>> ff16f22b42da369f5942b142808c19400f118d1d
     validation_max_points_per_case: 8192
     test_max_points_per_case: 16384
   validation:

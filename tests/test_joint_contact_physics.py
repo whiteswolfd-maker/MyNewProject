@@ -266,7 +266,6 @@ def test_r50_frame_split_and_ordinary_train_entry(tmp_path, monkeypatch):
         assert field_stats[key] == pytest.approx({
             "mean": values.mean(), "std": values.std(), "n": values.size, "ddof": 0,
         })
-<<<<<<< HEAD
         np.testing.assert_allclose(
             air.field_stats[i].detach().cpu().numpy(),
             [values.mean(), values.std()],
@@ -287,18 +286,6 @@ def test_r50_frame_split_and_ordinary_train_entry(tmp_path, monkeypatch):
         torch.testing.assert_close(
             derivative, torch.full_like(net_t, 1 / times.std())
         )
-=======
-        np.testing.assert_allclose(air.field_stats[i].numpy(), [values.mean(), values.std()])
-    t = torch.tensor(times, dtype=torch.float64, requires_grad=True)
-    for net in (contact, air):
-        assert net.time_input_mode == "zscore"
-        scaled = net.scaled_time(t, case.time_input)
-        torch.testing.assert_close(scaled, (t - times.mean()) / times.std())
-        assert scaled.mean().item() == pytest.approx(0, abs=1e-12)
-        assert scaled.std(unbiased=False).item() == pytest.approx(1)
-        derivative, = torch.autograd.grad(scaled.sum(), t)
-        torch.testing.assert_close(derivative, torch.full_like(t, 1 / times.std()))
->>>>>>> ff16f22b42da369f5942b142808c19400f118d1d
     metadata = read("run_metadata.json")
     assert metadata["contact_ic_normalization"] == metadata["contact_normalization"] == "charge_radius"
     normalization = metadata["data_accounting"]["normalisation"]
@@ -306,26 +293,15 @@ def test_r50_frame_split_and_ordinary_train_entry(tmp_path, monkeypatch):
     assert normalization["contact_interval"] == normalization["contact_ic"] == "charge_radius"
     assert not metadata["data_accounting"]["air_labels"]["initial_observations_in_pool"]
     assert read("run_status.json")["state"] == "paused"
-<<<<<<< HEAD
     assert not (run / "validation_final_epoch.json").exists()
     assert not (run / "test_final_epoch.json").exists()
     test = ["evaluate-split", "--config", str(path), "--manifest", str(manifest_path),
             "--experiment-dir", str(run), "--split", "test", "--protocol", "final_epoch"]
-=======
-    assert read("validation_report.json")["split"] == "validation"
-    assert not (run / "test_report.json").exists()
-    test = ["evaluate-split", "--config", str(path), "--manifest", str(manifest_path),
-            "--experiment-dir", str(run), "--split", "test", "--protocol", "fixed_budget"]
->>>>>>> ff16f22b42da369f5942b142808c19400f118d1d
     assert cli.main(test) != 0
     assert cli.main(train + ["--resume", str(run / "last.pt")]) == 0
     assert read("run_status.json")["state"] == "completed"
     assert read("run_metadata.json")["manifest_digest"] == manifest.metadata["manifest_digest"]
-<<<<<<< HEAD
     assert not (run / "test_final_epoch.json").exists()
-=======
-    assert not (run / "test_report.json").exists()
->>>>>>> ff16f22b42da369f5942b142808c19400f118d1d
     access = read("label_access.json")
     assert access["visited_unique_air_rows"] == access["visited_budget_rows"]
     assert access["visited_common_initial_rows"] == 0
@@ -333,11 +309,7 @@ def test_r50_frame_split_and_ordinary_train_entry(tmp_path, monkeypatch):
     assert read("run_metadata.json")["term_plan"]["contact_stage"]["interface"] == "not_computed"
     assert cli.main(test) == 0
     assert cli.main(test[:-2]) == 0
-<<<<<<< HEAD
     assert read("test_final_epoch.json")["split"] == "test"
-=======
-    assert read("test_report.json")["split"] == "test"
->>>>>>> ff16f22b42da369f5942b142808c19400f118d1d
     # Refusing a backwards resume must leave the completed run intact.
     protected = ["run_status.json", "run_overrides.json", "last.pt", "train_log.jsonl"]
     before = {name: (run / name).read_bytes() for name in protected}
@@ -409,14 +381,10 @@ def test_field_zscore_decoding_and_data_loss(tmp_path):
     case, batch = trainer._batches()[0]
     air = trainer.air_net
     scales = trainer._scales[case.case_id]
-<<<<<<< HEAD
     zero = torch.zeros(
         (1, 1), dtype=torch.float64,
         device=air.field_stats.device,
     )
-=======
-    zero = torch.zeros((1, 1), dtype=torch.float64)
->>>>>>> ff16f22b42da369f5942b142808c19400f118d1d
     fields = air._decode(zero, zero, zero, scales)
     for i, value in enumerate((fields.density, fields.velocity, fields.pressure)):
         torch.testing.assert_close(value.squeeze(), air.field_stats[i, 0])

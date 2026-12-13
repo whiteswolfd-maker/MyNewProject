@@ -311,22 +311,8 @@ def test_checkpoint_fields_have_distinct_path_and_checks():
         _checkpoint_fields("outputs/example.pt", "not-a-dict")
 
 
-<<<<<<< HEAD
 def test_input_audit():
-=======
-def test_input_audit_and_initial_helpers(tmp_path):
-    from scripts.check_airnet_initial_inputs import _case_record, ZETAS
->>>>>>> ff16f22b42da369f5942b142808c19400f118d1d
     from scripts.check_r0_gate_design import inspect_inputs, ROOT
 
     checks = inspect_inputs(ROOT / "configs/contact_air/r50_joint.yaml")
     assert checks["ok"]
-<<<<<<< HEAD
-=======
-    trainer = _small_trainer(tmp_path)
-    zeta = torch.as_tensor(ZETAS, dtype=torch.float64).reshape(-1, 1)
-    record = _case_record(trainer, trainer.cases[0], zeta)
-    assert max(record["ordinary_minus_functional_frozen_max_abs"].values()) == 0
-    for diff in record["evaluation_minus_direct_rmse"].values():
-        assert diff == pytest.approx(0, abs=1e-12)
->>>>>>> ff16f22b42da369f5942b142808c19400f118d1d

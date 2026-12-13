@@ -7,7 +7,6 @@
 | 用途 | 配置 | 说明 |
 |---|---|---|
 | R50 联合训练 | [r50_joint.yaml](configs/contact_air/r50_joint.yaml) | [模型设计、划分与运行步骤](docs/single_radius_r50_design.md) |
-<<<<<<< HEAD
 | ANN/no-PDE/完整 PINN 对照实验 | [r50_controlled.yaml](configs/contact_air/experiments/r50_controlled.yaml) | [实验矩阵与评价协议](docs/contact_air_experiment_guide.md) |
 
 主配置按时间块划分训练、验证和测试集，目标比例为 70%、15%、15%。普通 `train` 使用全部候选训练标签，结果写入 `outputs/r50_joint_r0_losses`。验证和测试标签不参与统计量拟合或参数更新。
@@ -21,11 +20,6 @@ python -m pip install --upgrade --index-url https://download.pytorch.org/whl/cu1
 ```
 
 实际设备、CUDA 版本和 GPU 名称写入 `run_metadata.json`。
-=======
-| 交替训练对照实验 | [r50_controlled.yaml](configs/contact_air/experiments/r50_controlled.yaml) | [实验矩阵与评价协议](docs/contact_air_experiment_guide.md) |
-
-主配置按时间块划分训练、验证和测试集，目标比例为 70%、15%、15%。普通 `train` 使用全部候选训练标签，结果写入 `outputs/r50_joint_r0_losses`。验证和测试标签不参与统计量拟合或参数更新。
->>>>>>> ff16f22b42da369f5942b142808c19400f118d1d
 
 ## 2. 一维数据入口
 
@@ -246,11 +240,7 @@ python -m pytest -q
 
 接触阈值和激波识别参数由配置指定，尚未通过独立实验确认。
 
-<<<<<<< HEAD
 交替训练的采样计时工具见 [benchmark_sampling.py](scripts/benchmark_sampling.py)。
-=======
-交替训练的独立诊断工具包括 [采样计时](scripts/benchmark_sampling.py)、[接触梯度检查](scripts/diagnose_contact_gradients.py)和[配对分析](scripts/contact_fullcontact_pair.py)。各工具的参数见对应脚本的 `--help`。
->>>>>>> ff16f22b42da369f5942b142808c19400f118d1d
 
 ## 6. 仓库布局
 
@@ -287,11 +277,7 @@ tests/             当前方案测试与端到端流水线
 检查点恢复与不匹配拒绝、删除内部参考数组后的预测、任意半径按 role 隔离，以及
 标准 `.npz → build-cache → train → resume → predict → evaluate` 新进程全链路。
 受控实验另覆盖划分互斥与时间分层的块覆盖、三档预算嵌套与精确
-<<<<<<< HEAD
 数量、固定池外不可抽样、三种模式共享同一内部随机状态、禁用项不构建计算
-=======
-数量、固定池外不可抽样、同种子不同模式初始化/监督批次一致、禁用项不构建计算
->>>>>>> ff16f22b42da369f5942b142808c19400f118d1d
 图、初值/界面不被 PDE 关闭误删、两优化器阶段隔离、训练不调用测试评价、标签
 过滤不缩短求解域、域外/非有限预测显式计数、不匹配检查点拒绝、分段续训与连续
 训练一致、日志/验证不改变训练 RNG、固定物理测点嵌套与时间覆盖、gap 只移除

@@ -574,7 +574,6 @@ class AlternatingTrainer:
         # selection.  They are never sampled for training and never share an
         # id with a training case.
         validation_cases.extend(external)
-<<<<<<< HEAD
         contact_device = next(contact_net.parameters()).device
         air_device = next(air_net.parameters()).device
         if contact_device != air_device:
@@ -586,8 +585,6 @@ class AlternatingTrainer:
         self._zero = torch.zeros(
             (), dtype=next(contact_net.parameters()).dtype, device=self.device
         )
-=======
->>>>>>> ff16f22b42da369f5942b142808c19400f118d1d
         # Both the experiment manifest and any internal holdout have been
         # applied here. Never use the full case or the validation samples.
         self.time_statistics = None
@@ -972,7 +969,6 @@ class AlternatingTrainer:
             )
         else:
             pde = None
-<<<<<<< HEAD
         if plan.contact_ic:
             t0 = torch.full_like(batch.t_pde, float(case.t0))
             r00, rs0, ds0 = self._contact_inputs(case, t0)
@@ -985,17 +981,6 @@ class AlternatingTrainer:
             )
         else:
             ic = None
-=======
-        t0 = torch.full_like(batch.t_pde, float(case.t0))
-        r00, rs0, ds0 = self._contact_inputs(case, t0)
-        c0 = self.contact_net(
-            t0.reshape(-1, 1), r00, rs0, ds0, closure,
-            time_input=case.time_input, create_graph=True,
-        )
-        ic = contact_ic_loss(
-            c0, case, normalization=self.config.contact_ic_normalization,
-        )
->>>>>>> ff16f22b42da369f5942b142808c19400f118d1d
         if plan.interface and batch.t_pde.numel():
             air0 = self.air_net.forward_functional(
                 torch.zeros_like(batch.t_pde).reshape(-1, 1),

@@ -21,54 +21,9 @@
 inherits: ../r50_joint.yaml
 
 contact_air:
-<<<<<<< HEAD
   training:
     # Internal reproducibility state only; this is not an experimental factor.
     seed: 20261212
-=======
-  precursor:
-    material_source: "G:/50-500/50/R50_d3plot_v4.k"
-    material_source_verified: true
-
-  contact_interval:
-    # The current d3plot caches were built with this event-search window.
-    event_search_window_s: 5.0e-5
-
-  cases:
-    - case_id: r50_full
-      role: train
-      charge_radius_m: 0.050
-      cache: outputs/fullframes/cache/r50_full.npz
-      synthetic: false
-      # Optional provenance path; the cache also records its own standard
-      # source path and digest.  This is only used by audit/check-split.
-      standard: outputs/fullframes/standard/r50_full.npz
-
-  networks:
-    time_input: similarity
-
-  training:
-    # Pre-fixed budget and selection schedule.  Do not tune per mode.
-    loops: 4000
-    # Overridden per run by the experiment runner; the identity records the
-    # actual training-sampling seed.
-    seed: 20261211
-    training_mode: alternating
-    contact_data_weight: 1.0
-    contact_normalization: separation_radius
-    contact_loss_shape: quadratic
-    contact_loss_beta: 1.0
-    pressure_data_loss: linear
-
-  validation:
-    # There is no second, late-frame holdout in experiment mode.  Validation
-    # rows come from the fixed split manifest; applying the old tail holdout
-    # would silently change the held-out set.
-    holdout_fraction: 0.0
-    data_points: 0
-    contact_points: 0
-
->>>>>>> ff16f22b42da369f5942b142808c19400f118d1d
   experiments:
     modes: [ann, no_pde, full]
     budgets: [0.10, 0.50, 1.00]

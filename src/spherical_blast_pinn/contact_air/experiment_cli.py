@@ -555,11 +555,7 @@ def train_with_split(args, config, section, specs) -> int:
     return command_run_experiment(argparse.Namespace(
         config=args.config, manifest=str(path), case=specs[0]["case_id"],
         mode=training.get("physics_terms", "full"), budget=1.0, gap=False,
-<<<<<<< HEAD
         output_dir=str(directory),
-=======
-        train_seed=int(training["seed"]), output_dir=str(directory),
->>>>>>> ff16f22b42da369f5942b142808c19400f118d1d
         max_loops=None, resume=bool(args.resume), train_options=args, stop_at=stop,
     ))
 
@@ -793,10 +789,6 @@ def command_run_experiment(args) -> int:
         train_log.flush()
 
     trainer.on_loop = on_loop
-<<<<<<< HEAD
-=======
-    trainer.on_validation = on_validation
->>>>>>> ff16f22b42da369f5942b142808c19400f118d1d
     try:
         result = trainer.train(loops=getattr(args, "stop_at", None))
         validation = result["last_validation"]
@@ -902,11 +894,7 @@ def command_run_experiment(args) -> int:
             effective_weights.update({
                 "air_ic": 1.0 if (term_plan.air_ic and train_config.joint_air_ic_source == "precursor") else None,
                 "air_right": 1.0 if term_plan.right else None,
-<<<<<<< HEAD
                 "air_data": 1.0 if mode == "ann" else "scheduled",
-=======
-                "air_data": 1.0 if mode == "data_only" else "scheduled",
->>>>>>> ff16f22b42da369f5942b142808c19400f118d1d
                 "contact_interface": None,
                 "contact_ic": 1.0 if term_plan.contact_ic and train_config.joint_contact_physics else None,
                 "contact_pde": "scheduled" if term_plan.pde and train_config.joint_contact_physics else None,
@@ -927,15 +915,12 @@ def command_run_experiment(args) -> int:
             "code": code_fingerprint(config.root),
             "mode": mode,
             "mode_description": _MODE_DESCRIPTIONS[mode],
-<<<<<<< HEAD
             "device": str(next(contact_net.parameters()).device),
             "torch_cuda": torch.version.cuda,
             "cuda_device_name": (
                 torch.cuda.get_device_name(next(contact_net.parameters()).device)
                 if next(contact_net.parameters()).device.type == "cuda" else None
             ),
-=======
->>>>>>> ff16f22b42da369f5942b142808c19400f118d1d
             "term_plan": term_plan.as_dict(joint=train_config.joint_pde_paths == "separate"),
             "effective_weights": effective_weights,
             "budget_fraction": budget,
