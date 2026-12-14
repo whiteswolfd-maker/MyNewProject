@@ -117,11 +117,19 @@
   `air_learning_rate`；输出目录的 `run_metadata.json` 同时记录原配置值、
   CLI 覆盖和最终有效值。学习率必须是有限正数；覆盖不得改变网络参数、
   Adam 矩/step、AirNet 学习率、RNG、loop 或数据划分。
+- 正式 R50 的 Adam 学习率可从 `learning_rate=1e-4` 按余弦衰减到
+  `min_learning_rate=1e-5`，衰减轮数为 `lr_decay_loops=6600`；这与
+  `n_schedule` 的损失权重调度是两套独立机制。梯度裁剪在优化器更新前按
+  ContactNet/AirNet 分别执行，正式阈值为 `10.0`，裁剪前后范数写入 loop 日志。
 - loop 日志包含三个归一化空气 PDE 分项（`pde_*_normalised`）；它们只用于
   记录，不得改变损失、采样或梯度，也不得引入随机数调用。
 - 接触区间监督权重 `training.contact_data_weight`（默认 1.0）只乘
   `lambda_data * L_c_data`；初值、界面、空气数据和 PDE 权重不变。历史记录保留
   实际权重。
+- 正式接触区间数据项使用 `contact_normalization=interval_width`、
+  `contact_loss_shape=smooth_l1`、`contact_smooth_l1_delta=1` 和固定
+  `contact_loss_beta=0.1`；零宽区间以当前网格单元宽度为下限。接触初值仍使用
+  `charge_radius`，两者不得混用。
 - 接触标签和空气观测**按帧等权**，不设 theta 单元权重，不读 raw 输出节奏。
   空气先均匀抽帧、再抽帧内一个单元。接触标签在合法帧内无放回抽取，
   必选的首帧计入总预算。损失对选中的标签/观测做普通均值。不得

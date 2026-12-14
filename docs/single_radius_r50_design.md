@@ -469,21 +469,27 @@ L_flow = λ_pde * L_pde_air
 ```text
 L_contact = w_c * L_interval + L_contact_ic + λ_pde * L_pde_contact
 L_contact_ic = ((R_c(t0) - Rc0) / R0)^2
-L_interval = mean_i [
-    (ReLU(low_i - R_c,i)/R0)^2
-  + (ReLU(R_c,i - up_i)/R0)^2
-]
+d_i = ReLU(low_i - R_c,i) + ReLU(R_c,i - up_i)
+Δ_i = max(up_i - low_i, Δr)
+x_i = d_i / Δ_i
+L_interval = β_c * mean_i huber_delta(x_i)
 ```
 
 当前：
 
 ```text
 w_c = contact_data_weight = 1.0
-contact_normalization = charge_radius (R0)
+contact_normalization = interval_width (local ALE cell)
 contact_ic_normalization = charge_radius (R0)
-loss_shape = quadratic
-beta = 1.0
+loss_shape = smooth_l1
+contact_loss_beta = 0.1
+contact_smooth_l1_delta = 1.0
 ```
+
+接触区间标签的实际宽度通常是 0 或 1 个 ALE 单元。为避免毫米级越界在
+`R0` 尺度下被压得过小，区间数据项把每个标签的越界距离除以该帧区间宽度
+（零宽区间用 `R0/500` 的单元宽度作下限），再使用 `delta=1` 的 smooth-L1。
+这个尺度只作用于接触区间数据项；接触初值仍用 `R0` 作固定参考尺度。
 
 `r50_joint.yaml` 启用 `training.joint_contact_physics: true`。每个算例单独在
 `t0` 求一次接触位置，用 `contact_ic_loss` 和前置模块给出的 `Rc0` 计算
@@ -605,10 +611,14 @@ p:   mean_valid(((p-p_data)/σ_p)^2)
 
 ### 7.6 接触损失的尺度
 
-区间内为零，区间外才有惩罚。主配置用原始半径 `R0` 作为两项位置误差的
-共同参考长度。这个选择使同样大小的位置偏差在平方前采用相同尺度。
-`R0` 也是输出映射的下界，`Rc0` 是 `t0` 时刻的理论位置目标。
-训练日志中的 `contact_data_cells_rmse` 以单元宽度计，仅用于诊断。
+区间内为零，区间外才有惩罚。区间数据项使用当前帧的实际区间宽度作为
+局部尺度；零宽区间使用当前网格单元宽度 `R0/500`。这样 1 个单元越界和
+10 个单元越界在损失中具有明确的数量级，不会被 `R0` 的厘米尺度掩盖。
+`R0` 仍用于接触初值项以及输出映射的下界。
+
+`contact_data_cells_rmse` 把同一越界距离按单元宽度统计，仅用于诊断。
+接触区间数据的 `beta=0.1` 是与 PDE、界面和初值项并列的固定工程系数，
+不依据测试集结果选择。
 
 ---
 
@@ -643,8 +653,8 @@ n_contact = 983
 ```text
 dtype          : float64
 optimizer      : Adam, ContactNet 和 AirNet 各一个
-learning rate  : 1e-4 (both)
-gradient_clip  : 0
+learning rate  : 1e-4 -> 1e-5, cosine over 6600 loops (both)
+gradient_clip  : 10.0 per network
 internal_random_state : reproducibility/resume only
 loops          : 6600 total
 n_schedule     : 3300
@@ -664,6 +674,11 @@ validate_every : 100
 指标。最终结果取 6600 轮训练结束时的模型；不做轮次选择，中间训练状态仅用于
 断点续训。
 恢复时核对划分清单、训练配置、数据和检查点身份，并恢复网络参数、优化器和随机数状态。
+
+Adam 学习率调度与 `n_schedule` 的损失权重调度是两个独立机制。前者覆盖
+完整 6600 轮并在末轮降到 `1e-5`；后者控制数据项和 PDE 项的权重，前 3300 轮
+完成后保持端点。两者均在循环日志中记录实际值。每轮在优化器更新前按网络
+分别裁剪梯度，并记录裁剪前后的范数。
 
 ```bash
 # 第一段：0 -> 3300

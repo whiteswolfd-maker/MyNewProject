@@ -947,6 +947,16 @@ def command_run_experiment(args) -> int:
             "joint_air_ic_source": train_config.joint_air_ic_source,
             "contact_normalization": train_config.contact_normalization,
             "contact_ic_normalization": train_config.contact_ic_normalization,
+            "contact_loss_shape": train_config.contact_loss_shape,
+            "contact_loss_beta": float(train_config.contact_loss_beta),
+            "contact_smooth_l1_delta": float(
+                train_config.contact_smooth_l1_delta
+            ),
+            "pressure_data_loss": train_config.pressure_data_loss,
+            "lr_schedule": train_config.lr_schedule,
+            "min_learning_rate": float(train_config.min_learning_rate),
+            "lr_decay_loops": int(train_config.lr_decay_loops),
+            "gradient_clip": float(train_config.gradient_clip),
             "joint_contact_physics": train_config.joint_contact_physics,
             "cli_learning_rate": getattr(train_options, "learning_rate", None),
             "cli_contact_learning_rate": getattr(train_options, "contact_learning_rate", None),

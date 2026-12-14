@@ -300,6 +300,9 @@ class TrainConfig:
     n_contact: int = 128
     loops: int = 2000
     learning_rate: float = 1.0e-4
+    min_learning_rate: float = 1.0e-5
+    lr_schedule: str = "constant"
+    lr_decay_loops: int = 0
     n_schedule: int = 2000
     log_every: int = 50
     checkpoint_every: int = 100
@@ -342,8 +345,25 @@ class TrainConfig:
                 raise TrainingError(f"{name} must be non-negative")
         if self.loops < 0:
             raise TrainingError("loops must be non-negative")
-        if self.learning_rate <= 0.0:
-            raise TrainingError("learning_rate must be positive")
+        if not math.isfinite(float(self.learning_rate)) or float(
+            self.learning_rate
+        ) <= 0.0:
+            raise TrainingError("learning_rate must be finite and positive")
+        if not math.isfinite(float(self.min_learning_rate)) or not (
+            0.0 < float(self.min_learning_rate) <= float(self.learning_rate)
+        ):
+            raise TrainingError(
+                "min_learning_rate must be finite and in "
+                "(0, learning_rate]"
+            )
+        if self.lr_schedule not in ("constant", "cosine"):
+            raise TrainingError("lr_schedule must be 'constant' or 'cosine'")
+        if int(self.lr_decay_loops) < 0:
+            raise TrainingError("lr_decay_loops must be non-negative")
+        if not math.isfinite(float(self.gradient_clip)) or float(
+            self.gradient_clip
+        ) < 0.0:
+            raise TrainingError("gradient_clip must be finite and non-negative")
         if self.n_schedule <= 0:
             raise TrainingError("n_schedule must be positive")
         if not math.isfinite(float(self.validation_holdout_fraction)) or not (
@@ -619,6 +639,9 @@ class AlternatingTrainer:
         self.opt_air = torch.optim.Adam(
             self.air_net.parameters(), lr=float(config.learning_rate)
         )
+        for optimizer in (self.opt_contact, self.opt_air):
+            for group in optimizer.param_groups:
+                group["initial_lr"] = float(config.learning_rate)
         self.generator = torch.Generator().manual_seed(int(config.seed))
         seed_everything(config.seed)
         self.loop = 0
@@ -640,6 +663,9 @@ class AlternatingTrainer:
         self.on_validation = None
         self.last_air_update_status = "applied"
         self.last_contact_update_status = "applied"
+        self.last_air_gradient_metrics: dict[str, float | None] = {}
+        self.last_contact_gradient_metrics: dict[str, float | None] = {}
+        self.last_joint_gradient_metrics: dict[str, float | None] = {}
         if fixed_validation is not None:
             fixed_ids = [sample.case_id for sample in fixed_validation]
             expected_ids = [case.case_id for case in validation_cases]
@@ -782,14 +808,51 @@ class AlternatingTrainer:
             raise TrainingError(f"{stage}: target network has no usable gradient")
         return "applied"
 
-    def _clip(self) -> None:
-        if self.config.gradient_clip > 0.0:
-            torch.nn.utils.clip_grad_norm_(
-                self.contact_net.parameters(), float(self.config.gradient_clip)
-            )
-            torch.nn.utils.clip_grad_norm_(
-                self.air_net.parameters(), float(self.config.gradient_clip)
-            )
+    @staticmethod
+    def _gradient_norm(net: torch.nn.Module) -> float | None:
+        squares = [
+            torch.sum(parameter.grad.detach() ** 2)
+            for parameter in net.parameters()
+            if parameter.grad is not None
+        ]
+        if not squares:
+            return None
+        return float(torch.sqrt(torch.stack(squares).sum()))
+
+    def _clip(self) -> dict[str, dict[str, float | None]]:
+        """Apply gradient clipping and return pre/post norm diagnostics."""
+        metrics: dict[str, dict[str, float | None]] = {}
+        limit = float(self.config.gradient_clip)
+        for name, net in (
+            ("contact", self.contact_net),
+            ("air", self.air_net),
+        ):
+            before = self._gradient_norm(net)
+            if limit > 0.0 and before is not None:
+                torch.nn.utils.clip_grad_norm_(net.parameters(), limit)
+            after = self._gradient_norm(net)
+            metrics[name] = {
+                "gradient_norm_before_clip": before,
+                "gradient_norm_after_clip": after,
+                "gradient_clip_limit": limit if limit > 0.0 else None,
+            }
+        return metrics
+
+    def _apply_learning_rate_schedule(self) -> None:
+        if self.config.lr_schedule == "constant":
+            return
+        decay_loops = int(self.config.lr_decay_loops) or int(self.config.loops)
+        denominator = max(decay_loops - 1, 1)
+        progress = min(max(float(self.loop) / float(denominator), 0.0), 1.0)
+        factor = 0.5 * (1.0 + math.cos(math.pi * progress))
+        for optimizer in (self.opt_contact, self.opt_air):
+            for group in optimizer.param_groups:
+                initial = float(
+                    group.get("initial_lr", self.config.learning_rate)
+                )
+                group["lr"] = float(self.config.min_learning_rate) + (
+                    initial - float(self.config.min_learning_rate)
+                ) * factor
 
     # -- one alternating loop -------------------------------------------
     def _combine_air_plan(
@@ -924,8 +987,10 @@ class AlternatingTrainer:
         )
         self.last_air_update_status = status
         if status == "applied":
-            self._clip()
+            self.last_air_gradient_metrics = self._clip()
             self.opt_air.step()
+        else:
+            self.last_air_gradient_metrics = {}
         self._restore_if_changed(self.contact_net, contact_before, "ContactNet")
         return air_total, lambda_pde, lambda_data
 
@@ -1118,8 +1183,10 @@ class AlternatingTrainer:
         )
         self.last_contact_update_status = status
         if status == "applied":
-            self._clip()
+            self.last_contact_gradient_metrics = self._clip()
             self.opt_contact.step()
+        else:
+            self.last_contact_gradient_metrics = {}
         self._restore_if_changed(self.air_net, air_before, "AirNet")
         self.last_contact_terms = terms_by_case
         if return_terms:
@@ -1147,6 +1214,7 @@ class AlternatingTrainer:
             )
         for group in self.opt_contact.param_groups:
             group["lr"] = value
+            group["initial_lr"] = value
 
     def _joint_terms(
         self, case: CaseData, batch: CaseBatch, *, lambda_pde: float,
@@ -1311,6 +1379,7 @@ class AlternatingTrainer:
         In separate mode both backward passes precede either optimizer step.
         The log sums both objectives, including their equal PDE values.
         """
+        self._apply_learning_rate_schedule()
         batches = self._batches()
         lambda_pde, lambda_data = schedule_weights(
             self.loop, self.config.n_schedule
@@ -1352,7 +1421,7 @@ class AlternatingTrainer:
                 raise TrainingError(f"joint: {name} has no gradient")
             if not all(bool(torch.isfinite(g).all()) for g in grads):
                 raise TrainingError(f"joint: non-finite {name} gradient")
-        self._clip()
+        self.last_joint_gradient_metrics = self._clip()
         self.opt_air.step()
         self.opt_contact.step()
         self.loop += 1
@@ -1381,6 +1450,10 @@ class AlternatingTrainer:
             "contact_point_scale": self.config.contact_point_scale,
             "lambda_pde": effective_pde,
             "lambda_data": effective_data,
+            "lr_schedule": self.config.lr_schedule,
+            "min_learning_rate": float(self.config.min_learning_rate),
+            "lr_decay_loops": int(self.config.lr_decay_loops),
+            "gradient_clip": float(self.config.gradient_clip),
             "contact_learning_rate": float(
                 self.opt_contact.param_groups[0]["lr"]
             ),
@@ -1389,6 +1462,7 @@ class AlternatingTrainer:
             "contact_loss": float(contact_total.total.detach()),
             "air_parts": dict(flow_total.parts),
             "contact_parts": dict(contact_total.parts),
+            "gradient_metrics": self.last_joint_gradient_metrics,
             "counts": {**{f"air.{k}": v for k, v in flow_total.counts.items()},
                        **{f"contact.{k}": v for k, v in contact_total.counts.items()}},
             "scales_by_case": {
@@ -1404,6 +1478,7 @@ class AlternatingTrainer:
     def step(self) -> dict[str, Any]:
         if self.config.training_mode == "joint":
             return self.joint_step()
+        self._apply_learning_rate_schedule()
         batches = self._batches()
         air_total, lambda_pde, lambda_data = self._air_update(batches)
         contact_total = self.contact_update(
@@ -1442,6 +1517,10 @@ class AlternatingTrainer:
             },
             "lambda_pde": lambda_pde,
             "lambda_data": lambda_data,
+            "lr_schedule": self.config.lr_schedule,
+            "min_learning_rate": float(self.config.min_learning_rate),
+            "lr_decay_loops": int(self.config.lr_decay_loops),
+            "gradient_clip": float(self.config.gradient_clip),
             "contact_learning_rate": float(
                 self.opt_contact.param_groups[0]["lr"]
             ),
@@ -1450,6 +1529,8 @@ class AlternatingTrainer:
             "contact_loss": float(contact_total.total.detach()),
             "air_parts": dict(air_total.parts),
             "contact_parts": dict(contact_total.parts),
+            "air_gradient_metrics": self.last_air_gradient_metrics,
+            "contact_gradient_metrics": self.last_contact_gradient_metrics,
             "counts": {**{f"air.{k}": v for k, v in air_total.counts.items()},
                        **{f"contact.{k}": v for k, v in contact_total.counts.items()}},
             "scales_by_case": {
@@ -1913,15 +1994,32 @@ class AlternatingTrainer:
         for key in (
             "validation_holdout_fraction", "validation_data_points",
             "validation_contact_points", "n_schedule", "n_pde", "n_ic",
-            "n_right", "n_data", "n_contact", "seed",
+            "n_right", "n_data", "n_contact", "seed", "learning_rate",
+            "min_learning_rate", "lr_decay_loops", "gradient_clip",
         ):
             saved = saved_config.get(key)
+            if saved is None:
+                # Version-6 checkpoints created before optimizer scheduling was
+                # configurable used a constant learning rate and no clipping.
+                if key == "min_learning_rate":
+                    saved = float(self.config.min_learning_rate)
+                elif key == "lr_decay_loops":
+                    saved = 0
+                elif key == "gradient_clip":
+                    saved = 0.0
             current = getattr(self.config, key)
             if saved is None or float(saved) != float(current):
                 raise TrainingError(
                     f"{path}: checkpoint {key}={saved!r} does not match the current "
                     f"{current!r}; the training/validation split or sampling changed"
                 )
+        saved = saved_config.get("lr_schedule", "constant")
+        current = self.config.lr_schedule
+        if str(saved) != str(current):
+            raise TrainingError(
+                f"{path}: checkpoint lr_schedule={saved!r} does not match the "
+                f"current {current!r}; the optimizer schedule changed"
+            )
         saved_contact_weight = saved_config.get("contact_data_weight", 1.0)
         if float(saved_contact_weight) != float(self.config.contact_data_weight):
             raise TrainingError(

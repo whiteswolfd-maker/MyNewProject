@@ -320,6 +320,13 @@ def test_formal_modes_share_the_main_pinn_architecture_and_6600_loops():
     assert section["networks"]["air"]["depth"] == 10
     assert section["networks"]["air"]["width"] == 64
     assert section["networks"]["air"]["field_normalization"] == "zscore"
+    assert section["training"]["lr_schedule"] == "cosine"
+    assert section["training"]["lr_decay_loops"] == 6600
+    assert section["training"]["min_learning_rate"] == pytest.approx(1.0e-5)
+    assert section["training"]["gradient_clip"] == pytest.approx(10.0)
+    assert section["training"]["contact_normalization"] == "interval_width"
+    assert section["training"]["contact_loss_shape"] == "smooth_l1"
+    assert section["training"]["contact_loss_beta"] == pytest.approx(0.1)
     assert section["sampling"] == {
         "n_pde": 2048, "n_ic": 64, "n_right": 512,
         "n_data": 512, "n_contact": 983,
