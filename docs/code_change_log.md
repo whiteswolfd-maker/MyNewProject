@@ -7,7 +7,9 @@
 3. 保留的设计依据与行为变化；
 4. 测试或训练验证结果。
 
-## 2026-12-14：删除论文方案之外的设计与试验产物
+> 早期条目保留当时的本地操作记录。当前输出映射与验证状态以文末的合并修复记录为准。
+
+## 2026-12-14：删除论文方案之外的设计与试验产物（历史记录）
 
 ### 判定依据
 
@@ -112,3 +114,35 @@
 用户尚未给出自己的 ContactNet 输出公式。当前可执行实现仅使用参考论文明确给出的
 shifted-positive softplus，不将其称为用户独创设计。后续不得在未记录的情况下恢复
 其他映射或额外结构。
+
+## 2026-12-14 合并修复与论文模型核对
+
+`audit/time-input-similarity` 的 `73dfe92` 留下 7 处冲突，主配置及其三份派生配置加载失败。
+合并前 `1a21ffd` 仍有一个测试文件导入已删除的点值损失，继续收集后得到 248 通过、1 个收集错误。
+上条记录中的本地验证结果不能代表这两个提交。
+
+### 本次变更
+
+- `src/spherical_blast_pinn/contact_air/models.py` 恢复论文初稿式（10）和图 3 的有界 Sigmoid，
+  同步更新速度与模型描述。仅保留这一种接触面输出，AirNet 保持原输出变换。
+  旧平移 Softplus 接触面检查点不适用于此模型。
+- `configs/contact_air/r50_joint.yaml` 清除冲突和已移除的配置项，
+  同步 `configs/contact_air/experiments/r50_controlled.yaml` 的说明。
+  逐帧嵌套抽样、中部 10% 缺口、三种模式、损失、权重和训练日程保持不变。
+- `AGENTS.md`、`README.md`、`docs/contact_air_experiment_guide.md` 和本日志
+  `docs/code_change_log.md` 统一当前说明。删除重复的 `docs/single_radius_r50_design.md`
+  和意外提交的 Git 帮助输出 `$null`。
+- `tests/test_contact_air_experiments.py`、`tests/test_joint_contact_physics.py`
+  清除冲突并保留对实际损失及元数据的校验。
+- 将 `tests/test_contact_air_contact_point.py` 中仍有效的三项参考数据测试迁至
+  `tests/test_contact_air_contact_reference.py`，删除旧点值损失与选项测试。
+- `tests/test_contact_air_time_scaling.py` 检验上下界和移动上界的导数贡献。
+  `tests/test_contact_air_training.py` 检验拒绝同形状但不同输出映射的检查点。
+  `tests/test_contact_air_data.py` 修正正则表达式的转义警告。
+
+### 验证
+
+- CPU 下全量 pytest 通过 253 项。修正唯一的测试字符串警告后，以 SyntaxWarning 为错误复查数据模块，15 项全部通过。
+- 7 份 YAML 全部通过项目加载器、网络构造和训练配置解析。
+- README 合成数据流程在新进程中通过生成、构建缓存、训练、续训、预测及评价，主配置输入检查通过。
+- 未重跑真实数据实验，以上结果不代表重构精度。

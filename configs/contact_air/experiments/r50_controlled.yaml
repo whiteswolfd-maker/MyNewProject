@@ -5,7 +5,7 @@
 # Rs and Ds are common external inputs, not model predictions.
 #
 # This file inherits the complete main PINN configuration, including:
-#   - ContactNet 6x100, AirNet 10x64, tanh, shifted-positive softplus and zeta mapping;
+#   - ContactNet 6x100, AirNet 10x64, tanh, bounded sigmoid radius and zeta mapping;
 #   - zscore time/field normalization and positive output transforms;
 #   - joint training, precursor air IC, interface and finite-Mach RH terms;
 #   - 6600 loops, n_schedule=3300, n_pde=2048, n_data/n_right=512, n_ic=64;

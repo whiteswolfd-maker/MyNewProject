@@ -53,13 +53,6 @@ def test_full_joint_shares_one_pde_and_keeps_other_flow_terms_isolated(tmp_path)
 def test_r50_contact_losses_use_charge_radius_without_moving_initial_target(tmp_path):
     trainer = _joint(tmp_path, "no_pde")
     case, batch = trainer._batches()[0]
-<<<<<<< HEAD
-=======
-    assert trainer.config.contact_normalization == "charge_radius"
-    assert trainer.config.contact_loss_shape == "quadratic"
-    assert trainer.config.contact_loss_beta == pytest.approx(1.0)
-    assert trainer.config.contact_ic_normalization == "charge_radius"
->>>>>>> 69cccb22a6a0653b2c85fbe8c4d01b8580229581
     _, terms = trainer._joint_terms(case, batch, lambda_pde=0.0, lambda_data=1.0)
 
     def radius(times):
@@ -79,34 +72,6 @@ def test_r50_contact_losses_use_charge_radius_without_moving_initial_target(tmp_
                 + (pred - batch.up_contact.flatten()).relu())
     assert distance.max() > 0
     assert terms.parts["contact_data"] == pytest.approx((distance / r0).square().mean().item())
-<<<<<<< HEAD
-=======
-
-
-def test_r50_refuses_legacy_contact_ic_scale_on_resume(tmp_path):
-    old = _joint(tmp_path, contact_ic_normalization="separation_radius")
-    path = old.save(tmp_path / "old_scale.pt")
-    payload = torch.load(path, weights_only=False)
-    del payload["config"]["contact_ic_normalization"]
-    torch.save(payload, path)
-    old.load(path)
-    with pytest.raises(TrainingError, match="contact_ic_normalization"):
-        _joint(tmp_path).load(path)
-
-
-def test_initial_position_is_independent_of_interval_data_and_pde(tmp_path):
-    trainer = _joint(tmp_path, "no_pde", contact_data_weight=0.0)
-    case, batch = trainer._batches()[0]
-    flow, contact = trainer._joint_terms(case, batch, lambda_pde=0.4, lambda_data=0.6)
-    assert "pde_points" not in flow.counts
-    assert contact.counts["contact_ic"] == 1
-    assert contact.total.item() == pytest.approx(contact.parts["contact_ic"])
-    grad = _gradient(contact.total, trainer.contact_net)
-    assert torch.isfinite(grad).all() and grad.count_nonzero() > 0
-    assert all(g is None for g in torch.autograd.grad(
-        flow.total, tuple(trainer.contact_net.parameters()), allow_unused=True
-    ))
->>>>>>> 69cccb22a6a0653b2c85fbe8c4d01b8580229581
 
 
 @pytest.mark.parametrize("mode,physics", [("data_only", "full"), ("full", "data_only")])
@@ -295,21 +260,10 @@ def test_r50_frame_split_and_ordinary_train_entry(tmp_path, monkeypatch):
             derivative, torch.full_like(net_t, 1 / times.std())
         )
     metadata = read("run_metadata.json")
-<<<<<<< HEAD
     normalization = metadata["data_accounting"]["normalisation"]
     assert normalization["air_fields"] == normalization["time_input"] == "zscore"
     assert normalization["contact_interval"] == "charge_radius_quadratic"
     assert normalization["contact_ic"] == "charge_radius_theory"
-=======
-    assert metadata["contact_normalization"] == "charge_radius"
-    assert metadata["contact_ic_normalization"] == "charge_radius"
-    assert metadata["contact_loss_shape"] == "quadratic"
-    assert metadata["contact_loss_beta"] == pytest.approx(1.0)
-    normalization = metadata["data_accounting"]["normalisation"]
-    assert normalization["air_fields"] == normalization["time_input"] == "zscore"
-    assert normalization["contact_interval"] == "charge_radius"
-    assert normalization["contact_ic"] == "charge_radius"
->>>>>>> 69cccb22a6a0653b2c85fbe8c4d01b8580229581
     assert not metadata["data_accounting"]["air_labels"]["initial_observations_in_pool"]
     validation_history = [
         json.loads(line)
@@ -393,7 +347,7 @@ def test_main_joint_direct_time_and_cosine_weights():
     config = cli._train_config(section, loops=None)
     contact, _ = cli._networks(section)
     assert contact.net[0].in_features == 1
-    assert contact.describe()["contact_output"] == "shifted_positive_softplus"
+    assert contact.describe()["contact_output"] == "bounded_rs"
     # schedule_weights returns (PDE, data). The second stage holds the endpoint.
     horizon = config.n_schedule
     assert 0 < horizon <= config.loops
