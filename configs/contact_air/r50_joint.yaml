@@ -86,6 +86,14 @@ contact_air:
     ambient_pressure_pa: 101320.0
   training:
     checkpoint_every: 100
+<<<<<<< HEAD
+=======
+    contact_data_weight: 1.0
+    contact_loss_beta: 1.0
+    contact_loss_shape: quadratic
+    contact_normalization: charge_radius
+    contact_ic_normalization: charge_radius
+>>>>>>> 69cccb22a6a0653b2c85fbe8c4d01b8580229581
     gradient_clip: 10.0
     learning_rate: 0.0001
     min_learning_rate: 0.00001
