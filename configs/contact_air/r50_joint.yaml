@@ -89,14 +89,10 @@ contact_air:
   training:
     checkpoint_every: 100
     contact_data_weight: 1.0
-    # The measured contact interval is an ALE-cell interval.  Measure the
-    # outside distance in its own local cell width and use a robust Huber
-    # penalty so the boundary term is not invisible at millimetre errors.
-    contact_loss_beta: 0.1
-    contact_loss_shape: smooth_l1
-    contact_normalization: interval_width
+    contact_loss_beta: 1.0
+    contact_loss_shape: quadratic
+    contact_normalization: charge_radius
     contact_ic_normalization: charge_radius
-    contact_smooth_l1_delta: 1.0
     gradient_clip: 10.0
     learning_rate: 0.0001
     min_learning_rate: 0.00001

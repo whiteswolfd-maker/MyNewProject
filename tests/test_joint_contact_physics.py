@@ -50,12 +50,12 @@ def test_full_joint_shares_one_pde_and_keeps_other_flow_terms_isolated(tmp_path)
         assert torch.isfinite(grad).all() and grad.count_nonzero() > 0
 
 
-def test_r50_contact_losses_use_interval_width_without_moving_initial_target(tmp_path):
+def test_r50_contact_losses_use_charge_radius_without_moving_initial_target(tmp_path):
     trainer = _joint(tmp_path, "no_pde")
     case, batch = trainer._batches()[0]
-    assert trainer.config.contact_normalization == "interval_width"
-    assert trainer.config.contact_loss_shape == "smooth_l1"
-    assert trainer.config.contact_loss_beta == pytest.approx(0.1)
+    assert trainer.config.contact_normalization == "charge_radius"
+    assert trainer.config.contact_loss_shape == "quadratic"
+    assert trainer.config.contact_loss_beta == pytest.approx(1.0)
     assert trainer.config.contact_ic_normalization == "charge_radius"
     _, terms = trainer._joint_terms(case, batch, lambda_pde=0.0, lambda_data=1.0)
 
@@ -75,18 +75,7 @@ def test_r50_contact_losses_use_interval_width_without_moving_initial_target(tmp
     distance = ((batch.low_contact.flatten() - pred).relu()
                 + (pred - batch.up_contact.flatten()).relu())
     assert distance.max() > 0
-    width = batch.up_contact.flatten() - batch.low_contact.flatten()
-    scale = torch.clamp(width, min=case.charge_radius_m / 500.0)
-    residual = distance / scale
-    magnitude = residual.abs()
-    smooth_l1 = torch.where(
-        magnitude <= 1.0,
-        0.5 * residual.square(),
-        magnitude - 0.5,
-    )
-    assert terms.parts["contact_data"] == pytest.approx(
-        (0.1 * smooth_l1.mean()).item()
-    )
+    assert terms.parts["contact_data"] == pytest.approx((distance / r0).square().mean().item())
 
 
 def test_r50_refuses_legacy_contact_ic_scale_on_resume(tmp_path):
@@ -300,13 +289,13 @@ def test_r50_frame_split_and_ordinary_train_entry(tmp_path, monkeypatch):
             derivative, torch.full_like(net_t, 1 / times.std())
         )
     metadata = read("run_metadata.json")
-    assert metadata["contact_normalization"] == "interval_width"
+    assert metadata["contact_normalization"] == "charge_radius"
     assert metadata["contact_ic_normalization"] == "charge_radius"
-    assert metadata["contact_loss_shape"] == "smooth_l1"
-    assert metadata["contact_loss_beta"] == pytest.approx(0.1)
+    assert metadata["contact_loss_shape"] == "quadratic"
+    assert metadata["contact_loss_beta"] == pytest.approx(1.0)
     normalization = metadata["data_accounting"]["normalisation"]
     assert normalization["air_fields"] == normalization["time_input"] == "zscore"
-    assert normalization["contact_interval"] == "interval_width"
+    assert normalization["contact_interval"] == "charge_radius"
     assert normalization["contact_ic"] == "charge_radius"
     assert not metadata["data_accounting"]["air_labels"]["initial_observations_in_pool"]
     validation_history = [

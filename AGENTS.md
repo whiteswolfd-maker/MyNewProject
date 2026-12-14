@@ -126,10 +126,9 @@
 - 接触区间监督权重 `training.contact_data_weight`（默认 1.0）只乘
   `lambda_data * L_c_data`；初值、界面、空气数据和 PDE 权重不变。历史记录保留
   实际权重。
-- 正式接触区间数据项使用 `contact_normalization=interval_width`、
-  `contact_loss_shape=smooth_l1`、`contact_smooth_l1_delta=1` 和固定
-  `contact_loss_beta=0.1`；零宽区间以当前网格单元宽度为下限。接触初值仍使用
-  `charge_radius`，两者不得混用。
+- 接触区间数据项使用 `contact_normalization=charge_radius`、
+  `contact_loss_shape=quadratic` 和 `contact_loss_beta=1.0`。
+  区间越界距离和接触初值偏差均按 `R0` 归一化后平方。
 - 接触标签和空气观测**按帧等权**，不设 theta 单元权重，不读 raw 输出节奏。
   空气先均匀抽帧、再抽帧内一个单元。接触标签在合法帧内无放回抽取，
   必选的首帧计入总预算。损失对选中的标签/观测做普通均值。不得
