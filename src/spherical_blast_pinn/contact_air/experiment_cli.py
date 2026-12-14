@@ -782,12 +782,25 @@ def command_run_experiment(args) -> int:
     )
     log_mode = "a" if args.resume else "w"
     train_log = (run_dir / "train_log.jsonl").open(log_mode, encoding="utf-8")
+    validation_log = (run_dir / "validation_history.jsonl").open(
+        log_mode, encoding="utf-8"
+    )
 
     def on_loop(record: Mapping[str, Any]) -> None:
         train_log.write(json.dumps(record, default=_json_default) + "\n")
         train_log.flush()
 
+    def on_validation(loop: int, verdict: Mapping[str, Any]) -> None:
+        # Persist the complete validation report, not only the scalar score.
+        # This is monitoring history; no checkpoint is selected from it.
+        record = {"loop": int(loop), **dict(verdict)}
+        validation_log.write(
+            json.dumps(record, default=_json_default) + "\n"
+        )
+        validation_log.flush()
+
     trainer.on_loop = on_loop
+    trainer.on_validation = on_validation
     try:
         result = trainer.train(loops=getattr(args, "stop_at", None))
         validation = result["last_validation"]
@@ -1031,6 +1044,7 @@ def command_run_experiment(args) -> int:
         raise
     finally:
         train_log.close()
+        validation_log.close()
 
 
 # ---------------------------------------------------------------------------

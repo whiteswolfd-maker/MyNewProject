@@ -232,6 +232,13 @@ def test_budgets_are_nested_with_accurate_counts(tmp_path):
     for key, rows in pools.items():
         assert labels[key]["rows"] == len(rows)
         assert labels[key]["sensor_count"] == expected_sensors[key]
+        assert labels[key]["source_frames"] > 0
+        assert labels[key]["frame_coverage"] == pytest.approx(
+            labels[key]["present_frames"] / labels[key]["source_frames"]
+        )
+        assert labels[key]["frame_coverage_complete"] is (
+            labels[key]["present_frames"] == labels[key]["source_frames"]
+        )
         sensors = manifest.case_array(
             case.case_id, f"air_budget_sensor_ids::{key}"
         )
@@ -925,6 +932,26 @@ def test_gap_manifest_removes_a_fixed_physical_radius_interval(tmp_path):
     gap_batch = ex.fixed_batch_for_split(case, manifest, "gap")
     assert int(gap_batch.t_data.numel()) == int(gap.size)
     assert int(gap_batch.t_contact.numel()) == 0
+
+
+def test_gap_reuses_the_canonical_full_test_rows(tmp_path):
+    case_a, _cache_a, _settings_a, manifest_a, _code_a = _setup(
+        tmp_path / "base", n_frames=61, n_radial=800,
+    )
+    case_b, _cache_b, _settings_b, manifest_b, _code_b = _setup(
+        tmp_path / "gap", n_frames=61, n_radial=800,
+        gap_radius_quantile_range=(0.4, 0.6),
+    )
+    canonical = manifest_a.case_array(case_a.case_id, "air_test_eval_rows")
+    gap = manifest_b.case_array(case_b.case_id, "gap_test_rows")
+    outside = manifest_b.case_array(
+        case_b.case_id, "gap_outside_test_rows"
+    )
+    assert np.array_equal(
+        canonical,
+        manifest_b.case_array(case_b.case_id, "air_test_eval_rows"),
+    )
+    assert np.array_equal(np.sort(np.concatenate([gap, outside])), canonical)
 
 
 def _write_checkpoint(

@@ -1117,56 +1117,36 @@ def build_label_pools(
             "no fixed validation evaluation point remains after the gap "
             "exclusion; refusing to select a model without held-out air labels"
         )
+    # Select one canonical stratified test set before partitioning a spatial
+    # gap.  The non-gap A/B/C manifest and the gap manifest therefore expose
+    # exactly the same full-test row set; the gap only partitions those rows
+    # into inside/outside.  This prevents misleading cross-run comparisons
+    # caused by two independent stratified samples of the same test pool.
+    base_test_eval = _stratified_eval_rows(
+        test_rows, obs_frame, int(settings.test_max_points_per_case),
+        int(settings.test_seed),
+    )
     gap_test_rows = np.zeros(0, dtype=np.int64)
     gap_outside_test_rows = np.zeros(0, dtype=np.int64)
     gap_train_rows = np.zeros(0, dtype=np.int64)
     gap_removed_train_rows = np.zeros(0, dtype=np.int64)
     if gap_radius_range_m is None:
-        test_eval = _stratified_eval_rows(
-            test_rows, obs_frame, int(settings.test_max_points_per_case),
-            int(settings.test_seed),
-        )
+        test_eval = base_test_eval
     else:
         if in_gap_all is None:
             raise ExperimentError("internal spatial gap mask was not constructed")
-        inside_test_rows = np.asarray(
-            test_rows[in_gap_all[test_rows]], dtype=np.int64
+        gap_test_rows = np.asarray(
+            base_test_eval[in_gap_all[base_test_eval]], dtype=np.int64
         )
-        outside_test_rows = np.asarray(
-            test_rows[~in_gap_all[test_rows]], dtype=np.int64
+        gap_outside_test_rows = np.asarray(
+            base_test_eval[~in_gap_all[base_test_eval]], dtype=np.int64
         )
-        if inside_test_rows.size == 0 or outside_test_rows.size == 0:
+        if gap_test_rows.size == 0 or gap_outside_test_rows.size == 0:
             raise ExperimentError(
-                "the fixed spatial gap leaves an empty inside or outside test "
-                "pool; move the gap or check the held-out frames"
+                "the canonical fixed test set leaves an empty inside or outside "
+                "gap partition; increase the test budget or move the gap"
             )
-        requested = int(settings.test_max_points_per_case)
-        target = (
-            min(requested, test_rows.size)
-            if requested > 0 else int(test_rows.size)
-        )
-        if target < 2:
-            raise ExperimentError(
-                "the spatial-gap experiment needs at least two fixed test points"
-            )
-        n_inside = int(math.floor(
-            target * inside_test_rows.size / float(test_rows.size) + 0.5
-        ))
-        n_inside = max(1, min(n_inside, inside_test_rows.size, target - 1))
-        n_outside = target - n_inside
-        n_outside = max(1, min(n_outside, outside_test_rows.size))
-        n_inside = target - n_outside
-        n_inside = max(1, min(n_inside, inside_test_rows.size))
-        gap_test_rows = _stratified_eval_rows(
-            inside_test_rows, obs_frame, n_inside, int(settings.test_seed)
-        )
-        gap_outside_test_rows = _stratified_eval_rows(
-            outside_test_rows, obs_frame, n_outside,
-            int(settings.test_seed) + 1,
-        )
-        test_eval = np.sort(np.concatenate([
-            gap_test_rows, gap_outside_test_rows
-        ]).astype(np.int64))
+        test_eval = base_test_eval
         full_key = budget_key(1.0)
         if full_key not in budget_rows:
             raise ExperimentError("spatial gap requires a 100% sensor budget")
@@ -1233,6 +1213,9 @@ def build_label_pools(
         out[f"air_budget_row_sensor_ids::{key}"] = budget_row_sensor_ids[key]
         out[f"air_budget_sensor_radii_m::{key}"] = np.asarray(
             layout["budgets"][key]["sensor_radii_m"], dtype=np.float64
+        )
+        out[f"air_budget_present_frames::{key}"] = np.asarray(
+            [int(layout["budgets"][key]["present_frames"])], dtype=np.int64
         )
     out["air_sensor_radii_m"] = np.asarray(
         layout["sensor_radii_m"], dtype=np.float64
@@ -1546,6 +1529,10 @@ def build_manifest(
             rows = pools[f"air_budget_rows::{key}"]
             sensor_ids = pools[f"air_budget_sensor_ids::{key}"]
             sensor_radii = pools[f"air_budget_sensor_radii_m::{key}"]
+            present_frames = int(
+                pools[f"air_budget_present_frames::{key}"][0]
+            )
+            source_frames = int(pools["air_sensor_source_frame_count"][0])
             entry["labels"]["air_budget"][key] = {
                 "sensor_count": int(sensor_radii.size),
                 "sensor_ids": sensor_ids.astype(np.int64).tolist(),
@@ -1555,9 +1542,15 @@ def build_manifest(
                 ],
                 "rows": int(rows.size),
                 "frames": _unique_frames(store, rows),
-                "present_frames": int(
-                    np.unique(store.frame_index[rows]).size
-                ) if rows.size else 0,
+                "present_frames": present_frames,
+                "source_frames": source_frames,
+                "frame_coverage": (
+                    float(present_frames / source_frames)
+                    if source_frames else None
+                ),
+                "frame_coverage_complete": bool(
+                    source_frames > 0 and present_frames == source_frames
+                ),
                 "valid": _field_counts(store, rows),
                 "time_range_model_s": (
                     None if rows.size == 0 else [

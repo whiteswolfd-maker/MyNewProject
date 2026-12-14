@@ -309,6 +309,16 @@ def test_r50_frame_split_and_ordinary_train_entry(tmp_path, monkeypatch):
     assert normalization["contact_interval"] == "interval_width"
     assert normalization["contact_ic"] == "charge_radius"
     assert not metadata["data_accounting"]["air_labels"]["initial_observations_in_pool"]
+    validation_history = [
+        json.loads(line)
+        for line in (run / "validation_history.jsonl").read_text(
+            encoding="utf-8"
+        ).splitlines()
+        if line.strip()
+    ]
+    assert [record["loop"] for record in validation_history] == [1]
+    assert all(record["qualified"] for record in validation_history)
+    assert all(record["cases"] for record in validation_history)
     assert read("run_status.json")["state"] == "paused"
     assert not (run / "validation_final_epoch.json").exists()
     assert not (run / "test_final_epoch.json").exists()
@@ -317,6 +327,14 @@ def test_r50_frame_split_and_ordinary_train_entry(tmp_path, monkeypatch):
     assert cli.main(test) != 0
     assert cli.main(train + ["--resume", str(run / "last.pt")]) == 0
     assert read("run_status.json")["state"] == "completed"
+    validation_history = [
+        json.loads(line)
+        for line in (run / "validation_history.jsonl").read_text(
+            encoding="utf-8"
+        ).splitlines()
+        if line.strip()
+    ]
+    assert [record["loop"] for record in validation_history] == [1, 2]
     assert read("run_metadata.json")["manifest_digest"] == manifest.metadata["manifest_digest"]
     assert not (run / "test_final_epoch.json").exists()
     access = read("label_access.json")

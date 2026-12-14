@@ -719,6 +719,31 @@ def _read_driver_validation_history(
     return [by_loop[loop] for loop in sorted(by_loop)]
 
 
+def _contribution_text(value: float | None) -> str:
+    return "NA" if value is None else f"{float(value):.2f}%"
+
+
+def _contribution_parts(
+    before: Mapping[str, float], after: Mapping[str, float],
+) -> dict[str, float | None]:
+    delta_mean = (
+        float(after["mean_rl2_percent"])
+        - float(before["mean_rl2_percent"])
+    )
+    result: dict[str, float | None] = {}
+    for variable in VARIABLE_ORDER:
+        delta = (
+            float(after[f"{variable}_rl2_percent"])
+            - float(before[f"{variable}_rl2_percent"])
+        )
+        result[f"{variable}_delta_points"] = delta
+        result[f"{variable}_contribution_percent"] = (
+            None if abs(delta_mean) <= 1e-15
+            else 100.0 * (delta / 3.0) / delta_mean
+        )
+    return result
+
+
 def _read_training_data_loss(path: Path) -> list[dict[str, float]]:
     values = []
     if not path.is_file():
@@ -789,31 +814,19 @@ def _plot_training_history(
                 for variable in VARIABLE_ORDER
             )
             if has_variable_history:
-                def contribution(before: dict[str, Any], after: dict[str, Any]):
-                    delta_mean = (
-                        after["mean_rl2_percent"] - before["mean_rl2_percent"]
-                    )
-                    result = {}
-                    for variable in VARIABLE_ORDER:
-                        delta = (
-                            after[f"{variable}_rl2_percent"]
-                            - before[f"{variable}_rl2_percent"]
-                        )
-                        result[f"{variable}_delta_points"] = delta
-                        result[f"{variable}_contribution_percent"] = (
-                            None if abs(delta_mean) <= 1e-15
-                            else 100.0 * (delta / 3.0) / delta_mean
-                        )
-                    return result
-
-                contribution_analysis.append({
-                    "label": "minimum_to_final",
-                    "before_loop": minimum["loop"],
-                    "after_loop": final["loop"],
-                    "before_mean_rl2_percent": minimum["mean_rl2_percent"],
-                    "after_mean_rl2_percent": final["mean_rl2_percent"],
-                    **contribution(minimum, final),
-                })
+                delta_final = (
+                    final["mean_rl2_percent"]
+                    - minimum["mean_rl2_percent"]
+                )
+                if abs(delta_final) > 1e-15:
+                    contribution_analysis.append({
+                        "label": "minimum_to_final",
+                        "before_loop": minimum["loop"],
+                        "after_loop": final["loop"],
+                        "before_mean_rl2_percent": minimum["mean_rl2_percent"],
+                        "after_mean_rl2_percent": final["mean_rl2_percent"],
+                        **_contribution_parts(minimum, final),
+                    })
                 jumps = [
                     (
                         row["mean_rl2_percent"]
@@ -833,13 +846,15 @@ def _plot_training_history(
                     high_jumps, key=lambda item: item[1]["loop"]
                 )
                 for _jump, spike, before in high_jumps:
+                    if abs(_jump) <= 1e-15:
+                        continue
                     contribution_analysis.append({
                         "label": "short_spike",
                         "before_loop": before["loop"],
                         "after_loop": spike["loop"],
                         "before_mean_rl2_percent": before["mean_rl2_percent"],
                         "after_mean_rl2_percent": spike["mean_rl2_percent"],
-                        **contribution(before, spike),
+                        **_contribution_parts(before, spike),
                     })
         if training:
             axis.plot(
@@ -1146,14 +1161,39 @@ def _write_report(
             row["mae_mm"], second_value, rel_tol=0.0, abs_tol=1e-12
         )
     ]
+    width_parts = [
+        (
+            row["_arrays"]["up_mm"] - row["_arrays"]["low_mm"]
+        )[row["_arrays"]["up_mm"] > row["_arrays"]["low_mm"]]
+        for row in contact_summaries
+        if np.any(row["_arrays"]["up_mm"] > row["_arrays"]["low_mm"])
+    ]
+    positive_widths = (
+        np.concatenate(width_parts)
+        if width_parts else np.zeros(0, dtype=np.float64)
+    )
+    reference_cell_mm = (
+        float(np.median(positive_widths)) if positive_widths.size else None
+    )
+    reference_cell_text = (
+        "NA" if reference_cell_mm is None
+        else f"{reference_cell_mm:.3f} mm"
+    )
+    best_in_widths_text = (
+        "NA" if reference_cell_mm is None
+        else f"{best_value / reference_cell_mm:.2f}"
+    )
     lines.extend([
         "",
         f"- 接触 MAE 最低：`{'、'.join(best_ids)}`，均为 "
         f"`{best_value:.3f} mm`；下一档为 "
         f"`{'、'.join(second_ids)}`，`{second_value:.3f} mm`。",
         "- 接触误差以越界距离计算，区间内为 0；命中率低与绝对越界距离需同时解释。",
-        "- 当前 150 个测试帧的参考区间宽度均为 `0.1 mm`；ANN 的平均越界距离"
-        f"约为 `{best_value / 0.1:.2f}` 个区间宽度。",
+        "- 当前测试帧的正宽度参考区间中位数为 "
+        f"`{reference_cell_text}`；"
+        f"最低接触 MAE 模型（{'、'.join(best_ids)}）的平均越界距离约为 "
+        f"`{best_in_widths_text}` "
+        "个参考区间宽度。",
         "- 若仅用平均参考下界作为半径尺度，A 组接触 MAE 的相对量级为："
         + "；".join(
             f"{row['combination_id']} "
@@ -1310,15 +1350,15 @@ def _write_report(
                 f"| {labels[row['label']]} "
                 f"{row['before_loop']}→{row['after_loop']} | "
                 f"{delta:+.3f} 个百分点 | "
-                f"{row['rho_contribution_percent']:.2f}% | "
-                f"{row['u_contribution_percent']:.2f}% | "
-                f"{row['p_contribution_percent']:.2f}% |"
+                f"{_contribution_text(row['rho_contribution_percent'])} | "
+                f"{_contribution_text(row['u_contribution_percent'])} | "
+                f"{_contribution_text(row['p_contribution_percent'])} |"
             )
         lines.extend([
             "",
             "这里的贡献率只是等权平均指标变化的算术分解，不是物理解释或因果归因。"
-            "短期尖峰涉及多个变量，而 C1 从最低验证点到最终轮的增长主要由压力"
-            "相对误差贡献。",
+            "每个区间的主导变量由该区间的实际贡献率决定；没有非零变化时显示 NA，"
+            "不把旧实验的 C1 压力结论套用到新结果。",
             "",
             "验证集使用固定帧和固定参考标签，因此某一时刻的 RL2 分母不会随训练"
             "轮次变化。最低验证点到最终轮的 RL2 上升只能表示：在固定评价点上，"
