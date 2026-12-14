@@ -70,11 +70,73 @@ def test_table_rejects_incomplete_or_duplicated_plan(tmp_path):
         results._plan_jobs(path, None, gap=True)
 
 
-def test_partial_coverage_keeps_metrics_but_excludes_incomplete_pairs():
+def test_common_support_pairs_use_aligned_rows_and_left_minus_right():
     from scripts import build_experiment_results as results
 
-    a = dict(condition="A", mode="full", p_rl2_percent=10, p_coverage=0.5,
-             u_rl2_percent=2, u_coverage=1)
-    b = dict(a, mode="ann", p_coverage=1, u_rl2_percent=4)
-    assert [row["metric"] for row in results._paired([a, b])] == ["u_rl2_percent"]
-    assert a["p_rl2_percent"] == 10
+    common = [{
+        "condition": "A",
+        "region": None,
+        "variable": "p",
+        "reference_valid": 100,
+        "common_rows": 80,
+        "common_support_fraction": 0.8,
+        "modes": {
+            "full": {
+                "normalized_rmse_percent": 12.0,
+                "normalized_mae_percent": None,
+            },
+            "no_pde": {
+                "normalized_rmse_percent": 10.0,
+                "normalized_mae_percent": None,
+            },
+            "ann": {
+                "normalized_rmse_percent": 15.0,
+                "normalized_mae_percent": None,
+            },
+        },
+    }]
+    pairs = results._common_support_pairs(common)
+    by_comparison = {
+        row["comparison"]: row for row in pairs
+    }
+    assert by_comparison["Full PINN - PINN w/o PDE"][
+        "difference_percentage_points"
+    ] == pytest.approx(2.0)
+    assert by_comparison["Full PINN - ANN"][
+        "difference_percentage_points"
+    ] == pytest.approx(-3.0)
+    assert all(row["sign_convention"] == "left_minus_right" for row in pairs)
+    assert all(row["common_rows"] == 80 for row in pairs)
+
+
+def test_validation_contribution_handles_zero_denominator_and_is_data_driven():
+    from scripts import analyze_experiment_errors as diagnostics
+
+    unchanged = {
+        "mean_rl2_percent": 5.0,
+        "rho_rl2_percent": 4.0,
+        "u_rl2_percent": 5.0,
+        "p_rl2_percent": 6.0,
+    }
+    contributions = diagnostics._contribution_parts(unchanged, unchanged)
+    assert contributions["rho_contribution_percent"] is None
+    assert contributions["u_contribution_percent"] is None
+    assert contributions["p_contribution_percent"] is None
+
+    before = {
+        "mean_rl2_percent": 0.0,
+        "rho_rl2_percent": 0.0,
+        "u_rl2_percent": 0.0,
+        "p_rl2_percent": 0.0,
+    }
+    after = {
+        "mean_rl2_percent": 1.0,
+        "rho_rl2_percent": 3.0,
+        "u_rl2_percent": 0.0,
+        "p_rl2_percent": 0.0,
+    }
+    contributions = diagnostics._contribution_parts(before, after)
+    assert contributions["rho_contribution_percent"] == pytest.approx(100.0)
+    assert contributions["u_contribution_percent"] == pytest.approx(0.0)
+    assert contributions["p_contribution_percent"] == pytest.approx(0.0)
+    assert diagnostics._contribution_text(None) == "NA"

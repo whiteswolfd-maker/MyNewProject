@@ -9,7 +9,7 @@ Example:
 
     PYTHONPATH=src python scripts/record_baseline.py \
         --config configs/contact_air/experiments/r50_controlled.yaml \
-        --checkpoint-dir outputs/contact_air_experiments/runs/<experiment_id> \
+        --checkpoint-dir outputs/contact_air_zeta/runs/<experiment_id> \
         --output outputs/fullframes/baseline_manifest.json
 """
 from __future__ import annotations

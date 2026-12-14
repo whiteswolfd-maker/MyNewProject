@@ -9,7 +9,12 @@
 | R50 联合训练 | [r50_joint.yaml](configs/contact_air/r50_joint.yaml) | [模型设计、划分与运行步骤](docs/single_radius_r50_design.md) |
 | ANN/no-PDE/完整 PINN 对照实验 | [r50_controlled.yaml](configs/contact_air/experiments/r50_controlled.yaml) | [实验矩阵与评价协议](docs/contact_air_experiment_guide.md) |
 
-主配置按时间块划分训练、验证和测试集，目标比例为 70%、15%、15%。普通 `train` 使用全部候选训练标签，结果写入 `outputs/r50_joint_r0_losses`。验证和测试标签不参与统计量拟合或参数更新。
+A/B/C 在各训练帧沿相对空间坐标选取 100%、50%、10% 的有效原始观测。
+[D 组](configs/contact_air/experiments/r50_gap.yaml) 删除各帧中间 10% 相对区间
+`ζ ∈ [0.45, 0.55]` 的流场观测，并在相同测试行上分区评价。
+新清单版本为 3，矩阵输出分别进入 `outputs/contact_air_zeta` 和 `outputs/contact_air_zeta_gap`。
+
+主配置按时间块划分训练、验证和测试集，目标比例为 70%、15%、15%。普通 `train` 使用全部候选训练标签，结果写入 `outputs/r50_joint_zeta`。验证和测试标签不参与统计量拟合或参数更新。
 
 主配置的 `networks.device: auto` 会在 CUDA 分配/内核探测成功后使用 GPU，否则回退
 CPU。RTX 50 系列（`sm_120`）需要支持 Blackwell 的 PyTorch CUDA 12.8 构建；
@@ -280,8 +285,7 @@ tests/             当前方案测试与端到端流水线
 数量、固定池外不可抽样、三种模式共享同一内部随机状态、禁用项不构建计算
 图、初值/界面不被 PDE 关闭误删、两优化器阶段隔离、训练不调用测试评价、标签
 过滤不缩短求解域、域外/非有限预测显式计数、不匹配检查点拒绝、分段续训与连续
-训练一致、日志/验证不改变训练 RNG、固定物理测点嵌套与时间覆盖、gap 只移除
-固定空间半径区间内的空气标签。
+训练一致、日志/验证不改变训练 RNG、逐帧嵌套与时间覆盖、相对缺口划分及共享测试行。
 
 ## 8. 已知相容性差异
 

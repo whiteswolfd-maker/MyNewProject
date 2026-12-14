@@ -448,7 +448,7 @@ def _contact_outside_distance(
 
 
 def _contact_cell_width(case: CaseData) -> float:
-    """One contact-cell width for this case, used as the local loss scale.
+    """One contact-cell width for this case, used only for reporting.
 
     The contact interval is zero or one ALE cell wide; the median positive
     interval is that cell.  If a case has no positive interval at all, fall
@@ -473,67 +473,16 @@ def _contact_violation_values(
 
 
 def contact_data_loss(
-    contact: ContactFields,
-    batch: CaseBatch,
-    case: CaseData,
-    *,
-    normalization: str = "separation_radius",
-    loss_shape: str = "quadratic",
-    beta: float = 1.0,
-    delta: float = 1.0,
+    contact: ContactFields, batch: CaseBatch, case: CaseData,
 ) -> TermResult:
-    """Contact-interval supervision with an explicit error scale.
-
-    ``normalization='separation_radius'`` is the historical behaviour.
-    ``normalization='interval_width'`` divides each label's outside distance by
-    its own interval width (floored at one cell), so the residual is measured
-    in contact cells.  ``loss_shape='smooth_l1'`` is a Huber loss in those
-    normalized units; ``beta`` is the fixed loss-balancing coefficient.
-    """
-    if normalization not in ("separation_radius", "interval_width", "charge_radius"):
-        raise LossError(f"unknown contact normalization {normalization!r}")
-    if loss_shape not in ("quadratic", "smooth_l1"):
-        raise LossError(f"unknown contact loss shape {loss_shape!r}")
-    if not math.isfinite(float(beta)) or float(beta) <= 0.0:
-        raise LossError("contact loss beta must be finite and positive")
-    if not math.isfinite(float(delta)) or float(delta) <= 0.0:
-        raise LossError("contact smooth-L1 delta must be finite and positive")
-
-    distance, low, up, count = _contact_outside_distance(contact, batch, case)
+    """Mean squared distance to the closed label interval, scaled by R0."""
+    distance, _, _, count = _contact_outside_distance(contact, batch, case)
     if count == 0:
         return TermResult(total=_zero(contact.radius), counts={"contact_data": 0})
-
-    width = up - low
-    cell_scale = torch.clamp(width, min=_contact_cell_width(case))
-    if normalization == "separation_radius":
-        scale = torch.full_like(distance, float(case.length_scale))
-    elif normalization == "charge_radius":
-        scale = torch.full_like(distance, float(case.charge_radius_m))
-    else:
-        scale = cell_scale
-    residual = distance / scale
-    if loss_shape == "quadratic":
-        loss = residual * residual
-    else:
-        magnitude = torch.abs(residual)
-        loss = torch.where(
-            magnitude <= float(delta),
-            0.5 * residual * residual,
-            float(delta) * (magnitude - 0.5 * float(delta)),
-        )
-    raw = loss.mean()
-    term = float(beta) * raw
-    cells = distance / cell_scale
+    loss = (distance / float(case.charge_radius_m)).square().mean()
     return TermResult(
-        total=term,
-        counts={"contact_data": count},
-        parts={
-            "contact_data": float(term.detach()),
-            "contact_data_raw": float(raw.detach()),
-            "contact_data_cells_rmse": float(
-                torch.sqrt(torch.mean(cells * cells)).detach()
-            ),
-        },
+        total=loss, counts={"contact_data": count},
+        parts={"contact_data": float(loss.detach())},
     )
 
 
@@ -556,52 +505,6 @@ def contact_violation_cells_rmse(
     scale = torch.clamp(up - low, min=_contact_cell_width(case))
     cells = distance / scale
     return float(torch.sqrt(torch.mean(cells * cells)).detach()), count
-
-
-def contact_point_loss(
-    contact: ContactFields,
-    batch: CaseBatch,
-    case: CaseData,
-    *,
-    scale: str = "separation_radius",
-) -> TermResult:
-    """Pointwise contact target from the spherical-shell alpha reconstruction.
-
-    ``batch.contact_reference`` is the derived sub-cell interface position.
-    The interval remains the data uncertainty and is not used in this term.
-    """
-    reference = getattr(batch, "contact_reference", None)
-    if reference is None:
-        raise LossError(
-            "point contact target requires contact_reference in the batch/cache"
-        )
-    radius = contact.radius.reshape(-1)
-    target = _flatten_checked("contact_reference", reference, radius.numel())
-    count = int(radius.numel())
-    if count == 0:
-        return TermResult(total=_zero(contact.radius), counts={"contact_data": 0})
-    if not bool(torch.isfinite(target).all()):
-        raise LossError("contact reference contains non-finite values")
-    if scale == "separation_radius":
-        denominator = float(case.length_scale)
-    elif scale == "cell_width":
-        denominator = _contact_cell_width(case)
-    else:
-        raise LossError(f"unknown contact point scale {scale!r}")
-    error = (radius - target) / float(denominator)
-    raw = torch.mean(error * error)
-    cells = (radius - target) / _contact_cell_width(case)
-    return TermResult(
-        total=raw,
-        counts={"contact_data": count},
-        parts={
-            "contact_data": float(raw.detach()),
-            "contact_data_raw": float(raw.detach()),
-            "contact_data_cells_rmse": float(
-                torch.sqrt(torch.mean(cells * cells)).detach()
-            ),
-        },
-    )
 
 
 def contact_point_rmse(
@@ -675,7 +578,6 @@ __all__ = [
     "combine_contact",
     "contact_data_loss",
     "contact_ic_loss",
-    "contact_point_loss",
     "contact_point_rmse",
     "contact_violation_cells_rmse",
     "contact_violation_rmse",

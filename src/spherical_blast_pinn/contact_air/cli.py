@@ -449,6 +449,9 @@ def _train_config(
     contact_data_weight: float | None = None,
 ) -> TrainConfig:
     training = dict(section.get("training", {}))
+    for key in ("contact_loss_beta", "contact_smooth_l1_delta"):
+        if key in training:
+            raise CommandError(f"Remove training.{key}; contact supervision uses squared interval distance")
     sampling = dict(section.get("sampling", {}))
     values = {
         "n_pde": int(sampling.get("n_pde", 512)),
@@ -458,6 +461,11 @@ def _train_config(
         "n_contact": int(sampling.get("n_contact", 128)),
         "loops": int(training.get("loops", 2000)),
         "learning_rate": float(training.get("learning_rate", 1.0e-4)),
+        "min_learning_rate": float(
+            training.get("min_learning_rate", 1.0e-5)
+        ),
+        "lr_schedule": str(training.get("lr_schedule", "constant")),
+        "lr_decay_loops": int(training.get("lr_decay_loops", 0)),
         "n_schedule": int(training.get("n_schedule", 2000)),
         "log_every": int(training.get("log_every", 50)),
         "checkpoint_every": int(training.get("checkpoint_every", 100)),
@@ -477,17 +485,13 @@ def _train_config(
             training.get("contact_data_weight", 1.0)
         ),
         "contact_normalization": str(
-            training.get("contact_normalization", "separation_radius")
+            training.get("contact_normalization", "charge_radius")
         ),
         "contact_ic_normalization": str(
             training.get("contact_ic_normalization", "separation_radius")
         ),
         "contact_loss_shape": str(
             training.get("contact_loss_shape", "quadratic")
-        ),
-        "contact_loss_beta": float(training.get("contact_loss_beta", 1.0)),
-        "contact_smooth_l1_delta": float(
-            training.get("contact_smooth_l1_delta", 1.0)
         ),
         "contact_target": str(training.get("contact_target", "interval")),
         "contact_point_scale": str(
@@ -698,6 +702,7 @@ def _apply_lr_overrides(trainer, args) -> None:
         for optimizer in (trainer.opt_contact, trainer.opt_air):
             for group in optimizer.param_groups:
                 group["lr"] = rate
+                group["initial_lr"] = rate
         print(f"learning rate overridden to {rate:.3e} for both optimizers")
     if args.contact_learning_rate is not None:
         trainer.set_contact_learning_rate(float(args.contact_learning_rate))
@@ -775,10 +780,6 @@ def command_train(args) -> int:
         "contact_normalization": str(train_config.contact_normalization),
         "contact_ic_normalization": train_config.contact_ic_normalization,
         "contact_loss_shape": str(train_config.contact_loss_shape),
-        "contact_loss_beta": float(train_config.contact_loss_beta),
-        "contact_smooth_l1_delta": float(
-            train_config.contact_smooth_l1_delta
-        ),
         "contact_target": str(train_config.contact_target),
         "contact_point_scale": str(train_config.contact_point_scale),
         "training_mode": str(train_config.training_mode),
@@ -786,6 +787,10 @@ def command_train(args) -> int:
         "joint_air_ic_source": train_config.joint_air_ic_source,
         "joint_pde_paths": train_config.joint_pde_paths,
         "physics_terms": str(train_config.physics_terms),
+        "lr_schedule": str(train_config.lr_schedule),
+        "min_learning_rate": float(train_config.min_learning_rate),
+        "lr_decay_loops": int(train_config.lr_decay_loops),
+        "gradient_clip": float(train_config.gradient_clip),
         "phase_weighting": "uniform",
         "n_schedule": int(train_config.n_schedule),
         "seed": int(train_config.seed),

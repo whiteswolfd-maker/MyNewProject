@@ -153,7 +153,7 @@ def _evaluation_settings(section: Mapping[str, Any]) -> EvaluationSettings:
 def _output_root(config: Config, section: Mapping[str, Any]) -> Path:
     payload = _experiment_payload(section)
     return _resolve(
-        config, payload.get("output_root", "outputs/contact_air_experiments")
+        config, payload.get("output_root", "outputs/contact_air_zeta")
     )
 
 
@@ -445,13 +445,9 @@ def command_plan_experiments(args) -> int:
         "manifest_path": str(manifest_path),
         "target_loops": target_loops,
         "case_id": case.case_id,
-        "gap_radius_range_m": (
-            None if settings.gap_radius_range_m is None
-            else list(settings.gap_radius_range_m)
-        ),
-        "gap_radius_quantile_range": (
-            None if settings.gap_radius_quantile_range is None
-            else list(settings.gap_radius_quantile_range)
+        "gap_zeta_range": (
+            None if settings.gap_zeta_range is None
+            else list(settings.gap_zeta_range)
         ),
     })
     output = (
@@ -592,16 +588,13 @@ def command_run_experiment(args) -> int:
     budget = float(args.budget)
     gap = bool(args.gap) or bool(payload.get("gap", {}).get("enabled", False))
     if gap:
-        if (
-            settings.gap_radius_range_m is None
-            and settings.gap_radius_quantile_range is None
-        ):
+        if settings.gap_zeta_range is None:
             raise ExperimentCommandError(
                 "gap run requested, but contact_air.experiments.gap is disabled"
             )
         if not math.isclose(budget, 1.0, rel_tol=0.0, abs_tol=1e-12):
             raise ExperimentCommandError(
-                "the spatial-gap experiment uses all 100 fixed sensors outside "
+                "the spatial-gap experiment uses all original points outside "
                 "the gap; budget must be 1.00"
             )
     elif budget_key(budget) not in {
@@ -782,12 +775,25 @@ def command_run_experiment(args) -> int:
     )
     log_mode = "a" if args.resume else "w"
     train_log = (run_dir / "train_log.jsonl").open(log_mode, encoding="utf-8")
+    validation_log = (run_dir / "validation_history.jsonl").open(
+        log_mode, encoding="utf-8"
+    )
 
     def on_loop(record: Mapping[str, Any]) -> None:
         train_log.write(json.dumps(record, default=_json_default) + "\n")
         train_log.flush()
 
+    def on_validation(loop: int, verdict: Mapping[str, Any]) -> None:
+        # Persist the complete validation report, not only the scalar score.
+        # This is monitoring history; no checkpoint is selected from it.
+        record = {"loop": int(loop), **dict(verdict)}
+        validation_log.write(
+            json.dumps(record, default=_json_default) + "\n"
+        )
+        validation_log.flush()
+
     trainer.on_loop = on_loop
+    trainer.on_validation = on_validation
     try:
         result = trainer.train(loops=getattr(args, "stop_at", None))
         validation = result["last_validation"]
@@ -849,11 +855,9 @@ def command_run_experiment(args) -> int:
                     for field in ("rho", "u", "p")
                 },
                 "note": (
-                    "the fraction is a count of fixed physical-radius sensors "
-                    "(100/50/10), not a fraction of cache rows.  A sensor missing "
-                    "at a time is omitted rather than replaced.  Contact labels, "
-                    "the shock trajectory, training times and initial/boundary "
-                    "conditions are common across the sensor budgets"
+                    "Per-frame fractions of valid original observations, nested "
+                    "along relative position. D excludes the same relative gap "
+                    "at each frame before training."
                 ),
             },
             "contact_labels": {
@@ -924,13 +928,9 @@ def command_run_experiment(args) -> int:
             "effective_weights": effective_weights,
             "budget_fraction": budget,
             "gap": gap,
-            "gap_radius_range_m": (
-                None if settings.gap_radius_range_m is None
-                else list(settings.gap_radius_range_m)
-            ),
-            "gap_radius_quantile_range": (
-                None if settings.gap_radius_quantile_range is None
-                else list(settings.gap_radius_quantile_range)
+            "gap_zeta_range": (
+                None if settings.gap_zeta_range is None
+                else list(settings.gap_zeta_range)
             ),
             "train_seed": train_seed,
             "init_seed": init_seed,
@@ -947,6 +947,12 @@ def command_run_experiment(args) -> int:
             "joint_air_ic_source": train_config.joint_air_ic_source,
             "contact_normalization": train_config.contact_normalization,
             "contact_ic_normalization": train_config.contact_ic_normalization,
+            "contact_loss_shape": train_config.contact_loss_shape,
+            "pressure_data_loss": train_config.pressure_data_loss,
+            "lr_schedule": train_config.lr_schedule,
+            "min_learning_rate": float(train_config.min_learning_rate),
+            "lr_decay_loops": int(train_config.lr_decay_loops),
+            "gradient_clip": float(train_config.gradient_clip),
             "joint_contact_physics": train_config.joint_contact_physics,
             "cli_learning_rate": getattr(train_options, "learning_rate", None),
             "cli_contact_learning_rate": getattr(train_options, "contact_learning_rate", None),
@@ -1021,6 +1027,7 @@ def command_run_experiment(args) -> int:
         raise
     finally:
         train_log.close()
+        validation_log.close()
 
 
 # ---------------------------------------------------------------------------
@@ -1562,7 +1569,7 @@ def _training_identity_snapshot(
             "n_pde", "n_ic", "n_right", "n_data", "n_contact", "loops",
             "learning_rate", "n_schedule", "seed", "gradient_clip",
             "contact_data_weight", "contact_normalization", "contact_ic_normalization",
-            "contact_loss_shape", "contact_loss_beta", "training_mode",
+            "contact_loss_shape", "training_mode",
         )
     }
     return {
@@ -2203,7 +2210,7 @@ def command_evaluate_split(args) -> int:
         report["gap"] = dict(gap_meta)
         report["note"] = (
             "continuous missing air-observation reconstruction inside one fixed "
-            "physical-radius interval.  The measured shock trajectory, "
+            "relative-coordinate interval.  The measured shock trajectory, "
             "training-side contact labels, initial and boundary conditions remain "
             "available; this is not blind extrapolation and not total-information "
             "removal."

@@ -50,10 +50,11 @@ def test_full_joint_shares_one_pde_and_keeps_other_flow_terms_isolated(tmp_path)
         assert torch.isfinite(grad).all() and grad.count_nonzero() > 0
 
 
-def test_r50_contact_losses_use_r0_without_moving_initial_target(tmp_path):
+def test_r50_contact_losses_use_charge_radius_without_moving_initial_target(tmp_path):
     trainer = _joint(tmp_path, "no_pde")
     case, batch = trainer._batches()[0]
     assert trainer.config.contact_normalization == "charge_radius"
+    assert trainer.config.contact_loss_shape == "quadratic"
     assert trainer.config.contact_ic_normalization == "charge_radius"
     _, terms = trainer._joint_terms(case, batch, lambda_pde=0.0, lambda_data=1.0)
 
@@ -287,11 +288,24 @@ def test_r50_frame_split_and_ordinary_train_entry(tmp_path, monkeypatch):
             derivative, torch.full_like(net_t, 1 / times.std())
         )
     metadata = read("run_metadata.json")
-    assert metadata["contact_ic_normalization"] == metadata["contact_normalization"] == "charge_radius"
+    assert metadata["contact_normalization"] == "charge_radius"
+    assert metadata["contact_ic_normalization"] == "charge_radius"
+    assert metadata["contact_loss_shape"] == "quadratic"
     normalization = metadata["data_accounting"]["normalisation"]
     assert normalization["air_fields"] == normalization["time_input"] == "zscore"
-    assert normalization["contact_interval"] == normalization["contact_ic"] == "charge_radius"
+    assert normalization["contact_interval"] == "charge_radius"
+    assert normalization["contact_ic"] == "charge_radius"
     assert not metadata["data_accounting"]["air_labels"]["initial_observations_in_pool"]
+    validation_history = [
+        json.loads(line)
+        for line in (run / "validation_history.jsonl").read_text(
+            encoding="utf-8"
+        ).splitlines()
+        if line.strip()
+    ]
+    assert [record["loop"] for record in validation_history] == [1]
+    assert all(record["qualified"] for record in validation_history)
+    assert all(record["cases"] for record in validation_history)
     assert read("run_status.json")["state"] == "paused"
     assert not (run / "validation_final_epoch.json").exists()
     assert not (run / "test_final_epoch.json").exists()
@@ -300,6 +314,14 @@ def test_r50_frame_split_and_ordinary_train_entry(tmp_path, monkeypatch):
     assert cli.main(test) != 0
     assert cli.main(train + ["--resume", str(run / "last.pt")]) == 0
     assert read("run_status.json")["state"] == "completed"
+    validation_history = [
+        json.loads(line)
+        for line in (run / "validation_history.jsonl").read_text(
+            encoding="utf-8"
+        ).splitlines()
+        if line.strip()
+    ]
+    assert [record["loop"] for record in validation_history] == [1, 2]
     assert read("run_metadata.json")["manifest_digest"] == manifest.metadata["manifest_digest"]
     assert not (run / "test_final_epoch.json").exists()
     access = read("label_access.json")

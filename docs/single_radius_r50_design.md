@@ -265,10 +265,10 @@ air observations             : 2,504,713
 | 测试 | 15% | 15 | 150 | 训练结束后独立评价 |
 
 整块分配会造成取整差异，实际数量以清单为准。`holdout_fraction: 0` 禁止
-再次从训练集尾部切出验证帧。对照实验的 100%、50%、10% 指 100、50、10 个
-固定物理半径传感器，不是完整候选池记录数的比例。三个子集嵌套，100% 集合
-覆盖全部 682 个有效训练空气帧。各档共享接触训练标签、训练时刻、固定验证点
-和固定测试点。主入口不自动启动另外两档训练。
+再次从训练集尾部切出验证帧。A、B、C 在各非初始训练帧按当帧全部有效原始点的
+100%、50%、10% 建立嵌套子集，每帧至少保留一个原始点。D 组移除各帧有效域
+相对坐标 [0.45, 0.55] 内的流场观测。四组共用固定测试行。
+普通 train 仅运行 A 组完整 PINN。详见[对照实验指南](contact_air_experiment_guide.md)。
 
 这是已知激波轨迹条件下的同工况重构。给定轨迹、时间范围和方程配点
 仍覆盖完整时段，验证和测试集的流场与接触标签不进入参数更新。
@@ -469,10 +469,8 @@ L_flow = λ_pde * L_pde_air
 ```text
 L_contact = w_c * L_interval + L_contact_ic + λ_pde * L_pde_contact
 L_contact_ic = ((R_c(t0) - Rc0) / R0)^2
-L_interval = mean_i [
-    (ReLU(low_i - R_c,i)/R0)^2
-  + (ReLU(R_c,i - up_i)/R0)^2
-]
+d_i = ReLU(low_i - R_c,i) + ReLU(R_c,i - up_i)
+L_interval = mean_i ((d_i / R0)^2)
 ```
 
 当前：
@@ -481,8 +479,7 @@ L_interval = mean_i [
 w_c = contact_data_weight = 1.0
 contact_normalization = charge_radius (R0)
 contact_ic_normalization = charge_radius (R0)
-loss_shape = quadratic
-beta = 1.0
+contact_loss_shape = quadratic
 ```
 
 `r50_joint.yaml` 启用 `training.joint_contact_physics: true`。每个算例单独在
@@ -605,10 +602,9 @@ p:   mean_valid(((p-p_data)/σ_p)^2)
 
 ### 7.6 接触损失的尺度
 
-区间内为零，区间外才有惩罚。主配置用原始半径 `R0` 作为两项位置误差的
-共同参考长度。这个选择使同样大小的位置偏差在平方前采用相同尺度。
-`R0` 也是输出映射的下界，`Rc0` 是 `t0` 时刻的理论位置目标。
-训练日志中的 `contact_data_cells_rmse` 以单元宽度计，仅用于诊断。
+预测落在区间内时损失为零，越界时以预测位置到最近区间端点的距离计误差。
+接触区间和初值损失都使用 `R0` 归一化。`Rc0` 是初始时刻的理论位置目标。
+以单元宽度为单位的越界 RMSE 仅用于诊断。
 
 ---
 
@@ -643,8 +639,8 @@ n_contact = 983
 ```text
 dtype          : float64
 optimizer      : Adam, ContactNet 和 AirNet 各一个
-learning rate  : 1e-4 (both)
-gradient_clip  : 0
+learning rate  : 1e-4 -> 1e-5, cosine over 6600 loops (both)
+gradient_clip  : 10.0 per network
 internal_random_state : reproducibility/resume only
 loops          : 6600 total
 n_schedule     : 3300
@@ -660,10 +656,15 @@ validate_every : 100
 3. 接触分支对空气量及其导数截断梯度，用接触损失反传。
 4. 检查两侧梯度后更新两个 Adam 优化器。
 
-结果写入 `outputs/r50_joint_r0_losses`。每 100 轮使用固定验证集记录泛化
+结果写入 `outputs/r50_joint_zeta`。每 100 轮使用固定验证集记录泛化
 指标。最终结果取 6600 轮训练结束时的模型；不做轮次选择，中间训练状态仅用于
 断点续训。
 恢复时核对划分清单、训练配置、数据和检查点身份，并恢复网络参数、优化器和随机数状态。
+
+Adam 学习率调度与 `n_schedule` 的损失权重调度是两个独立机制。前者覆盖
+完整 6600 轮并在末轮降到 `1e-5`；后者控制数据项和 PDE 项的权重，前 3300 轮
+完成后保持端点。两者均在循环日志中记录实际值。每轮在优化器更新前按网络
+分别裁剪梯度，并记录裁剪前后的范数。
 
 ```bash
 # 第一段：0 -> 3300
@@ -671,12 +672,12 @@ PYTHONPATH=src python -m spherical_blast_pinn.contact_air.cli train \
   --config configs/contact_air/r50_joint.yaml --cases all
 
 # 保存 3300 快照（保留该阶段末尾状态）
-cp outputs/r50_joint_r0_losses/last.pt outputs/r50_joint_r0_losses/last_3300.pt
+cp outputs/r50_joint_zeta/last.pt outputs/r50_joint_zeta/last_3300.pt
 
 # 第二段：3300 -> 6600；resume 的目标是绝对总轮数
 PYTHONPATH=src python -m spherical_blast_pinn.contact_air.cli train \
   --config configs/contact_air/r50_joint.yaml --cases all \
-  --resume outputs/r50_joint_r0_losses/last_3300.pt --max-loops 6600
+  --resume outputs/r50_joint_zeta/last_3300.pt --max-loops 6600
 ```
 
 `training.loops` 记录总计划 6600 轮。`first_stage_loops` 设置首次暂停位置，

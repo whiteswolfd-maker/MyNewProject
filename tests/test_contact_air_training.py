@@ -22,18 +22,21 @@ from spherical_blast_pinn.contact_air.trainer import (
 
 def _trainer(tmp_path, *, cases=None, holdout=0.3, external=None,
              time_reference_s=1.0, contact_data_weight=1.0, log_every=1,
-             time_input_mode="legacy", similarity_input_divisor=64.0):
+             time_input_mode="legacy", similarity_input_divisor=64.0,
+             config_overrides=None):
     cases = cases or [
         synthetic_case_for(0.05, case_id="r050", n_frames=11, n_radial=1600),
         synthetic_case_for(0.08, case_id="r080", n_frames=11, n_radial=1600),
     ]
-    config = TrainConfig(
+    values = dict(
         n_pde=8, n_ic=4, n_right=4, n_data=8, n_contact=6,
-        loops=2, learning_rate=1.0e-3, log_every=log_every, checkpoint_every=0,
-        validate_every=0, seed=11, validation_holdout_fraction=holdout,
-        validation_data_points=8, validation_contact_points=6,
-        contact_data_weight=contact_data_weight,
+        loops=2, learning_rate=1.0e-3, log_every=log_every,
+        checkpoint_every=0, validate_every=0, seed=11,
+        validation_holdout_fraction=holdout, validation_data_points=8,
+        validation_contact_points=6, contact_data_weight=contact_data_weight,
     )
+    values.update(dict(config_overrides or {}))
+    config = TrainConfig(**values)
     return AlternatingTrainer(
         cases=cases, contact_net=ContactNet(
             width=8, depth=1, time_reference_s=time_reference_s,
@@ -278,6 +281,81 @@ def test_training_log_records_the_actual_learning_rate(tmp_path):
     assert record["learning_rate"] == pytest.approx(1.0e-3)
     assert record["contact_learning_rate"] == pytest.approx(1.0e-3)
     assert record["air_learning_rate"] == pytest.approx(1.0e-3)
+
+
+def test_cosine_learning_rate_schedule_reaches_the_configured_floor(tmp_path):
+    trainer = _trainer(
+        tmp_path,
+        config_overrides={
+            "loops": 3,
+            "learning_rate": 1.0e-3,
+            "min_learning_rate": 1.0e-4,
+            "lr_schedule": "cosine",
+            "lr_decay_loops": 3,
+        },
+    )
+    assert trainer.effective_learning_rates() == {
+        "contact": pytest.approx(1.0e-3),
+        "air": pytest.approx(1.0e-3),
+    }
+    trainer.loop = 1
+    trainer._apply_learning_rate_schedule()
+    midpoint = trainer.effective_learning_rates()
+    assert midpoint["contact"] == pytest.approx(5.5e-4)
+    assert midpoint["air"] == pytest.approx(5.5e-4)
+    trainer.loop = 2
+    trainer._apply_learning_rate_schedule()
+    assert trainer.effective_learning_rates() == {
+        "contact": pytest.approx(1.0e-4),
+        "air": pytest.approx(1.0e-4),
+    }
+
+
+def test_gradient_clipping_records_the_requested_limit(tmp_path):
+    trainer = _trainer(
+        tmp_path,
+        config_overrides={"gradient_clip": 10.0},
+    )
+    contact_parameter = next(trainer.contact_net.parameters())
+    air_parameter = next(trainer.air_net.parameters())
+    contact_parameter.grad = torch.full_like(contact_parameter, 20.0)
+    air_parameter.grad = torch.full_like(air_parameter, 1.0)
+    metrics = trainer._clip()
+    assert metrics["contact"]["gradient_clip_limit"] == pytest.approx(10.0)
+    assert metrics["contact"]["gradient_norm_before_clip"] is not None
+    assert metrics["contact"]["gradient_norm_after_clip"] == pytest.approx(10.0)
+    assert metrics["air"]["gradient_norm_before_clip"] is not None
+    assert metrics["air"]["gradient_norm_after_clip"] == pytest.approx(
+        metrics["air"]["gradient_norm_before_clip"]
+    )
+
+
+def test_resume_rejects_a_changed_learning_rate_schedule(tmp_path):
+    trainer = _trainer(
+        tmp_path,
+        config_overrides={
+            "lr_schedule": "cosine",
+            "lr_decay_loops": 2,
+        },
+    )
+    path = trainer.save(tmp_path / "cosine.pt")
+    same = _trainer(
+        tmp_path / "same",
+        config_overrides={
+            "lr_schedule": "cosine",
+            "lr_decay_loops": 2,
+        },
+    )
+    assert same.load(path)["loop"] == 0
+    different = _trainer(
+        tmp_path / "different",
+        config_overrides={
+            "lr_schedule": "cosine",
+            "lr_decay_loops": 3,
+        },
+    )
+    with pytest.raises(TrainingError, match="lr_decay_loops"):
+        different.load(path)
 
 
 def _optimizer_state_copy(optimizer):

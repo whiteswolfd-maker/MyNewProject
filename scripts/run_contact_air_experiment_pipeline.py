@@ -18,12 +18,10 @@ all     audit -> split -> plan (the long matrix is deliberately not
 from __future__ import annotations
 
 import argparse
-import json
 import os
 import subprocess
 import sys
 from pathlib import Path
-from typing import Any
 
 ROOT = Path(__file__).resolve().parents[1]
 SOURCE = ROOT / "src"
@@ -36,10 +34,12 @@ def _config_paths(config: Path) -> tuple[Path, Path]:
     loaded = load_config(config)
     section = loaded.section("contact_air")
     payload = dict(section.get("experiments", {}) or {})
-    root = Path(str(payload.get("output_root", "outputs/contact_air_experiments")))
+    root = Path(str(payload.get("output_root", "outputs/contact_air_zeta")))
     if not root.is_absolute():
         root = loaded.root / root
-    return root / "split" / "split_manifest.npz", root / "matrix_plan_final.json"
+    gap = bool(payload.get("gap", {}).get("enabled", False))
+    name = "matrix_plan_gap_final.json" if gap else "matrix_plan_final.json"
+    return root / "split" / "split_manifest.npz", root / name
 
 
 def _run(command: list[str], dry_run: bool) -> int:
@@ -120,36 +120,10 @@ def main(argv: list[str] | None = None) -> int:
         )
 
     def stage_test() -> int:
-        if not plan.is_file():
-            raise SystemExit(f"matrix plan {plan} does not exist")
-        payload: dict[str, Any] = json.loads(plan.read_text(encoding="utf-8"))
-        for spec in payload.get("official", []):
-            run_dir = Path(str(spec["output_dir"]))
-            if not run_dir.is_absolute():
-                run_dir = ROOT / run_dir
-            required_checkpoint = "last.pt"
-            if not (run_dir / required_checkpoint).is_file():
-                print(
-                    f"[skip] {spec['experiment_id']}: "
-                    f"no {required_checkpoint}"
-                )
-                continue
-            splits = ["validation", "test"]
-            if bool(spec.get("gap")):
-                splits.append("gap")
-            for split in splits:
-                code = _run(
-                    _cli(
-                        "evaluate-split", "--config", str(config),
-                        "--manifest", str(manifest),
-                        "--experiment-dir", str(run_dir),
-                        "--split", split, "--protocol", "final_epoch",
-                    ),
-                    args.dry_run,
-                )
-                if code:
-                    return code
-        return 0
+        return _run([
+            sys.executable, str(ROOT / "scripts" / "evaluate_experiment_matrix.py"),
+            "--config", str(config), "--manifest", str(manifest), "--plan", str(plan),
+        ], args.dry_run)
 
     stages = {
         "audit": stage_audit,
