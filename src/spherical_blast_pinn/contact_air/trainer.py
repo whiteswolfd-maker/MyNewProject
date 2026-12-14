@@ -39,8 +39,6 @@ from .losses import (
     combine_contact,
     contact_data_loss,
     contact_ic_loss,
-    contact_point_loss,
-    contact_point_rmse,
     contact_violation_cells_rmse,
     contact_violation_rmse,
     data_coordinates,
@@ -312,14 +310,6 @@ class TrainConfig:
     validation_holdout_fraction: float = 0.3
     validation_data_points: int = 256
     validation_contact_points: int = 256
-    contact_data_weight: float = 1.0
-    contact_normalization: str = "separation_radius"
-    contact_ic_normalization: str = "separation_radius"
-    contact_loss_shape: str = "quadratic"
-    contact_loss_beta: float = 1.0
-    contact_smooth_l1_delta: float = 1.0
-    contact_target: str = "interval"
-    contact_point_scale: str = "separation_radius"
     training_mode: str = "alternating"
     pressure_data_loss: str = "linear"
     physics_terms: str = "full"
@@ -373,43 +363,6 @@ class TrainConfig:
         for name in ("validation_data_points", "validation_contact_points"):
             if int(getattr(self, name)) < 0:
                 raise TrainingError(f"{name} must be non-negative")
-        if not math.isfinite(float(self.contact_data_weight)) or float(
-            self.contact_data_weight
-        ) < 0.0:
-            raise TrainingError("contact_data_weight must be finite and non-negative")
-        if self.contact_normalization not in (
-            "separation_radius", "interval_width", "charge_radius"
-        ):
-            raise TrainingError(
-                "contact_normalization must be 'separation_radius', "
-                "'interval_width' or 'charge_radius'"
-            )
-        if self.contact_ic_normalization not in ("separation_radius", "charge_radius"):
-            raise TrainingError(
-                "contact_ic_normalization must be 'separation_radius' or 'charge_radius'"
-            )
-        if self.contact_loss_shape not in ("quadratic", "smooth_l1"):
-            raise TrainingError(
-                "contact_loss_shape must be 'quadratic' or 'smooth_l1'"
-            )
-        if not math.isfinite(float(self.contact_loss_beta)) or float(
-            self.contact_loss_beta
-        ) <= 0.0:
-            raise TrainingError("contact_loss_beta must be finite and positive")
-        if not math.isfinite(float(self.contact_smooth_l1_delta)) or float(
-            self.contact_smooth_l1_delta
-        ) <= 0.0:
-            raise TrainingError(
-                "contact_smooth_l1_delta must be finite and positive"
-            )
-        if self.contact_target not in ("interval", "point"):
-            raise TrainingError(
-                "contact_target must be 'interval' or 'point'"
-            )
-        if self.contact_point_scale not in ("separation_radius", "cell_width"):
-            raise TrainingError(
-                "contact_point_scale must be 'separation_radius' or 'cell_width'"
-            )
         if self.training_mode not in ("alternating", "joint"):
             raise TrainingError(
                 "training_mode must be 'alternating' or 'joint'"
@@ -456,8 +409,6 @@ def describe_matches(saved: Mapping[str, Any] | None, current: Mapping[str, Any]
         "time_origin_rule": "zero",
         "time_scale_rule": "time_reference_s",
         "similarity_input_divisor": 64.0,
-        "time_features": "linear",
-        "chebyshev_degree": 0,
     }
     normalized = dict(saved)
     normalized_current = dict(current)
@@ -639,9 +590,10 @@ class AlternatingTrainer:
         self.opt_air = torch.optim.Adam(
             self.air_net.parameters(), lr=float(config.learning_rate)
         )
-        for optimizer in (self.opt_contact, self.opt_air):
-            for group in optimizer.param_groups:
-                group["initial_lr"] = float(config.learning_rate)
+        for group in self.opt_contact.param_groups:
+            group["initial_lr"] = float(config.learning_rate)
+        for group in self.opt_air.param_groups:
+            group["initial_lr"] = float(config.learning_rate)
         self.generator = torch.Generator().manual_seed(int(config.seed))
         seed_everything(config.seed)
         self.loop = 0
@@ -1040,9 +992,7 @@ class AlternatingTrainer:
                 t0.reshape(-1, 1), r00, rs0, ds0, closure,
                 time_input=case.time_input, create_graph=True,
             )
-            ic = contact_ic_loss(
-                c0, case, normalization=self.config.contact_ic_normalization,
-            )
+            ic = contact_ic_loss(c0, case)
         else:
             ic = None
         if plan.interface and batch.t_pde.numel():
@@ -1066,19 +1016,7 @@ class AlternatingTrainer:
                 batch.t_contact.reshape(-1, 1), r0c, rsc, dsc, closure,
                 time_input=case.time_input, create_graph=True,
             )
-            if self.config.contact_target == "point":
-                data = contact_point_loss(
-                    c_contact, batch, case,
-                    scale=self.config.contact_point_scale,
-                )
-            else:
-                data = contact_data_loss(
-                    c_contact, batch, case,
-                    normalization=self.config.contact_normalization,
-                    loss_shape=self.config.contact_loss_shape,
-                    beta=self.config.contact_loss_beta,
-                    delta=self.config.contact_smooth_l1_delta,
-                )
+            data = contact_data_loss(c_contact, batch, case)
         else:
             data = TermResult(
                 total=self._zero,
@@ -1099,7 +1037,6 @@ class AlternatingTrainer:
                 pde=terms["pde"], ic=terms["contact_ic"],
                 interface=terms["interface"], data=terms["contact_data"],
                 lambda_pde=lambda_pde, lambda_data=lambda_data,
-                contact_data_weight=self.config.contact_data_weight,
             )
         data_total = terms["contact_data"]
         total = torch.zeros(
@@ -1124,11 +1061,7 @@ class AlternatingTrainer:
                 1.0 if self.term_plan.name in ("ann", "data_only")
                 else float(lambda_data)
             )
-            total = total + (
-                coefficient
-                * float(self.config.contact_data_weight)
-                * data_total.total
-            )
+            total = total + coefficient * data_total.total
             counts.update(data_total.counts)
             parts.update(data_total.parts)
         return TermResult(total=total, counts=counts, parts=parts)
@@ -1141,7 +1074,7 @@ class AlternatingTrainer:
 
         ``objective="contact_data_only"`` is an explicit diagnostic ablation:
         the backward target is only
-        ``lambda_data * contact_data_weight * L_contact_data``.  The PDE, IC
+        ``lambda_data * L_contact_data``.  The PDE, IC
         and interface terms are still evaluated and returned for logging, but
         they are not part of the backward graph.  The default ``"full"`` path
         is unchanged.  It is a diagnostic, not the ``ann`` experiment
@@ -1168,7 +1101,6 @@ class AlternatingTrainer:
                     pde=zero, ic=zero, interface=zero,
                     data=terms["contact_data"],
                     lambda_pde=lambda_pde, lambda_data=lambda_data,
-                    contact_data_weight=self.config.contact_data_weight,
                 ))
             else:
                 contact_results.append(self._combine_contact_plan(
@@ -1335,18 +1267,7 @@ class AlternatingTrainer:
                 batch.t_contact.reshape(-1, 1), r0c, rsc, dsc, closure,
                 time_input=case.time_input, create_graph=True,
             )
-            contact_data = contact_data_loss(
-                c_contact, batch, case,
-                normalization=self.config.contact_normalization,
-                loss_shape=self.config.contact_loss_shape,
-                beta=self.config.contact_loss_beta,
-                delta=self.config.contact_smooth_l1_delta,
-            )
-            contact = TermResult(
-                total=float(self.config.contact_data_weight) * contact_data.total,
-                counts=dict(contact_data.counts),
-                parts=dict(contact_data.parts),
-            )
+            contact = contact_data_loss(c_contact, batch, case)
         else:
             contact = zero
         if use_contact_ic:
@@ -1357,9 +1278,7 @@ class AlternatingTrainer:
                 t0, *self._contact_inputs(case, t0), closure,
                 time_input=case.time_input, create_graph=True,
             )
-            ic = contact_ic_loss(
-                c0, case, normalization=self.config.contact_ic_normalization,
-            )
+            ic = contact_ic_loss(c0, case)
             contact = TermResult(
                 total=contact.total + ic.total,
                 counts={**contact.counts, **ic.counts},
@@ -1439,15 +1358,6 @@ class AlternatingTrainer:
             "total_loss": float(total.detach()),
             "physics_terms": self.config.physics_terms,
             "phase_weighting": "uniform",
-            "contact_normalization": self.config.contact_normalization,
-            "contact_ic_normalization": self.config.contact_ic_normalization,
-            "contact_loss_shape": self.config.contact_loss_shape,
-            "contact_loss_beta": float(self.config.contact_loss_beta),
-            "contact_smooth_l1_delta": float(
-                self.config.contact_smooth_l1_delta
-            ),
-            "contact_target": self.config.contact_target,
-            "contact_point_scale": self.config.contact_point_scale,
             "lambda_pde": effective_pde,
             "lambda_data": effective_data,
             "lr_schedule": self.config.lr_schedule,
@@ -1489,15 +1399,6 @@ class AlternatingTrainer:
             "loop": self.loop,
             "physics_terms": self.config.physics_terms,
             "phase_weighting": "uniform",
-            "contact_normalization": self.config.contact_normalization,
-            "contact_ic_normalization": self.config.contact_ic_normalization,
-            "contact_loss_shape": self.config.contact_loss_shape,
-            "contact_loss_beta": float(self.config.contact_loss_beta),
-            "contact_smooth_l1_delta": float(
-                self.config.contact_smooth_l1_delta
-            ),
-            "contact_target": self.config.contact_target,
-            "contact_point_scale": self.config.contact_point_scale,
             "term_plan": self.term_plan.as_dict(joint=self.config.joint_pde_paths == "separate"),
             "air_stage_update": self.last_air_update_status,
             "contact_stage_update": self.last_contact_update_status,
@@ -1510,10 +1411,7 @@ class AlternatingTrainer:
                 "contact_pde": lambda_pde if self.term_plan.pde else None,
                 "contact_ic": 1.0,
                 "contact_interface": 1.0 if self.term_plan.interface else None,
-                "contact_data": (
-                    float(lambda_data) * float(self.config.contact_data_weight)
-                    if self.term_plan.contact_data else None
-                ),
+                "contact_data": lambda_data if self.term_plan.contact_data else None,
             },
             "lambda_pde": lambda_pde,
             "lambda_data": lambda_data,
@@ -1610,7 +1508,6 @@ class AlternatingTrainer:
             air = self._air_errors(case, batch)
             violation = None
             cells_violation = None
-            point_violation = None
             n_contact = 0
             if batch.t_contact.numel():
                 with torch.enable_grad():
@@ -1625,10 +1522,6 @@ class AlternatingTrainer:
                 cells_violation, _ = contact_violation_cells_rmse(
                     c_fields, batch, case
                 )
-                point_violation, _ = contact_point_rmse(
-                    c_fields, batch, case,
-                    scale=self.config.contact_point_scale,
-                )
             available = [
                 value for value in (air["air_rmse"], violation) if value is not None
             ]
@@ -1639,7 +1532,6 @@ class AlternatingTrainer:
                 **air,
                 "contact_violation": violation,
                 "contact_violation_cells": cells_violation,
-                "contact_point_rmse": point_violation,
                 "n_contact": n_contact,
                 "score": score,
             })
@@ -1671,7 +1563,6 @@ class AlternatingTrainer:
             record["learning_rate"] = rates["contact"]
             record["contact_learning_rate"] = rates["contact"]
             record["air_learning_rate"] = rates["air"]
-            record["contact_data_weight"] = float(self.config.contact_data_weight)
             records.append(record)
             if self.on_loop is not None:
                 self.on_loop(record)
@@ -2020,39 +1911,6 @@ class AlternatingTrainer:
                 f"{path}: checkpoint lr_schedule={saved!r} does not match the "
                 f"current {current!r}; the optimizer schedule changed"
             )
-        saved_contact_weight = saved_config.get("contact_data_weight", 1.0)
-        if float(saved_contact_weight) != float(self.config.contact_data_weight):
-            raise TrainingError(
-                f"{path}: checkpoint contact_data_weight="
-                f"{saved_contact_weight!r} does not match the current "
-                f"{self.config.contact_data_weight!r}; pass the same "
-                "--contact-data-weight (or configure it) before resuming"
-            )
-        for key, default in (
-            ("contact_normalization", "separation_radius"),
-            ("contact_ic_normalization", "separation_radius"),
-            ("contact_loss_shape", "quadratic"),
-            ("contact_target", "interval"),
-            ("contact_point_scale", "separation_radius"),
-        ):
-            saved = saved_config.get(key, default)
-            current = getattr(self.config, key)
-            if str(saved) != str(current):
-                raise TrainingError(
-                    f"{path}: checkpoint {key}={saved!r} does not match the "
-                    f"current {current!r}; the contact-loss convention changed"
-                )
-        for key, default in (
-            ("contact_loss_beta", 1.0),
-            ("contact_smooth_l1_delta", 1.0),
-        ):
-            saved = saved_config.get(key, default)
-            current = getattr(self.config, key)
-            if float(saved) != float(current):
-                raise TrainingError(
-                    f"{path}: checkpoint {key}={saved!r} does not match the "
-                    f"current {current!r}; the contact-loss convention changed"
-                )
         saved = saved_config.get("pressure_data_loss", "linear")
         current = self.config.pressure_data_loss
         if str(saved) != str(current):

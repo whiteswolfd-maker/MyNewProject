@@ -1,11 +1,10 @@
 """Shared ContactNet and AirNet.
 
-``ContactNet`` maps physical time ``t`` to ``R_c``.  ``R_c`` is parameterised
-as ``R_s(t) * sigmoid(raw)`` so it stays inside the identified external shock;
-``dR_c/dt`` is formed from the full product rule, including the measured
-``dR_s/dt = D_s`` and the autograd derivative of ``raw``.  ``R0`` is used only
-as the physical lower bound in the ``bounded_rs`` geometry, never as an MLP
-input.  ``AirNet`` maps ``(zeta, t)`` to ``(rho, u, p)``;
+``ContactNet`` maps physical time ``t`` to ``R_c`` with the shifted-positive
+softplus constraint ``R_c = R0 * (1 + softplus(raw))`` from the interval-
+constrained interface PINN.  ``dR_c/dt`` is obtained by autograd.  ``R0`` is a
+fixed physical shift, never an MLP input.  ``AirNet`` maps ``(zeta, t)`` to
+``(rho, u, p)``;
 ``e = p/((gamma_a-1) rho)`` is derived.
 
 The two networks share parameters across all training radii.  They support three
@@ -227,15 +226,18 @@ class _TimeNetwork(nn.Module):
 
 
 class ContactNet(_TimeNetwork):
-    """``t -> R_c``; ``R0`` is only the bounded_rs physical lower bound."""
+    """``t -> R_c`` using the shifted-positive softplus radius transform.
+
+    This is the shifted-positive constraint from the interval-constrained
+    interface PINN: ``R_c = R0 * (1 + softplus(raw))``.  The explicit R0 shift
+    encodes expansion beyond the initial charge radius and guarantees a
+    positive radius without bounding the upper end by the shock radius.
+    """
 
     def __init__(self, *, width: int = 50, depth: int = 5, dtype=torch.float64,
                  device="cpu", time_reference_s: float = 1.0,
                  time_input_mode: str = "legacy",
-                 similarity_input_divisor: float = SIMILARITY_INPUT_DIVISOR_DEFAULT,
-                 contact_output: str = "sigmoid_rs",
-                 time_features: str = "linear",
-                 chebyshev_degree: int = 0) -> None:
+                 similarity_input_divisor: float = SIMILARITY_INPUT_DIVISOR_DEFAULT) -> None:
         super().__init__(time_input_mode, dtype, device)
         if not math.isfinite(float(time_reference_s)) or float(time_reference_s) <= 0.0:
             raise ModelError("time_reference_s must be finite and positive")
@@ -243,59 +245,7 @@ class ContactNet(_TimeNetwork):
         self.device = device
         self.time_reference_s = float(time_reference_s)
         self.similarity_input_divisor = _validate_divisor(similarity_input_divisor)
-        if contact_output not in (
-            "sigmoid_rs", "softplus_shift", "bounded_rs"
-        ):
-            raise ModelError(
-                "contact_output must be 'sigmoid_rs', 'softplus_shift' "
-                "or 'bounded_rs'"
-            )
-        if time_features not in ("linear", "log1p", "sqrt", "chebyshev"):
-            raise ModelError(
-                "time_features must be 'linear', 'log1p', 'sqrt' or 'chebyshev'"
-            )
-        degree = int(chebyshev_degree)
-        if time_features == "chebyshev" and degree < 1:
-            raise ModelError(
-                "chebyshev time features require chebyshev_degree >= 1"
-            )
-        if time_features != "chebyshev" and degree != 0:
-            raise ModelError(
-                "chebyshev_degree is only valid with time_features='chebyshev'"
-            )
-        self.contact_output = contact_output
-        self.time_features = time_features
-        self.chebyshev_degree = degree
-        if time_features == "linear":
-            input_dim = 1
-        elif time_features == "chebyshev":
-            input_dim = degree
-        else:
-            input_dim = 2
-        self.net = _mlp(input_dim, width, depth, dtype=dtype, device=device)
-        if time_features == "chebyshev":
-            self.poly = nn.Linear(input_dim, 1, dtype=dtype, device=device)
-            nn.init.zeros_(self.poly.weight)
-            nn.init.zeros_(self.poly.bias)
-        else:
-            self.poly = None
-
-    def _features(self, t_scaled: torch.Tensor) -> torch.Tensor:
-        if self.time_features == "linear":
-            return t_scaled
-        if self.time_features == "chebyshev":
-            x = 2.0 * torch.clamp(t_scaled, min=0.0, max=1.0) - 1.0
-            terms = [x]
-            previous, current = torch.ones_like(x), x
-            for _ in range(2, self.chebyshev_degree + 1):
-                previous, current = current, 2.0 * x * current - previous
-                terms.append(current)
-            return torch.cat(terms, dim=-1)
-        if self.time_features == "log1p":
-            extra = torch.log1p(torch.clamp(t_scaled, min=0.0)) / math.log(2.0)
-        else:  # sqrt
-            extra = torch.sqrt(torch.clamp(t_scaled, min=0.0) + 1.0e-6)
-        return torch.cat([t_scaled, extra], dim=-1)
+        self.net = _mlp(1, width, depth, dtype=dtype, device=device)
 
     def forward(
         self,
@@ -322,31 +272,13 @@ class ContactNet(_TimeNetwork):
         # autograd graph, so raw_t below is still d(raw)/dt in 1/s and speed
         # stays m/s.
         t_scaled = self.scaled_time(t_leaf, time_input)
-        features = self._features(t_scaled)
-        raw = self.net(features)
-        if self.poly is not None:
-            raw = raw + self.poly(features)
+        raw = self.net(t_scaled)
         raw_t = torch.autograd.grad(
             raw.sum(), t_leaf, create_graph=create_graph, retain_graph=create_graph
         )[0]
         s = torch.sigmoid(raw)
-        if self.contact_output == "sigmoid_rs":
-            radius = rs_in * s
-            # Full product rule: R_s(t) sigmoid(raw(t)).
-            speed = ds_in * s + rs_in * s * (1.0 - s) * raw_t
-        elif self.contact_output == "softplus_shift":
-            # Paper-style direct radius.  softplus(raw) is dimensionless, so
-            # it is scaled by R0 before adding to the physical lower bound.
-            radius = r0_in * (1.0 + F.softplus(raw))
-            speed = r0_in * s * raw_t
-        else:
-            # Lower-bounded and upper-bounded moving-domain form:
-            #   R0 < R_c < R_s, no hard cap and no zero-gradient branch.
-            # The paper's charge-radius lower bound is retained; the upper
-            # bound is the identified shock, required because the air layer
-            # ends at R_s.
-            radius = r0_in + (rs_in - r0_in) * s
-            speed = ds_in * s + (rs_in - r0_in) * s * (1.0 - s) * raw_t
+        radius = r0_in * (1.0 + F.softplus(raw))
+        speed = r0_in * s * raw_t
         V = closure.V_sep * (radius / closure.R_sep) ** 3
         pressure = closure.pressure(V)
         if not bool(torch.isfinite(radius).all() and torch.isfinite(speed).all()):
@@ -360,15 +292,9 @@ class ContactNet(_TimeNetwork):
         return {
             "name": "ContactNet",
             "inputs": ["t_s"],
-            "r0_geometry_role": "physical lower bound in bounded_rs",
-            "geometry": {
-                "sigmoid_rs": "R_c = R_s(t) * sigmoid(raw)",
-                "softplus_shift": "R_c = R0 * (1 + softplus(raw))",
-                "bounded_rs": "R_c = R0 + (R_s(t)-R0)*sigmoid(raw)",
-            }[self.contact_output],
-            "contact_output": self.contact_output,
-            "time_features": self.time_features,
-            "chebyshev_degree": self.chebyshev_degree,
+            "r0_geometry_role": "explicit lower shift in shifted-positive softplus",
+            "geometry": "R_c = R0 * (1 + softplus(raw))",
+            "contact_output": "shifted_positive_softplus",
             "width": self.net[0].out_features,
             "depth": sum(isinstance(m, nn.Linear) for m in self.net) - 1,
             "parameters": sum(p.numel() for p in self.parameters()),

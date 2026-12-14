@@ -5,7 +5,7 @@
 # Rs and Ds are common external inputs, not model predictions.
 #
 # This file inherits the complete main PINN configuration, including:
-#   - ContactNet 6x100, AirNet 10x64, tanh, bounded_rs and zeta mapping;
+#   - ContactNet 6x100, AirNet 10x64, tanh, shifted-positive softplus and zeta mapping;
 #   - zscore time/field normalization and positive output transforms;
 #   - joint training, precursor air IC, interface and finite-Mach RH terms;
 #   - 6600 loops, n_schedule=3300, n_pde=2048, n_data/n_right=512, n_ic=64;
@@ -16,7 +16,7 @@
 #   no_pde : initial/interface/RH/data terms, with PDE residuals disabled
 #   full   : the complete main PINN
 #
-# A/B/C use 100/50/10 nested fixed physical-radius sensors.  D is the separate
+# A/B/C use 100%/50%/10% nested original points per frame.  D is the separate
 # spatial-gap config and uses the same three modes and 6600-loop budget.
 inherits: ../r50_joint.yaml
 
@@ -27,15 +27,11 @@ contact_air:
   experiments:
     modes: [ann, no_pde, full]
     budgets: [0.10, 0.50, 1.00]
-    sensor_count: 100
     init_seed_offset: 0
     sampling_seed_offset: 100000
     evaluation:
       score: mean_relative_l2
       chunk_size: 8192
-    output_root: outputs/contact_air_experiments
+    output_root: outputs/contact_air_zeta
     gap:
       enabled: false
-      # Frozen before any model result.  D removes every fixed sensor entering
-      # this continuous physical-radius interval at every time.
-      radius_range_m: [0.40, 0.50]

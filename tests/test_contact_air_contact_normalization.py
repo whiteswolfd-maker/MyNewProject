@@ -1,4 +1,4 @@
-"""Contact-interval loss normalization and robust loss shape."""
+"""Closed interval constraints with R0 normalization."""
 from __future__ import annotations
 
 from types import SimpleNamespace
@@ -14,7 +14,8 @@ from spherical_blast_pinn.contact_air.losses import (
 )
 from spherical_blast_pinn.contact_air.models import ContactFields
 from spherical_blast_pinn.contact_air.sampling import CaseBatch
-from spherical_blast_pinn.contact_air.trainer import TrainConfig
+from spherical_blast_pinn.contact_air.trainer import TrainConfig, TrainingError
+from spherical_blast_pinn.contact_air.cli import CommandError, _train_config
 
 
 def _case(low, up, *, length_scale=0.1, charge_radius_m=0.05):
@@ -51,61 +52,36 @@ def _fields(radius):
     )
 
 
-def test_default_contact_loss_is_the_historical_separation_radius_loss():
-    case = _case([1.0, 1.0], [1.1, 1.1])
-    batch = _batch([0.0, 0.0], [1.0, 1.0], [1.1, 1.1])
-    fields = _fields([1.2, 0.9])
-    result = contact_data_loss(fields, batch, case)
-    # Both points are 0.1 m outside; divided by R_sep=0.1, each squared term is 1.
-    assert result.total.item() == pytest.approx(1.0)
-    assert result.parts["contact_data"] == pytest.approx(1.0)
-    assert result.parts["contact_data_cells_rmse"] == pytest.approx(1.0)
+@pytest.mark.parametrize("radius", [1.0, 1.01, 1.05, 1.09, 1.1])
+def test_entire_closed_interval_has_zero_loss_and_gradient(radius):
+    fields = _fields([radius])
+    fields.radius.requires_grad_()
+    result = contact_data_loss(fields, _batch([0.0], [1.0], [1.1]), _case([1.0], [1.1]))
+    result.total.backward()
+    assert result.total.item() == 0.0
+    assert fields.radius.grad.item() == 0.0
 
 
-def test_interval_width_smooth_l1_is_one_half_at_one_cell():
-    case = _case([1.0], [1.001])
-    batch = _batch([0.0], [1.0], [1.001])
-    fields = _fields([1.002])  # 1 mm outside; one 1 mm cell
-    result = contact_data_loss(
-        fields, batch, case,
-        normalization="interval_width", loss_shape="smooth_l1",
-        beta=2.0, delta=1.0,
-    )
-    # r = 1 -> smooth_l1 = 0.5; beta=2 -> 1.0
-    assert result.total.item() == pytest.approx(1.0)
-    assert result.parts["contact_data_raw"] == pytest.approx(0.5)
-    assert result.parts["contact_data_cells_rmse"] == pytest.approx(1.0)
+def test_outside_errors_are_quadratic_on_both_sides_and_averaged_over_all_labels():
+    low, up = [1.0] * 4, [1.1, 1.1, 1.1, 1.0]
+    fields = _fields([0.9, 1.3, 1.08, 1.05])
+    fields.radius.requires_grad_()
+    batch = _batch([0., 1., 2., 3.], low, up)
+    batch.contact_reference = torch.tensor(low)
+    result = contact_data_loss(fields, batch, _case(low, up, charge_radius_m=0.05))
+    assert result.total.item() == pytest.approx((4 + 16 + 0 + 1) / 4)
+    assert result.parts["contact_data"] == pytest.approx(5.25)
+    assert result.parts["contact_data_raw"] == pytest.approx(5.25)
+    result.total.backward()
+    assert fields.radius.grad.flatten().tolist() == pytest.approx([-20., 40., 0., 10.])
 
 
-def test_interval_width_uses_one_cell_for_zero_width_labels():
-    # One positive cell (1 mm) and one zero-width label; the zero-width label
-    # must use the 1 mm cell width, not divide by zero.
-    case = _case([1.0, 1.0], [1.001, 1.0])
-    batch = _batch([0.0, 0.0], [1.0, 1.0], [1.001, 1.0])
-    fields = _fields([1.002, 1.002])  # 1 mm and 2 mm outside
-    result = contact_data_loss(
-        fields, batch, case,
-        normalization="interval_width", loss_shape="smooth_l1",
-        beta=1.0, delta=1.0,
-    )
-    # r = 1 and r = 2 -> smooth_l1 = 0.5 and 1.5 -> mean = 1.0
-    assert result.total.item() == pytest.approx(1.0)
-    assert result.parts["contact_data_cells_rmse"] == pytest.approx(
-        np.sqrt((1.0 + 4.0) / 2.0)
-    )
-
-
-def test_cell_width_fallback_when_every_interval_is_zero_width():
-    case = _case([1.0], [1.0], charge_radius_m=0.05)
-    batch = _batch([0.0], [1.0], [1.0])
-    fields = _fields([1.0002])  # 0.2 mm outside; fallback cell = R0/500 = 0.1 mm
-    result = contact_data_loss(
-        fields, batch, case,
-        normalization="interval_width", loss_shape="smooth_l1",
-        beta=1.0, delta=1.0,
-    )
-    # r = 2 -> smooth_l1 = 1.5
-    assert result.total.item() == pytest.approx(1.5)
+def test_width_has_no_effect_on_equal_violations():
+    low, up = [1.0] * 3, [1., 1.01, 1.1]
+    fields = _fields([1.02, 1.03, 1.12])
+    batch = _batch([0., 1., 2.], low, up)
+    result = contact_data_loss(fields, batch, _case(low, up))
+    assert result.total.item() == pytest.approx((0.02 / 0.05)**2)
 
 
 def test_cell_rmse_matches_the_contact_violation_in_cells():
@@ -120,28 +96,3 @@ def test_cell_rmse_matches_the_contact_violation_in_cells():
     assert old == pytest.approx(0.01)  # 1 mm / R_sep=0.1 m
 
 
-def test_bad_contact_loss_options_are_rejected():
-    case = _case([1.0], [1.001])
-    batch = _batch([0.0], [1.0], [1.001])
-    fields = _fields([1.002])
-    with pytest.raises(Exception, match="normalization"):
-        contact_data_loss(fields, batch, case, normalization="other")
-    with pytest.raises(Exception, match="loss shape"):
-        contact_data_loss(fields, batch, case, loss_shape="other")
-    with pytest.raises(Exception, match="beta"):
-        contact_data_loss(fields, batch, case, beta=0.0)
-    with pytest.raises(Exception, match="delta"):
-        contact_data_loss(fields, batch, case, delta=0.0)
-
-
-def test_train_config_validates_contact_loss_options():
-    TrainConfig(
-        contact_normalization="interval_width",
-        contact_loss_shape="smooth_l1",
-        contact_loss_beta=0.5,
-        contact_smooth_l1_delta=1.0,
-    )
-    with pytest.raises(Exception, match="contact_normalization"):
-        TrainConfig(contact_normalization="other")
-    with pytest.raises(Exception, match="contact_loss_shape"):
-        TrainConfig(contact_loss_shape="other")

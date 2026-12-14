@@ -226,27 +226,22 @@ def test_budgets_are_nested_with_accurate_counts(tmp_path):
     }
     assert pools["0.10"] <= pools["0.50"] <= pools["1.00"]
     candidate = set(manifest.case_array(case.case_id, "air_candidate_rows").tolist())
-    assert pools["1.00"] <= candidate
+    assert pools["1.00"] == candidate
     labels = manifest.case_entry(case.case_id)["labels"]["air_budget"]
-    expected_sensors = {"0.10": 10, "0.50": 50, "1.00": 100}
+    frame_ids = case.observations.frame_index
+    base = np.bincount(frame_ids[list(candidate)], minlength=case.contact.times.size)
     for key, rows in pools.items():
+        fraction = float(key)
+        counts = np.bincount(frame_ids[list(rows)], minlength=base.size)
+        expected = np.where(base, np.maximum(1, np.floor(base * fraction + 0.5)), 0)
+        np.testing.assert_array_equal(counts, expected)
+        np.testing.assert_array_equal(
+            manifest.case_array(case.case_id, f"air_budget_counts::{key}"), expected
+        )
         assert labels[key]["rows"] == len(rows)
-        assert labels[key]["sensor_count"] == expected_sensors[key]
-        assert labels[key]["source_frames"] > 0
-        assert labels[key]["frame_coverage"] == pytest.approx(
-            labels[key]["present_frames"] / labels[key]["source_frames"]
-        )
-        assert labels[key]["frame_coverage_complete"] is (
-            labels[key]["present_frames"] == labels[key]["source_frames"]
-        )
-        sensors = manifest.case_array(
-            case.case_id, f"air_budget_sensor_ids::{key}"
-        )
-        radii = manifest.case_array(
-            case.case_id, f"air_budget_sensor_radii_m::{key}"
-        )
-        assert sensors.size == radii.size == expected_sensors[key]
-        assert np.all(np.diff(radii) > 0.0)
+        assert labels[key]["actual_fraction"] == pytest.approx(len(rows) / len(candidate))
+        assert labels[key]["frame_coverage_complete"]
+        assert labels[key]["frame_coverage"] == 1.0
     common = set(manifest.case_array(
         case.case_id, "air_common_initial_rows"
     ).tolist())
@@ -331,9 +326,6 @@ def test_formal_modes_share_the_main_pinn_architecture_and_6600_loops():
     assert section["training"]["lr_decay_loops"] == 6600
     assert section["training"]["min_learning_rate"] == pytest.approx(1.0e-5)
     assert section["training"]["gradient_clip"] == pytest.approx(10.0)
-    assert section["training"]["contact_normalization"] == "interval_width"
-    assert section["training"]["contact_loss_shape"] == "smooth_l1"
-    assert section["training"]["contact_loss_beta"] == pytest.approx(0.1)
     assert section["sampling"] == {
         "n_pde": 2048, "n_ic": 64, "n_right": 512,
         "n_data": 512, "n_contact": 983,
@@ -882,10 +874,10 @@ def test_audit_flags_synthetic_fixtures(tmp_path):
     assert any("synthetic" in message for message in report["problems"])
 
 
-def test_gap_manifest_removes_a_fixed_physical_radius_interval(tmp_path):
+def test_gap_manifest_removes_a_moving_relative_interval(tmp_path):
     case, _cache, settings, manifest, _code = _setup(
         tmp_path, n_frames=61, n_radial=800,
-        gap_radius_quantile_range=(0.4, 0.6),
+        gap_zeta_range=(0.4, 0.6),
     )
     gap = manifest.case_array(case.case_id, "gap_test_rows")
     outside_test = manifest.case_array(case.case_id, "gap_outside_test_rows")
@@ -900,12 +892,16 @@ def test_gap_manifest_removes_a_fixed_physical_radius_interval(tmp_path):
     )
     assert not set(gap_train.tolist()) & set(removed_train.tolist())
     labels = manifest.case_entry(case.case_id)["labels"]
-    lo, hi = labels["gap"]["radius_range_m"]
-    radius = case.observations.radius
-    assert np.all((radius[gap] >= lo) & (radius[gap] <= hi))
-    assert np.all((radius[outside_test] < lo) | (radius[outside_test] > hi))
-    assert np.all((radius[removed_train] >= lo) & (radius[removed_train] <= hi))
-    assert np.all((radius[gap_train] < lo) | (radius[gap_train] > hi))
+    lo, hi = labels["gap"]["zeta_range"]
+    # Compute independently from the physical bounds of each original frame.
+    f = case.observations.frame_index
+    left = case.contact.up[f]
+    right = np.array([case.shock.position(float(t)) for t in case.observations.time])
+    zeta = (case.observations.radius - left) / (right - left)
+    inside = (zeta >= lo - 1e-12) & (zeta <= hi + 1e-12)
+    assert inside[gap].all() and not inside[outside_test].any()
+    assert inside[removed_train].all() and not inside[gap_train].any()
+    assert set(f[gap_train]) == set(f[full_train])
     val_raw = manifest.case_array(case.case_id, "air_validation_rows_raw")
     val_in_gap = manifest.case_array(case.case_id, "air_validation_rows_in_gap")
     val_rows = manifest.case_array(case.case_id, "air_validation_rows")
@@ -914,8 +910,7 @@ def test_gap_manifest_removes_a_fixed_physical_radius_interval(tmp_path):
         val_raw.tolist()
     )
     assert not set(val_rows.tolist()) & set(val_in_gap.tolist())
-    assert np.all((radius[val_in_gap] >= lo) & (radius[val_in_gap] <= hi))
-    assert np.all((radius[val_eval] < lo) | (radius[val_eval] > hi))
+    assert inside[val_in_gap].all() and not inside[val_eval].any()
     assert labels["air_validation_rows_in_gap"] == int(val_in_gap.size)
     assert labels["gap"]["validation_rows_excluded"] == int(val_in_gap.size)
     assert labels["gap"]["validation_rows_outside_gap"] == int(val_rows.size)
@@ -940,7 +935,7 @@ def test_gap_reuses_the_canonical_full_test_rows(tmp_path):
     )
     case_b, _cache_b, _settings_b, manifest_b, _code_b = _setup(
         tmp_path / "gap", n_frames=61, n_radial=800,
-        gap_radius_quantile_range=(0.4, 0.6),
+        gap_zeta_range=(0.4, 0.6),
     )
     canonical = manifest_a.case_array(case_a.case_id, "air_test_eval_rows")
     gap = manifest_b.case_array(case_b.case_id, "gap_test_rows")
@@ -1079,3 +1074,25 @@ def test_fixed_evaluation_rows_are_declared_and_capped(tmp_path):
     assert set(test.tolist()) <= set(manifest.case_array(
         case.case_id, "air_test_rows"
     ).tolist())
+
+
+@pytest.mark.parametrize("bounds", [(0, .5), (.5, 1), (.7, .6), (.3,), (.2, float("nan"))])
+def test_gap_requires_internal_relative_endpoints(bounds):
+    with pytest.raises(ex.ExperimentError, match="zeta_range"):
+        _settings(gap_zeta_range=bounds)
+
+
+def test_per_frame_rounding_and_uneven_sampling():
+    assert [ex._frame_count(p, 125) for p in (1, .5, .1)] == [125, 63, 13]
+    assert ex._frame_count(.1, 1) == 1
+    points = np.array([.01, .02, .03, .04, .05, .8, .95])
+    for count in range(1, len(points) + 1):
+        indices = ex._spread_indices(points, count)
+        assert indices.size == count and np.all(np.diff(indices) > 0)
+        assert indices.min() >= 0 and indices.max() < points.size
+    assert np.array_equal(ex._spread_indices(points, 2), [4, 5])
+
+
+def test_retired_physical_gap_is_not_silently_interpreted_as_zeta():
+    with pytest.raises(ex.ExperimentError, match="retired"):
+        ex.SplitSettings.from_mapping({"gap": {"enabled": True, "radius_range_m": [.4, .5]}})

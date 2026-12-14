@@ -1,6 +1,6 @@
 # Engineering smoke for the controlled-experiment pipeline.
 #
-# Tiny networks and two alternating loops on the real R50 cache.  This proves
+# Tiny networks and two joint loops on the real R50 cache.  This proves
 # audit -> split -> plan -> run -> validation -> evaluate -> summary runs; it is
 # NOT a convergence or accuracy result.  Never report its errors or timings as
 # scientific results.
@@ -30,5 +30,5 @@ contact_air:
     validate_every: 1
 
   experiments:
-    output_root: outputs/contact_air_experiments_smoke
+    output_root: outputs/contact_air_zeta_smoke
     modes: [ann, no_pde, full]

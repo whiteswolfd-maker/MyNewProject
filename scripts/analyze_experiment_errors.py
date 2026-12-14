@@ -783,9 +783,9 @@ def _plot_training_history(
         spec = selected[condition]
         run_dir = _resolve(spec["output_dir"])
         output_root_name = (
-            "contact_air_experiments_gap"
+            "contact_air_zeta_gap"
             if condition == "D"
-            else "contact_air_experiments"
+            else "contact_air_zeta"
         )
         validation_path = (
             history_root / output_root_name / "runs"
@@ -959,8 +959,8 @@ def _plot_validation_modes(
         for mode in MODE_ORDER:
             spec = selected[(condition, mode)]
             root_name = (
-                "contact_air_experiments_gap"
-                if condition == "D" else "contact_air_experiments"
+                "contact_air_zeta_gap"
+                if condition == "D" else "contact_air_zeta"
             )
             history_path = (
                 history_root / root_name / "runs"
@@ -1380,11 +1380,11 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument(
         "--main-plan",
-        default="outputs/contact_air_experiments/matrix_plan_final.json",
+        default="outputs/contact_air_zeta/matrix_plan_final.json",
     )
     parser.add_argument(
         "--gap-plan",
-        default="outputs/contact_air_experiments_gap/matrix_plan_gap_final.json",
+        default="outputs/contact_air_zeta_gap/matrix_plan_gap_final.json",
     )
     parser.add_argument(
         "--history-root",
@@ -1392,7 +1392,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument(
         "--output-dir",
-        default="outputs/contact_air_experiments/diagnostics",
+        default="outputs/contact_air_zeta/diagnostics",
     )
     args = parser.parse_args(argv)
     output_dir = _resolve(args.output_dir)

@@ -21,7 +21,7 @@ from spherical_blast_pinn.contact_air.trainer import (
 
 
 def _trainer(tmp_path, *, cases=None, holdout=0.3, external=None,
-             time_reference_s=1.0, contact_data_weight=1.0, log_every=1,
+             time_reference_s=1.0, log_every=1,
              time_input_mode="legacy", similarity_input_divisor=64.0,
              config_overrides=None):
     cases = cases or [
@@ -33,7 +33,7 @@ def _trainer(tmp_path, *, cases=None, holdout=0.3, external=None,
         loops=2, learning_rate=1.0e-3, log_every=log_every,
         checkpoint_every=0, validate_every=0, seed=11,
         validation_holdout_fraction=holdout, validation_data_points=8,
-        validation_contact_points=6, contact_data_weight=contact_data_weight,
+        validation_contact_points=6,
     )
     values.update(dict(config_overrides or {}))
     config = TrainConfig(**values)
@@ -545,31 +545,6 @@ def test_similarity_mode_does_not_change_initialisation_or_sampling(tmp_path):
             assert torch.equal(getattr(batch_a, name), getattr(batch_b, name))
 
 
-def test_contact_data_weight_is_recorded_and_scales_only_the_interval_term(tmp_path):
-    from spherical_blast_pinn.contact_air.losses import TermResult, combine_contact
-
-    pde = TermResult(total=torch.tensor(1.0, dtype=torch.float64))
-    ic = TermResult(total=torch.tensor(2.0, dtype=torch.float64))
-    interface = TermResult(total=torch.tensor(3.0, dtype=torch.float64))
-    data = TermResult(total=torch.tensor(4.0, dtype=torch.float64))
-    plain = combine_contact(
-        pde=pde, ic=ic, interface=interface, data=data,
-        lambda_pde=0.5, lambda_data=0.2,
-    )
-    weighted = combine_contact(
-        pde=pde, ic=ic, interface=interface, data=data,
-        lambda_pde=0.5, lambda_data=0.2, contact_data_weight=3.0,
-    )
-    assert plain.total.item() == pytest.approx(0.5 + 0.2 * 4.0 + 2.0 + 3.0)
-    assert weighted.total.item() == pytest.approx(0.5 + 3.0 * 0.2 * 4.0 + 2.0 + 3.0)
-
-    trainer = _trainer(tmp_path, contact_data_weight=3.0)
-    result = trainer.train(loops=1)
-    assert result["history"]["loops"][0]["contact_data_weight"] == pytest.approx(3.0)
-    with pytest.raises(TrainingError, match="contact_data_weight"):
-        TrainConfig(contact_data_weight=-1.0)
-
-
 def test_resume_rejects_a_checkpoint_without_model_description(tmp_path):
     trainer = _trainer(tmp_path, time_reference_s=1.0)
     path = trainer.save(tmp_path / "no_describe.pt")
@@ -580,16 +555,6 @@ def test_resume_rejects_a_checkpoint_without_model_description(tmp_path):
     same = _trainer(tmp_path / "same", time_reference_s=1.0)
     with pytest.raises(TrainingError, match="model metadata"):
         same.load(path)
-
-
-def test_resume_rejects_a_different_contact_data_weight(tmp_path):
-    trainer = _trainer(tmp_path, contact_data_weight=3.0)
-    path = trainer.save(tmp_path / "weight3.pt")
-    same = _trainer(tmp_path / "same", contact_data_weight=3.0)
-    assert same.load(path)["loop"] == 0
-    different = _trainer(tmp_path / "different", contact_data_weight=1.0)
-    with pytest.raises(TrainingError, match="contact_data_weight"):
-        different.load(path)
 
 
 def test_frame_weighting_is_uniform(tmp_path):
@@ -626,19 +591,6 @@ def test_resume_rejects_a_changed_raw_clock_in_a_new_checkpoint(tmp_path):
     changed.cases[0].raw_times_s = raw
     with pytest.raises(TrainingError, match="full raw output clock"):
         changed.load(path)
-
-
-def test_resume_treats_a_legacy_checkpoint_weight_as_one(tmp_path):
-    trainer = _trainer(tmp_path, contact_data_weight=1.0)
-    path = trainer.save(tmp_path / "legacy_weight.pt")
-    payload = torch.load(path, map_location="cpu", weights_only=False)
-    payload["config"].pop("contact_data_weight")
-    torch.save(payload, path)
-    plain = _trainer(tmp_path / "plain", contact_data_weight=1.0)
-    assert plain.load(path)["loop"] == 0
-    weighted = _trainer(tmp_path / "weighted", contact_data_weight=3.0)
-    with pytest.raises(TrainingError, match="contact_data_weight"):
-        weighted.load(path)
 
 
 def test_pde_parts_include_normalised_components(tmp_path):

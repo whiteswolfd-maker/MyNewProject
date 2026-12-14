@@ -418,9 +418,6 @@ def _networks(section: Mapping[str, Any]):
     similarity_input_divisor = float(
         net_section.get("similarity_input_divisor", 64.0)
     )
-    contact_output = str(net_section.get("contact_output", "sigmoid_rs"))
-    contact_time_features = str(contact_section.get("time_features", "linear"))
-    contact_chebyshev_degree = int(contact_section.get("chebyshev_degree", 0))
     contact = ContactNet(
         width=int(contact_section.get("width", 50)),
         depth=int(contact_section.get("depth", 5)),
@@ -428,9 +425,6 @@ def _networks(section: Mapping[str, Any]):
         time_reference_s=time_reference_s,
         time_input_mode=time_input_mode,
         similarity_input_divisor=similarity_input_divisor,
-        contact_output=contact_output,
-        time_features=contact_time_features,
-        chebyshev_degree=contact_chebyshev_degree,
     )
     air = AirNet(
         field_normalization=str(air_section.get("field_normalization", "physical")),
@@ -446,7 +440,6 @@ def _networks(section: Mapping[str, Any]):
 
 def _train_config(
     section: Mapping[str, Any], loops: int | None,
-    contact_data_weight: float | None = None,
 ) -> TrainConfig:
     training = dict(section.get("training", {}))
     sampling = dict(section.get("sampling", {}))
@@ -478,26 +471,6 @@ def _train_config(
         "validation_contact_points": int(
             section.get("validation", {}).get("contact_points", 256)
         ),
-        "contact_data_weight": float(
-            training.get("contact_data_weight", 1.0)
-        ),
-        "contact_normalization": str(
-            training.get("contact_normalization", "separation_radius")
-        ),
-        "contact_ic_normalization": str(
-            training.get("contact_ic_normalization", "separation_radius")
-        ),
-        "contact_loss_shape": str(
-            training.get("contact_loss_shape", "quadratic")
-        ),
-        "contact_loss_beta": float(training.get("contact_loss_beta", 1.0)),
-        "contact_smooth_l1_delta": float(
-            training.get("contact_smooth_l1_delta", 1.0)
-        ),
-        "contact_target": str(training.get("contact_target", "interval")),
-        "contact_point_scale": str(
-            training.get("contact_point_scale", "separation_radius")
-        ),
         "training_mode": str(training.get("training_mode", "alternating")),
         "joint_contact_physics": training.get("joint_contact_physics", False),
         "joint_air_ic_source": training.get("joint_air_ic_source", "observations"),
@@ -509,8 +482,6 @@ def _train_config(
     }
     if loops is not None:
         values["loops"] = int(loops)
-    if contact_data_weight is not None:
-        values["contact_data_weight"] = float(contact_data_weight)
     return TrainConfig(**values)
 
 
@@ -737,10 +708,7 @@ def command_train(args) -> int:
     seed = int(section.get("training", {}).get("seed", 0))
     seed_everything(seed)
     contact, air = _networks(section)
-    train_config = _train_config(
-        section, args.max_loops,
-        contact_data_weight=args.contact_data_weight,
-    )
+    train_config = _train_config(section, args.max_loops)
     output_dir = Path(args.output_dir) if args.output_dir else _resolve(
         config, section.get("output_dir", "outputs/contact_air")
     )
@@ -777,16 +745,6 @@ def command_train(args) -> int:
         ),
         "start_loop": start_loop,
         "target_loop": int(train_config.loops),
-        "contact_data_weight": float(train_config.contact_data_weight),
-        "contact_normalization": str(train_config.contact_normalization),
-        "contact_ic_normalization": train_config.contact_ic_normalization,
-        "contact_loss_shape": str(train_config.contact_loss_shape),
-        "contact_loss_beta": float(train_config.contact_loss_beta),
-        "contact_smooth_l1_delta": float(
-            train_config.contact_smooth_l1_delta
-        ),
-        "contact_target": str(train_config.contact_target),
-        "contact_point_scale": str(train_config.contact_point_scale),
         "training_mode": str(train_config.training_mode),
         "joint_contact_physics": train_config.joint_contact_physics,
         "joint_air_ic_source": train_config.joint_air_ic_source,
@@ -1118,13 +1076,6 @@ def build_parser() -> argparse.ArgumentParser:
             "override only ContactNet's Adam learning rate.  Applied after "
             "--resume and after --learning-rate, so it takes precedence for "
             "ContactNet; AirNet keeps the configured or public-override value"
-        ),
-    )
-    train.add_argument(
-        "--contact-data-weight", type=float, default=None,
-        help=(
-            "multiply the contact-interval supervision term (lambda_data * "
-            "contact_data) by this factor; every other loss weight is unchanged"
         ),
     )
     train.add_argument("--no-synthetic", action="store_true")

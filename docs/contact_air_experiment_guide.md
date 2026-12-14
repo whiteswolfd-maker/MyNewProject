@@ -20,18 +20,27 @@
 
 - ContactNet：6 个隐藏层，每层 100 个神经元；
 - AirNet：10 个隐藏层，每层 64 个神经元；
-- `tanh` 激活、`bounded_rs` 接触参数化、`zeta` 坐标映射；
+- `tanh` 激活、接触面采用参考论文的 shifted-positive softplus 正半径约束、
+  `zeta` 坐标映射；
 - 时间与空气场 `zscore` 归一化；
 - 正密度、正压力输出约束；
-- 两个网络各自使用 Adam，学习率按余弦从 `1e-4` 衰减到 `1e-5`；
+- 两个网络各自使用 Adam，学习率按同一余弦日程从 `1e-4` 衰减到 `1e-5`；
+- 接触区间项采用 R0 归一化平方越界损失，系数固定为 1；
 - 每网络梯度裁剪阈值 `10.0`；
 - 6600 轮，损失权重调度 `n_schedule=3300`；损失权重与 Adam 学习率是两个独立调度；
 - `n_pde=2048`、`n_ic=64`、`n_right=512`、`n_data=512`、
   `n_contact=983`。
 
-接触区间数据使用局部 ALE 单元宽度归一化和 smooth-L1 损失，固定系数
-`beta=0.1`；接触初值仍使用 `R0` 归一化。该工程设置用于避免接触边界项被
-厘米尺度掩盖，不依据测试集结果调整。
+三种模型均参考 [Xing 等论文](https://arxiv.org/abs/2508.07633) 第 3.3 节的区间约束。
+按正文“仅惩罚越界预测”的定义，约定 `low <= up`，区间内及端点的损失为零。
+式（3.10）印刷版的上下界顺序和外层平方与该定义有出入。本项目采用
+
+```text
+d = ReLU(low - Rc) + ReLU(Rc - up)
+L_interval = mean((d / R0)^2)
+```
+
+`R0` 是本项目选定的长度尺度。两种 PINN 的接触初值偏差也按 `R0` 归一化。
 
 | 损失项 | ANN | PINN w/o PDE | Full PINN |
 |---|---:|:---:|:---:|
@@ -64,27 +73,37 @@
 
 | 编号 | 观测条件 |
 |---|---|
-| A | 100% 固定物理测点 |
-| B | 50% 固定物理测点 |
-| C | 10% 固定物理测点 |
-| D | 固定连续空间缺测 `r=0.40–0.50 m` |
+| A | 每帧保留全部有效原始点 |
+| B | 每帧保留约 50%，沿相对坐标分散选取 |
+| C | 每帧保留约 10%，从 B 中分散选取 |
+| D | 每帧从 A 中删除相对区间 `ζ ∈ [0.45, 0.55]` 内的流场观测（含端点） |
 
-A/B/C 使用 100 个固定物理半径传感器构成候选池，再取其中 100/50/10 个，
-满足嵌套关系 `S_10% ⊆ S_50% ⊆ S_100%`。全部训练时刻都保留；某传感器在
-某时刻不属于空气域时，该记录无效，不用其他空间位置替代。
+### 4.1 移动域与逐帧计数
 
-manifest 同时记录每个传感器预算实际覆盖的训练帧数。当前 R50 中 50% 和
-100% 覆盖 `682/682` 帧；10% 的 10 个固定传感器只能覆盖 `658/682` 帧，
-帧覆盖率为 `96.48%`。这属于“10 个固定物理位置在每个时刻可能不全部位于
-空气域”的客观限制，不得表述成 10% 观测覆盖所有时刻。
+按缓存构造有效空气域时的边界定义采样坐标。左端取接触区间上界
+`L = contact.up`，右端取同一时刻给定的 `R = Rs(t)`。令 `ζ = (r - L)/(R - L)`。
+该坐标只用于建立观测清单和评价分区，模型输入仍由原始物理半径和各自预测的接触位置映射。
+三种模型共用预先划定的行号，模型预测不能改变缺口位置或测试集合。
 
-D 组在所有训练时刻移除进入固定物理区间 `r=0.40–0.50 m` 的空气观测。
-缺口内验证标签不参与训练。PDE 配点仍在完整 `(r,t)` 域采样。测试阶段分别
-报告缺口内、缺口外和完整固定测试集合。
+先划分时间块。对每个非初始训练帧，令 N 为至少一个流场变量有效的原始观测行数。
+每条记录的三个变量分开掩码，整行计一次。B、C 的目标数量均按 A 的 N 计算，
+`max(1, floor(f × N + 0.5))`，例如 125 点对应 125、63、13 点。
+对目标数量 k，在 [0,1] 上取 k 个等宽区间的中心，按 ζ 递增选择最近可用原始点，
+冲突时保留足够的后续点，距离相同时取左侧。A → B → C 逐级选取，保证嵌套。
+抽样清单不插值、不重复，训练批次从该清单抽取。训练帧数和实际比例由数据决定。
+共同初始帧不计入空间预算，正式配置不额外抽取该帧的空气观测。
 
-A/B/C 与 D 先共享同一份规范全测试集，D 再把这些固定行划分为缺口内和
-缺口外。当前规范测试集为 `16384` 行，D 划分为缺口内 `667` 行、缺口外
-`15717` 行。
+### 4.2 连续空间缺测
+
+D 组删除每帧有效域中间 10% 宽度内的全部空气场标签，保留区间外全部点。
+实际删除点数随网格而变。某帧若被全部删除，生成清单时会报错。
+缺口内的流场数据不参与训练、统计量拟合或验证监控。接触标签和给定轨迹不随缺口移除。
+物理损失按模型模式开关。先固定与 A/B/C 相同的完整测试行，再分缺口内和缺口外。
+以缺口内为主，另列缺口外与完整测试结果。代码同时核对缓存、划分、训练候选行和测试行。
+
+清单采用版本 3。每帧原始行的 ζ、各预算保留数、D 组移除数可在清单中复核。
+汇总输出 `sampling_per_frame.csv`，包括帧号、时间、A/B/C/D 保留数和 D 移除数。
+旧版清单和检查点不能用于本轮实验。新输出单独存放，不覆盖旧实验。
 
 最终矩阵为：
 
@@ -170,7 +189,7 @@ D 组同时输出三套固定评价：
 ## 6. 输出目录
 
 ```text
-outputs/contact_air_experiments/
+outputs/contact_air_zeta/
   split/split_manifest.npz
   runs/<experiment_id>/
   evaluations/final_epoch/
@@ -178,11 +197,12 @@ outputs/contact_air_experiments/
     test/
     logs/
   final_results/
+    sampling_per_frame.csv
     common_support_results.csv
     paired_differences.csv
     cross_condition_alignment.csv
 
-outputs/contact_air_experiments_gap/
+outputs/contact_air_zeta_gap/
   split/split_manifest.npz
   runs/<experiment_id>/
   evaluations/final_epoch/
@@ -203,38 +223,36 @@ $env:PYTHONPATH = 'src'
 
 & $PY -c "import torch; print(torch.__version__, torch.version.cuda); print(torch.ones(1, device='cuda'))"
 
-& $PY -m spherical_blast_pinn.cli.contact_air audit-data `
-  --config configs/contact_air/experiments/r50_controlled.yaml
-
-& $PY -m spherical_blast_pinn.cli.contact_air build-split `
-  --config configs/contact_air/experiments/r50_controlled.yaml
-
-& $PY -m spherical_blast_pinn.cli.contact_air plan-experiments `
-  --config configs/contact_air/experiments/r50_controlled.yaml
-
-& $PY -m spherical_blast_pinn.cli.contact_air run-matrix `
-  --plan outputs/contact_air_experiments/matrix_plan_final.json
+$pipeline = 'scripts/run_contact_air_experiment_pipeline.py'
+foreach ($name in @('r50_controlled', 'r50_gap')) {
+    $config = "configs/contact_air/experiments/$name.yaml"
+    & $PY $pipeline --config $config --stage all
+    if ($LASTEXITCODE -ne 0) { throw "检查或计划失败 $name" }
+    & $PY $pipeline --config $config --stage matrix
+    if ($LASTEXITCODE -ne 0) { throw "训练失败 $name" }
+}
 ```
 
-已有不可变 manifest 时不得为了改变文字或评价脚本而重建划分。
+`all` 只执行数据审计、生成与检查划分、生成计划。两个矩阵分别有 9 和 3 个组合。
+同一批次续训时复用原清单和计划。
 
 ## 8. 汇总
 
 ```powershell
 & $PY scripts/evaluate_experiment_matrix.py `
   --config configs/contact_air/experiments/r50_controlled.yaml `
-  --manifest outputs/contact_air_experiments/split/split_manifest.npz `
-  --plan outputs/contact_air_experiments/matrix_plan_final.json --workers 2
+  --manifest outputs/contact_air_zeta/split/split_manifest.npz `
+  --plan outputs/contact_air_zeta/matrix_plan_final.json --workers 2
 
 & $PY scripts/evaluate_experiment_matrix.py `
   --config configs/contact_air/experiments/r50_gap.yaml `
-  --manifest outputs/contact_air_experiments_gap/split/split_manifest.npz `
-  --plan outputs/contact_air_experiments_gap/matrix_plan_gap_final.json --workers 2
+  --manifest outputs/contact_air_zeta_gap/split/split_manifest.npz `
+  --plan outputs/contact_air_zeta_gap/matrix_plan_gap_final.json --workers 2
 
 & $PY scripts/build_experiment_results.py `
-  --main-plan outputs/contact_air_experiments/matrix_plan_final.json `
-  --gap-plan outputs/contact_air_experiments_gap/matrix_plan_gap_final.json `
-  --output-dir outputs/contact_air_experiments/final_results
+  --main-plan outputs/contact_air_zeta/matrix_plan_final.json `
+  --gap-plan outputs/contact_air_zeta_gap/matrix_plan_gap_final.json `
+  --output-dir outputs/contact_air_zeta/final_results
 ```
 
 汇总前保留同一批实验的计划、划分清单、运行记录、最终检查点和评价报告。

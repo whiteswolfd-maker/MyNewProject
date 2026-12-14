@@ -1,11 +1,6 @@
-# Continuous missing-observation reconstruction on the same R50 split.
-#
-# A fixed continuous physical-radius interval loses ALL fixed-sensor air-field
-# observations at every training time.  The bounds are resolved once by the
-# configured absolute interval [0.40, 0.50] m and written to the manifest before
-# any run.  Held-out test points inside and outside that physical region are
-# both evaluated; neither is used for training or tuning.
-#
+# D: exclude the same relative interval from all training and validation
+# frames. The canonical test sample is partitioned only after selection.
+# zeta is measured between the available air-domain bounds, not in metres.
 # What remains available inside the gap:
 #   - the measured shock trajectory Rs(t), dRs/dt;
 #   - the contact labels used for training;
@@ -17,7 +12,7 @@ inherits: r50_controlled.yaml
 
 contact_air:
   experiments:
-    output_root: outputs/contact_air_experiments_gap
+    output_root: outputs/contact_air_zeta_gap
     gap:
       enabled: true
-      radius_range_m: [0.40, 0.50]
+      zeta_range: [0.45, 0.55]

@@ -161,7 +161,6 @@ def _trainer(cases, validation, output_dir, seed=11):
         loops=2, n_schedule=10, seed=seed,
         validation_holdout_fraction=0.0,
         validation_data_points=8, validation_contact_points=8,
-        contact_data_weight=3.0,
     )
     return AlternatingTrainer(
         cases=cases, contact_net=contact, air_net=air, config=config,

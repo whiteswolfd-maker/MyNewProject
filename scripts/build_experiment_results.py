@@ -29,9 +29,9 @@ MODE_LABEL = {
 }
 MODE_NUMBER = {"full": 1, "no_pde": 2, "ann": 3}
 BUDGET_LABEL = {
-    "0.10": "C: 10% fixed sensors",
-    "0.50": "B: 50% fixed sensors",
-    "1.00": "A: 100% fixed sensors",
+    "0.10": "C: 10% per frame",
+    "0.50": "B: 50% per frame",
+    "1.00": "A: 100% per frame",
 }
 REGION_LABEL = {
     "inside_gap": "D: gap inside",
@@ -586,6 +586,47 @@ def _rl2_table(
         )
 
 
+def _sampling_summary(jobs):
+    """Use the manifests that produced these runs, never a nominal row count."""
+    main = next(j for j in jobs if not j["spec"]["gap"])
+    gap = next(j for j in jobs if j["spec"]["gap"])
+    case = main["spec"]["case_id"]
+    base, masked = main["manifest"], gap["manifest"]
+    entry = base.case_entry(case)
+    other = masked.case_entry(case)
+    if entry["cache_sha256"] != other["cache_sha256"]:
+        raise ValueError("A and D used different source caches")
+    for name in ("frame_split", "air_candidate_rows", "air_test_eval_rows",
+                 "air_test_eval_zeta", "contact_train", "contact_test"):
+        if not np.array_equal(base.case_array(case, name), masked.case_array(case, name)):
+            raise ValueError(f"A and D disagree on {name}")
+    counts = {
+        label: base.case_array(case, f"air_budget_counts::{key}")
+        for label, key in (("A", "1.00"), ("B", "0.50"), ("C", "0.10"))
+    }
+    counts["D"] = masked.case_array(case, "gap_train_counts")
+    removed = masked.case_array(case, "gap_removed_counts")
+    if not np.array_equal(counts["D"] + removed, counts["A"]):
+        raise ValueError("D counts do not partition A")
+    frames = np.flatnonzero(counts["A"])
+    times = base.case_array(case, "frame_times_model_s")
+    table = [
+        {"frame_index": int(i), "time_s": float(times[i]),
+         **{k: int(v[i]) for k, v in counts.items()}, "D_removed": int(removed[i])}
+        for i in frames
+    ]
+    summary = {
+        key: {
+            "rows": int(values.sum()),
+            "fraction_of_A": int(values.sum()) / int(counts["A"].sum()),
+            "frames": int(np.count_nonzero(values)),
+            "frame_coverage": int(np.count_nonzero(values)) / len(frames),
+        }
+        for key, values in counts.items()
+    }
+    return summary, other["labels"]["gap"], table
+
+
 def _markdown(
     jobs: list[dict[str, Any]],
     validation: list[dict[str, Any]],
@@ -595,6 +636,8 @@ def _markdown(
     common_support: list[dict[str, Any]],
     paired: list[dict[str, Any]],
 ) -> str:
+    sampling, gap, _ = _sampling_summary(jobs)
+    lo, hi = gap["zeta_range"]
     lines = [
         "# R50 流场重构实验结果",
         "",
@@ -609,17 +652,31 @@ def _markdown(
         "表中数值先对有效时刻取等权平均，再乘以 100。密度、速度、压力分别"
         "报告；三场平均只用于综合展示，接触误差和覆盖率不参与流场排名。",
         "",
-        "ANN 只计算三场标准化数据 MSE 和接触区间 smooth-L1，不计算 PDE、初值、"
+        "ANN 只计算三场标准化数据 MSE 和接触区间越界距离的 R0 归一化平方损失，不计算 PDE、初值、"
         "界面或边界损失；w/o PDE 保留初值、界面和 RH，只删除 PDE；Full PINN "
         "在此基础上加入 PDE。",
     ]
+    lines.extend([
+        "", "## 逐帧空间观测", "",
+        "| 条件 | 训练观测总数 | 实际保留比例 | 有效训练帧 | 训练帧覆盖率 |",
+        "|---|---:|---:|---:|---:|",
+    ])
+    for label, item in sampling.items():
+        lines.append(
+            f"| {label} | {item['rows']} | {item['fraction_of_A']:.4%} | "
+            f"{item['frames']} | {item['frame_coverage']:.2%} |"
+        )
     _rl2_table(lines, "验证集结果（不作为测试调参依据）", validation)
     _rl2_table(lines, "独立测试集结果：A/B/C", test)
     lines.extend([
         "",
         "## D：连续空间缺测",
         "",
-        "D 组固定移除物理区间 `r=0.40–0.50 m` 内的训练观测。缺口内是主指标，"
+        f"D 组在每帧移除相对区间 `ζ ∈ [{lo:g}, {hi:g}]` 内的流场观测。"
+        f"共移除 {gap['removed_training_rows']} 条训练观测（{gap['removed_training_fraction']:.4%}）。"
+        f"缺口内有 {gap['removed_rows']} 个测试点，覆盖 {gap['inside_test_frames']} 帧。"
+        f"缺口外有 {gap['outside_test_rows']} 个测试点，覆盖 {gap['outside_test_frames']} 帧。"
+        "缺口内是主指标，"
         "缺口外和完整测试集单独报告。缺口内验证标签不参与训练，也不用于挑选"
         "检查点。",
         "",
@@ -709,8 +766,8 @@ def _markdown(
         "",
         f"- 正式 run 数：{len(jobs)}（12 个组合，每个组合一次）。",
         f"- 执行设备：{', '.join(devices)}。",
-        "- 实验顺序编号固定为 A=100%、B=50%、C=10% 固定物理测点，D=连续"
-        "物理区间缺测；论文结果章节按 A、B、C、D 说明。",
+        "- 实验顺序编号固定为 A=100%、B=50%、C=10% 逐帧保留，D=连续"
+        "相对区间缺测；论文结果章节按 A、B、C、D 说明。",
         "- 域外、非有限和求值失败点不 clamp、不填零，空气覆盖率与失败计数"
         "必须和误差同时阅读。",
         "- 接触区间命中率、接触 MAE/RMSE 和训练耗时均为补充结果，不进入"
@@ -830,6 +887,7 @@ def main(argv: list[str] | None = None) -> int:
     ]
     if len(keys) != len(set(keys)):
         raise SystemExit("duplicate observation/model combination in plans")
+    sampling, gap_meta, counts = _sampling_summary(jobs)
     validation = _direct_rows(jobs, "validation")
     test = _direct_rows(jobs, "test")
     gap_inside = _direct_rows(jobs, "gap")
@@ -844,7 +902,9 @@ def main(argv: list[str] | None = None) -> int:
     output = _resolve(args.output_dir)
     output.mkdir(parents=True, exist_ok=True)
     payload = {
-        "schema_version": 2,
+        "schema_version": 3,
+        "sampling": sampling,
+        "relative_gap": gap_meta,
         "created_utc": datetime.now(timezone.utc).isoformat(),
         "evaluation_protocol": EVALUATION_PROTOCOL_FINAL,
         "aggregation": "one run per observation/model combination",
@@ -890,6 +950,10 @@ def main(argv: list[str] | None = None) -> int:
         json.dumps(payload, indent=2, ensure_ascii=False),
         encoding="utf-8",
     )
+    with (output / "sampling_per_frame.csv").open("w", newline="", encoding="utf-8-sig") as stream:
+        writer = csv.DictWriter(stream, fieldnames=list(counts[0]))
+        writer.writeheader()
+        writer.writerows(counts)
     _write_csv(output / "test_results.csv", test)
     _write_csv(output / "validation_results.csv", validation)
     _write_csv(output / "gap_region_results.csv", gap_regions)

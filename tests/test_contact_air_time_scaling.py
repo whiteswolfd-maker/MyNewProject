@@ -230,7 +230,7 @@ def test_similarity_air_derivatives_and_functional_path_are_consistent():
     assert bool(zeta_grad.any()) and bool(t_grad.any())
 
 
-def test_contact_time_features_are_finite_and_keep_radius_in_domain():
+def test_contact_shifted_positive_softplus_is_finite_and_above_charge_radius():
     torch.manual_seed(23)
     closure = _closure()
     time_input = TimeInput(origin=0.0, scale=1.0, window=2.0)
@@ -238,25 +238,12 @@ def test_contact_time_features_are_finite_and_keep_radius_in_domain():
     r0 = torch.full_like(t, 0.05)
     rs = torch.full_like(t, 1.0)
     ds = torch.full_like(t, 1000.0)
-    for mode in ("linear", "log1p", "sqrt", "chebyshev"):
-        kwargs = {"time_features": mode}
-        if mode == "chebyshev":
-            kwargs["chebyshev_degree"] = 8
-        net = ContactNet(
-            width=8, depth=1, time_input_mode="similarity",
-            contact_output="bounded_rs", **kwargs,
-        )
-        out = net(
-            t, r0, rs, ds, closure, time_input=time_input, create_graph=False,
-        )
-        assert bool(torch.isfinite(out.radius).all())
-        assert bool(torch.isfinite(out.raw).all())
-        assert bool((out.radius > 0.05).all())
-        assert bool((out.radius < 1.0).all())
-        assert net.describe()["time_features"] == mode
-    with pytest.raises(ModelError, match="time_features"):
-        ContactNet(width=8, depth=1, time_features="other")
-    with pytest.raises(ModelError, match="chebyshev_degree"):
-        ContactNet(width=8, depth=1, time_features="chebyshev")
-    with pytest.raises(ModelError, match="chebyshev_degree"):
-        ContactNet(width=8, depth=1, chebyshev_degree=8)
+    net = ContactNet(width=8, depth=1, time_input_mode="similarity")
+    out = net(
+        t, r0, rs, ds, closure, time_input=time_input, create_graph=False,
+    )
+    assert bool(torch.isfinite(out.radius).all())
+    assert bool(torch.isfinite(out.speed).all())
+    assert bool((out.radius > 0.05).all())
+    assert net.describe()["contact_output"] == "shifted_positive_softplus"
+    assert net.describe()["geometry"] == "R_c = R0 * (1 + softplus(raw))"

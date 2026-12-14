@@ -1,6 +1,6 @@
 # Single-radius R50 joint model.
 #
-#   ContactNet: t -> R_c = R0 + (R_s(t) - R0) * sigmoid(raw(t))
+#   ContactNet: t -> R_c = R0 * (1 + softplus(raw(t)))  [Xing shifted-positive]
 #   AirNet:     (zeta, tau) -> (rho, u, p)
 #
 # ContactNet uses normalized time directly. AirNet receives (zeta, tau).
@@ -35,13 +35,11 @@ contact_air:
       width: 64
     contact:
       depth: 6
-      time_features: linear
       width: 100
-    contact_output: bounded_rs
     dtype: float64
     time_input: zscore
     time_reference_s: 0.01
-  output_dir: outputs/r50_joint_r0_losses
+  output_dir: outputs/r50_joint_zeta
   precursor:
     air:
       density: 1.225
@@ -88,15 +86,6 @@ contact_air:
     ambient_pressure_pa: 101320.0
   training:
     checkpoint_every: 100
-    contact_data_weight: 1.0
-    # The measured contact interval is an ALE-cell interval.  Measure the
-    # outside distance in its own local cell width and use a robust Huber
-    # penalty so the boundary term is not invisible at millimetre errors.
-    contact_loss_beta: 0.1
-    contact_loss_shape: smooth_l1
-    contact_normalization: interval_width
-    contact_ic_normalization: charge_radius
-    contact_smooth_l1_delta: 1.0
     gradient_clip: 10.0
     learning_rate: 0.0001
     min_learning_rate: 0.00001
@@ -116,7 +105,7 @@ contact_air:
   experiments:
     split_on_train: true
     allow_joint: true
-    output_root: outputs/r50_joint_r0_losses
+    output_root: outputs/r50_joint_zeta
     split_seed: 20261201
     block_frames: 10
     n_strata: 3
