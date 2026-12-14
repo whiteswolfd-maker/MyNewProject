@@ -73,9 +73,18 @@ A/B/C 使用 100 个固定物理半径传感器构成候选池，再取其中 10
 满足嵌套关系 `S_10% ⊆ S_50% ⊆ S_100%`。全部训练时刻都保留；某传感器在
 某时刻不属于空气域时，该记录无效，不用其他空间位置替代。
 
+manifest 同时记录每个传感器预算实际覆盖的训练帧数。当前 R50 中 50% 和
+100% 覆盖 `682/682` 帧；10% 的 10 个固定传感器只能覆盖 `658/682` 帧，
+帧覆盖率为 `96.48%`。这属于“10 个固定物理位置在每个时刻可能不全部位于
+空气域”的客观限制，不得表述成 10% 观测覆盖所有时刻。
+
 D 组在所有训练时刻移除进入固定物理区间 `r=0.40–0.50 m` 的空气观测。
 缺口内验证标签不参与训练。PDE 配点仍在完整 `(r,t)` 域采样。测试阶段分别
 报告缺口内、缺口外和完整固定测试集合。
+
+A/B/C 与 D 先共享同一份规范全测试集，D 再把这些固定行划分为缺口内和
+缺口外。当前规范测试集为 `16384` 行，D 划分为缺口内 `667` 行、缺口外
+`15717` 行。
 
 最终矩阵为：
 
@@ -93,6 +102,10 @@ D 组在所有训练时刻移除进入固定物理区间 `r=0.40–0.50 m` 的�
 
 正式评价采用 `final_epoch`。命令 `evaluate-split` 自动读取实验目录的 `last.pt`。
 验证指标配置位于 `contact_air.experiments.evaluation`，报告用 `field_score` 记录三场综合分数。
+
+训练入口每 100 轮把完整验证报告写入运行目录的
+`validation_history.jsonl`，包括逐变量 RL2、RMSE、覆盖率和接触指标。
+该文件只用于诊断训练过程，不用于选择检查点。
 
 1. 每个组合完成声明的 6600 轮训练；
 2. 评价该次训练结束时的最终模型；
@@ -139,6 +152,11 @@ validation score = (RL2_rho + RL2_u + RL2_p) / 3
 域外和非有限点不得 clamp、填零或静默删除；它们保留在固定参考分母和覆盖率
 报告中。
 
+除各模型自身可评价支持上的主 RL2 外，结果脚本还输出
+`common_support_results.csv` 和 `paired_differences.csv`：三个模型都有效且
+都位于预测域内的行取交集，在共同支持上计算标准化 RMSE。配对差值固定为
+“左侧模型减右侧模型”，正值表示左侧误差更大。
+
 ### 5.3 D 组区域指标
 
 D 组同时输出三套固定评价：
@@ -160,6 +178,9 @@ outputs/contact_air_experiments/
     test/
     logs/
   final_results/
+    common_support_results.csv
+    paired_differences.csv
+    cross_condition_alignment.csv
 
 outputs/contact_air_experiments_gap/
   split/split_manifest.npz

@@ -493,9 +493,10 @@ def _cross_condition_alignment(
 ) -> list[dict[str, Any]]:
     """Compare A=100% and D=full-test only on their common row indices.
 
-    The two manifests can select different stratified test rows.  Their full
-    test-set RL2 values are therefore reported separately; this table prevents
-    a direct A-vs-D claim outside the measured row intersection.
+    The current manifests share one canonical stratified test set.  The
+    intersection check remains as a hard audit: if a future rebuild selects
+    different rows, the report exposes that and does not treat the two full
+    sets as directly comparable.
     """
     main = {
         str(job["spec"]["mode"]): job
@@ -607,6 +608,10 @@ def _markdown(
         "`RL2(t)=||prediction(t)-reference(t)||2/||reference(t)||2`。"
         "表中数值先对有效时刻取等权平均，再乘以 100。密度、速度、压力分别"
         "报告；三场平均只用于综合展示，接触误差和覆盖率不参与流场排名。",
+        "",
+        "ANN 只计算三场标准化数据 MSE 和接触区间 smooth-L1，不计算 PDE、初值、"
+        "界面或边界损失；w/o PDE 保留初值、界面和 RH，只删除 PDE；Full PINN "
+        "在此基础上加入 PDE。",
     ]
     _rl2_table(lines, "验证集结果（不作为测试调参依据）", validation)
     _rl2_table(lines, "独立测试集结果：A/B/C", test)
@@ -675,8 +680,9 @@ def _markdown(
         "",
         "## A 与 D 完整测试集的共同行核验",
         "",
-        "A 与 D 的固定测试清单可能由不同分层抽样生成。下表只比较两者实际共同"
-        "的原始行索引；它们不能代表各自的完整测试集，A、D 主表仍应分别报告。",
+        "A 与 D 应共享同一规范测试清单。下表显式核对原始行交集；当前若"
+        "`原始共同行` 等于两个完整集合的行数，才可把 A/D 的全测试集视为"
+        "同点评价。共同有效行少于原始行时，差额来自模型域外或求值失败。",
         "",
         "| 模型 | 变量 | A行数 | D行数 | 原始共同行 | 共同有效行 | A RMSE (%) | D RMSE (%) | A-D (百分点) |",
         "|---|---|---:|---:|---:|---:|---:|---:|---:|",
