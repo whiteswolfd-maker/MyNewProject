@@ -545,6 +545,16 @@ def test_similarity_mode_does_not_change_initialisation_or_sampling(tmp_path):
             assert torch.equal(getattr(batch_a, name), getattr(batch_b, name))
 
 
+def test_resume_rejects_different_contact_output_with_same_layer_shapes(tmp_path):
+    trainer = _trainer(tmp_path)
+    path = trainer.save(tmp_path / "other_output.pt")
+    payload = torch.load(path, map_location="cpu", weights_only=False)
+    payload["contact_net_describe"]["contact_output"] = "shifted_positive_softplus"
+    torch.save(payload, path)
+    with pytest.raises(TrainingError, match="model metadata"):
+        trainer.load(path)
+
+
 def test_resume_rejects_a_checkpoint_without_model_description(tmp_path):
     trainer = _trainer(tmp_path, time_reference_s=1.0)
     path = trainer.save(tmp_path / "no_describe.pt")

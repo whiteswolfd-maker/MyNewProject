@@ -230,20 +230,33 @@ def test_similarity_air_derivatives_and_functional_path_are_consistent():
     assert bool(zeta_grad.any()) and bool(t_grad.any())
 
 
-def test_contact_shifted_positive_softplus_is_finite_and_above_charge_radius():
+def test_contact_radius_uses_both_bounds():
     torch.manual_seed(23)
     closure = _closure()
     time_input = TimeInput(origin=0.0, scale=1.0, window=2.0)
     t = torch.tensor([[0.0], [1.0], [2.0]], dtype=torch.float64)
     r0 = torch.full_like(t, 0.05)
-    rs = torch.full_like(t, 1.0)
-    ds = torch.full_like(t, 1000.0)
+    rs = 0.12 + 0.03 * t
+    ds = torch.full_like(t, 0.03)
     net = ContactNet(width=8, depth=1, time_input_mode="similarity")
     out = net(
         t, r0, rs, ds, closure, time_input=time_input, create_graph=False,
     )
-    assert bool(torch.isfinite(out.radius).all())
     assert bool(torch.isfinite(out.speed).all())
-    assert bool((out.radius > 0.05).all())
-    assert net.describe()["contact_output"] == "shifted_positive_softplus"
-    assert net.describe()["geometry"] == "R_c = R0 * (1 + softplus(raw))"
+    assert bool(((r0 < out.radius) & (out.radius < rs)).all())
+    torch.testing.assert_close(out.radius, r0 + (rs - r0) * torch.sigmoid(out.raw))
+    assert net.describe()["contact_output"] == "bounded_rs"
+
+
+def test_constant_logit_tracks_the_moving_bound():
+    net = ContactNet(width=8, depth=1)
+    with torch.no_grad():
+        net.net[-1].weight.zero_()
+        net.net[-1].bias.zero_()
+    t = torch.tensor([[0.0], [0.5]], dtype=torch.float64)
+    r0 = torch.full_like(t, 0.05)
+    rs = 0.2 + t.square()
+    ds = 2 * t
+    out = net(t, r0, rs, ds, _closure(), create_graph=False)
+    torch.testing.assert_close(out.radius, (rs + r0) / 2)
+    torch.testing.assert_close(out.speed, ds / 2)

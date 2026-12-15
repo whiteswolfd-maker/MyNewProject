@@ -1,7 +1,7 @@
 # 仓库约定
 
-核心实现位于 `src/spherical_blast_pinn/contact_air/`。主配置 `r50_joint.yaml` 使用联合训练，
-交替训练的受控实验单独配置。两者共享 `ContactNet(t)->R_c` 与 `AirNet(zeta,t)->(rho,u,p)`，
+核心实现位于 `src/spherical_blast_pinn/contact_air/`。主配置 `r50_joint.yaml` 和
+正式对照实验均采用联合训练。各组共享 `ContactNet(t)->R_c` 与 `AirNet(zeta,t)->(rho,u,p)`，
 几何为 `R_c(t) <= r <= R_s(t)`，`R_s` 是压力梯度识别出的外传空气激波。
 前置为 CJ + JWL 等熵释放 + 空气 Hugoniot 匹配。
 
@@ -96,9 +96,9 @@
 
 ## 模型与损失契约
 
-- R50 的 ContactNet 使用参考论文的 shifted-positive softplus 半径约束：
-  `R_c = R0 * (1 + softplus(raw))`，速度由自动微分得到。不得增加论文未定义的
-  输出映射。smoke 可显式缩小并标明是工程配置。
+- ContactNet 固定使用有界 Sigmoid 映射
+  `R_c = R0 + (R_s(t) - R0) * sigmoid(raw)`。计算速度时保留上界的时间导数。
+  AirNet 的密度和压力采用正值变换。工程检查可使用较小的网络。
 - 空气 PDE 三条残差在 `mapping.py` 只实现一次；两网络复用。能量尺度是单位体积
   总能量 `s_E=s_p/(gamma-1)+0.5 s_rho s_u^2`，`s_fE=s_E/T_star`。
 - 数据坐标在损失时用**当前预测的** `R_c` 与 `R_s` 重算：
@@ -123,18 +123,9 @@
   ContactNet/AirNet 分别执行，正式阈值为 `10.0`，裁剪前后范数写入 loop 日志。
 - loop 日志包含三个归一化空气 PDE 分项（`pde_*_normalised`）；它们只用于
   记录，不得改变损失、采样或梯度，也不得引入随机数调用。
-<<<<<<< HEAD
 - 接触区间数据项固定为论文定义：仅对区间外距离平方惩罚，区间内为零；
   按 `R0` 归一化只作数值尺度处理。接触初值偏差也按 `R0` 归一化，权重固定为
   1。不得恢复单元宽度归一化、Huber、实测首帧初值目标或额外独立权重开关。
-=======
-- 接触区间监督权重 `training.contact_data_weight`（默认 1.0）只乘
-  `lambda_data * L_c_data`；初值、界面、空气数据和 PDE 权重不变。历史记录保留
-  实际权重。
-- 接触区间数据项使用 `contact_normalization=charge_radius`、
-  `contact_loss_shape=quadratic` 和 `contact_loss_beta=1.0`。
-  区间越界距离和接触初值偏差均按 `R0` 归一化后平方。
->>>>>>> 69cccb22a6a0653b2c85fbe8c4d01b8580229581
 - 接触标签和空气观测**按帧等权**，不设 theta 单元权重，不读 raw 输出节奏。
   空气先均匀抽帧、再抽帧内一个单元。接触标签在合法帧内无放回抽取，
   必选的首帧计入总预算。损失对选中的标签/观测做普通均值。不得

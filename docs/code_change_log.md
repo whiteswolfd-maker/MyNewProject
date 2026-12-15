@@ -7,7 +7,9 @@
 3. 保留的设计依据与行为变化；
 4. 测试或训练验证结果。
 
-## 2026-12-14：删除论文方案之外的设计与试验产物
+> 早期条目保留当时的本地操作记录。当前输出映射与验证状态以文末的合并修复记录为准。
+
+## 2026-12-14：删除论文方案之外的设计与试验产物（历史记录）
 
 ### 判定依据
 
@@ -112,3 +114,119 @@
 用户尚未给出自己的 ContactNet 输出公式。当前可执行实现仅使用参考论文明确给出的
 shifted-positive softplus，不将其称为用户独创设计。后续不得在未记录的情况下恢复
 其他映射或额外结构。
+
+## 2026-12-14 合并修复与论文模型核对
+
+`audit/time-input-similarity` 的 `73dfe92` 留下 7 处冲突，主配置及其三份派生配置加载失败。
+合并前 `1a21ffd` 仍有一个测试文件导入已删除的点值损失，继续收集后得到 248 通过、1 个收集错误。
+上条记录中的本地验证结果不能代表这两个提交。
+
+### 本次变更
+
+- `src/spherical_blast_pinn/contact_air/models.py` 恢复论文初稿式（10）和图 3 的有界 Sigmoid，
+  同步更新速度与模型描述。仅保留这一种接触面输出，AirNet 保持原输出变换。
+  旧平移 Softplus 接触面检查点不适用于此模型。
+- `configs/contact_air/r50_joint.yaml` 清除冲突和已移除的配置项，
+  同步 `configs/contact_air/experiments/r50_controlled.yaml` 的说明。
+  逐帧嵌套抽样、中部 10% 缺口、三种模式、损失、权重和训练日程保持不变。
+- `AGENTS.md`、`README.md`、`docs/contact_air_experiment_guide.md` 和本日志
+  `docs/code_change_log.md` 统一当前说明。删除重复的 `docs/single_radius_r50_design.md`
+  和意外提交的 Git 帮助输出 `$null`。
+- `tests/test_contact_air_experiments.py`、`tests/test_joint_contact_physics.py`
+  清除冲突并保留对实际损失及元数据的校验。
+- 将 `tests/test_contact_air_contact_point.py` 中仍有效的三项参考数据测试迁至
+  `tests/test_contact_air_contact_reference.py`，删除旧点值损失与选项测试。
+- `tests/test_contact_air_time_scaling.py` 检验上下界和移动上界的导数贡献。
+  `tests/test_contact_air_training.py` 检验拒绝同形状但不同输出映射的检查点。
+  `tests/test_contact_air_data.py` 修正正则表达式的转义警告。
+
+### 验证
+
+- CPU 下全量 pytest 通过 253 项。修正唯一的测试字符串警告后，以 SyntaxWarning 为错误复查数据模块，15 项全部通过。
+- 7 份 YAML 全部通过项目加载器、网络构造和训练配置解析。
+- README 合成数据流程在新进程中通过生成、构建缓存、训练、续训、预测及评价，主配置输入检查通过。
+- 未重跑真实数据实验，以上结果不代表重构精度。
+
+## 2026-12-14：将下载的 audit 版本整体覆盖到当前项目
+
+### 来源
+
+- 覆盖源：
+  `C:\Users\work\Downloads\MyNewProject-audit-time-input-similarity\MyNewProject-audit-time-input-similarity`
+- 覆盖前本地代码备份：
+  `C:\Users\work\.codex\trash\mynewproject-before-audit-overwrite-20261214`
+- 覆盖前文件差异清单：
+  `C:\Users\work\.codex\trash\mynewproject-before-audit-overwrite-20261214\audit-overwrite-file-list.txt`
+
+### 覆盖内容
+
+使用源目录中的 `src/`、`configs/`、`tests/`、`scripts/`、`docs/` 及根目录配置文件
+覆盖当前项目，保留真实数据目录 `outputs/fullframes`。覆盖前有 13 个文件不同：
+
+- `AGENTS.md`、`README.md`
+- `configs/contact_air/r50_joint.yaml`
+- `configs/contact_air/experiments/r50_controlled.yaml`
+- `docs/code_change_log.md`、`docs/contact_air_experiment_guide.md`
+- `src/spherical_blast_pinn/contact_air/models.py`
+- `tests/test_contact_air_contact_reference.py`
+- `tests/test_contact_air_data.py`
+- `tests/test_contact_air_time_scaling.py`
+- `tests/test_contact_air_training.py`
+- `tests/test_joint_contact_physics.py`
+- `scripts/diagnose_pde_effect.py`
+
+覆盖后、追加本条目之前，源目录与当前项目的对应文件 SHA-256 差异数为 0。
+同时删除了根目录遗留的 Git 帮助输出文件 `$null`。
+
+### 验证
+
+- 当前 audit 代码全量 pytest：`253 passed`；
+- 合成数据 `.npz → build-cache → train → resume → predict → evaluate` 通过；
+- 合成验证产物已移出工作区：
+  `C:\Users\work\.codex\trash\mynewproject-audit-smoke-20261214`；
+- 未启动或重跑真实数据实验。
+
+## 2026-12-15：只训练 audit 版 Full PINN 的接触误差优化试验（已回退）
+
+### 试验目标
+
+只训练 Full PINN，不启动 w/o PDE 和 ANN；目标是在验证集把接触区间 MAE 降到
+`0.1 mm` 量级，再将该配置用于另外两组。
+
+### 训练配置试验
+
+所有试验都使用 audit 的 6×100 bounded-sigmoid ContactNet、原区间平方损失、
+原 70/15/15 固定划分和 6600 轮计划，只改变训练日程或 ContactNet 宽度：
+
+- 默认 Full PINN：1800 轮验证接触 MAE 约 `0.69 mm`，停止；
+- `--contact-learning-rate 0.0003`：3000 轮约 `0.533 mm`，700 轮曾出现
+  `13 mm` 尖峰，停止；
+- 数据约束预热 5000 轮 + 峰值 `0.001`：2000 轮约 `0.293 mm`，4900 轮
+  `0.301 mm`；5000 轮恢复物理项后回升，5100 轮约 `0.393 mm`，停止；
+- 数据约束预热 + 峰值 `0.005`：3000 轮计划内剧烈振荡，2000 轮约 `0.296 mm`，
+  无进一步下降，停止；
+- 接触小批 `n_contact=128`：1500 轮约 `0.568 mm`，差于全批，停止；
+- ContactNet 宽度 256：2000 轮约 `0.293 mm`、3000 轮约 `0.306 mm`，与原宽度
+  同一平台，停止；
+- 在已有数据预热 checkpoint 上用 L-BFGS 只优化原区间损失：训练损失继续下降
+  但验证 MAE 最低约 `0.277 mm`，随后回升，未保存为正式模型。
+
+### 结论
+
+上述试验没有修改接触输出映射或 AirNet。结果显示：即使只保留接触数据项，
+audit 版 6×100 MLP 在固定训练集上的区间误差也停在约 `0.28–0.30 mm`；增加宽度、
+改变学习率、批大小、预热或 L-BFGS 均不能达到 `0.1 mm`。因此继续调训练参数
+已没有证据支持，需要用户决定是否允许修改时间特征/网络表达设计；未经确认不再
+改变模型结构。
+
+### 回退与产物
+
+为保持“使用 audit 新代码”的前提，试验添加的 `contact_warmup_loops` 训练开关、
+临时配置和全部试验输出均已回退/移出工作区。除本日志外，当前源码、配置、测试、
+脚本和文档与下载的 audit 版本 SHA-256 一致。
+
+试验输出保存在：
+
+`C:\Users\work\.codex\trash\mynewproject-full-opt-pilots-20261215`
+
+当前 `outputs` 只保留 `outputs/fullframes`，没有正在运行的训练进程。

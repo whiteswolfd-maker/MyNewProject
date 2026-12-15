@@ -1,10 +1,8 @@
 """Shared ContactNet and AirNet.
 
-``ContactNet`` maps physical time ``t`` to ``R_c`` with the shifted-positive
-softplus constraint ``R_c = R0 * (1 + softplus(raw))`` from the interval-
-constrained interface PINN.  ``dR_c/dt`` is obtained by autograd.  ``R0`` is a
-fixed physical shift, never an MLP input.  ``AirNet`` maps ``(zeta, t)`` to
-``(rho, u, p)``;
+``ContactNet`` uses time as its only learned input. The fixed reference
+radius and the given moving outer boundary bound its output.
+``AirNet`` maps ``(zeta, t)`` to ``(rho, u, p)``.
 ``e = p/((gamma_a-1) rho)`` is derived.
 
 The two networks share parameters across all training radii.  They support three
@@ -226,13 +224,7 @@ class _TimeNetwork(nn.Module):
 
 
 class ContactNet(_TimeNetwork):
-    """``t -> R_c`` using the shifted-positive softplus radius transform.
-
-    This is the shifted-positive constraint from the interval-constrained
-    interface PINN: ``R_c = R0 * (1 + softplus(raw))``.  The explicit R0 shift
-    encodes expansion beyond the initial charge radius and guarantees a
-    positive radius without bounding the upper end by the shock radius.
-    """
+    """Predict a sigmoid fraction of the interval from R0 to R_s(t)."""
 
     def __init__(self, *, width: int = 50, depth: int = 5, dtype=torch.float64,
                  device="cpu", time_reference_s: float = 1.0,
@@ -277,8 +269,10 @@ class ContactNet(_TimeNetwork):
             raw.sum(), t_leaf, create_graph=create_graph, retain_graph=create_graph
         )[0]
         s = torch.sigmoid(raw)
-        radius = r0_in * (1.0 + F.softplus(raw))
-        speed = r0_in * s * raw_t
+        span = rs_in - r0_in
+        radius = r0_in + span * s
+        # The supplied upper bound moves even when the network output is constant.
+        speed = ds_in * s + span * s * (1.0 - s) * raw_t
         V = closure.V_sep * (radius / closure.R_sep) ** 3
         pressure = closure.pressure(V)
         if not bool(torch.isfinite(radius).all() and torch.isfinite(speed).all()):
@@ -292,9 +286,9 @@ class ContactNet(_TimeNetwork):
         return {
             "name": "ContactNet",
             "inputs": ["t_s"],
-            "r0_geometry_role": "explicit lower shift in shifted-positive softplus",
-            "geometry": "R_c = R0 * (1 + softplus(raw))",
-            "contact_output": "shifted_positive_softplus",
+            "r0_geometry_role": "physical lower bound in bounded_rs",
+            "geometry": "R_c = R0 + (R_s(t)-R0)*sigmoid(raw)",
+            "contact_output": "bounded_rs",
             "width": self.net[0].out_features,
             "depth": sum(isinstance(m, nn.Linear) for m in self.net) - 1,
             "parameters": sum(p.numel() for p in self.parameters()),
