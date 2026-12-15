@@ -146,7 +146,6 @@ shifted-positive softplus，不将其称为用户独创设计。后续不得在�
 - 7 份 YAML 全部通过项目加载器、网络构造和训练配置解析。
 - README 合成数据流程在新进程中通过生成、构建缓存、训练、续训、预测及评价，主配置输入检查通过。
 - 未重跑真实数据实验，以上结果不代表重构精度。
-<<<<<<< HEAD
 
 ## 2026-12-14：将下载的 audit 版本整体覆盖到当前项目
 
@@ -231,5 +230,3 @@ audit 版 6×100 MLP 在固定训练集上的区间误差也停在约 `0.28–0.
 `C:\Users\work\.codex\trash\mynewproject-full-opt-pilots-20261215`
 
 当前 `outputs` 只保留 `outputs/fullframes`，没有正在运行的训练进程。
-=======
->>>>>>> 44a4fe57d2221158c271acc7a7cd6f6019e9622e
