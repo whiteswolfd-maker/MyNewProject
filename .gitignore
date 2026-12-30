@@ -5,6 +5,7 @@ __pycache__/
 
 # Generated run products (not source)
 outputs/
+simulations/
 runs/
 logs/
 *.log

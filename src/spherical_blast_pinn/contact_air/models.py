@@ -123,6 +123,30 @@ class JWLClosure:
 
 
 @dataclass(frozen=True)
+class ContactPressureClosure:
+    """Piecewise-linear measured contact pressure on the model clock."""
+
+    time_s: torch.Tensor
+    pressure_pa: torch.Tensor
+
+    def pressure(self, t: torch.Tensor) -> torch.Tensor:
+        query = t.reshape(-1)
+        if self.time_s.numel() < 2:
+            raise ModelError("contact pressure closure needs at least two times")
+        if bool((query < self.time_s[0]).any() or (query > self.time_s[-1]).any()):
+            raise ModelError("contact pressure query is outside its trajectory")
+        right = torch.searchsorted(self.time_s, query, right=True)
+        right = torch.clamp(right, 1, self.time_s.numel() - 1)
+        left = right - 1
+        span = self.time_s[right] - self.time_s[left]
+        weight = (query - self.time_s[left]) / span
+        value = self.pressure_pa[left] + weight * (
+            self.pressure_pa[right] - self.pressure_pa[left]
+        )
+        return value.reshape(t.shape)
+
+
+@dataclass(frozen=True)
 class Scales:
     rho: torch.Tensor
     u: torch.Tensor
@@ -138,7 +162,7 @@ class ContactFields:
     sigmoid: torch.Tensor
     raw: torch.Tensor
     pressure: torch.Tensor
-    relative_volume: torch.Tensor
+    relative_volume: torch.Tensor | None
 
 
 @dataclass(frozen=True)
@@ -245,7 +269,7 @@ class ContactNet(_TimeNetwork):
         r0: torch.Tensor,
         shock_radius: torch.Tensor,
         shock_speed: torch.Tensor,
-        closure: JWLClosure,
+        closure: JWLClosure | ContactPressureClosure,
         *,
         time_input: TimeInput | None = None,
         create_graph: bool = True,
@@ -273,8 +297,12 @@ class ContactNet(_TimeNetwork):
         radius = r0_in + span * s
         # The supplied upper bound moves even when the network output is constant.
         speed = ds_in * s + span * s * (1.0 - s) * raw_t
-        V = closure.V_sep * (radius / closure.R_sep) ** 3
-        pressure = closure.pressure(V)
+        if isinstance(closure, ContactPressureClosure):
+            pressure = closure.pressure(t_leaf)
+            V = None
+        else:
+            V = closure.V_sep * (radius / closure.R_sep) ** 3
+            pressure = closure.pressure(V)
         if not bool(torch.isfinite(radius).all() and torch.isfinite(speed).all()):
             raise ModelError("contact radius or speed is not finite")
         return ContactFields(
@@ -457,7 +485,22 @@ class AirNet(_TimeNetwork):
         }
 
 
-def closure_from_precursor(precursor: Mapping[str, Any], *, like: torch.Tensor) -> JWLClosure:
+def closure_from_precursor(
+    precursor: Mapping[str, Any], *, like: torch.Tensor
+) -> JWLClosure | ContactPressureClosure:
+    if "contact_pressure_time_s" in precursor:
+        return ContactPressureClosure(
+            time_s=torch.as_tensor(
+                precursor["contact_pressure_time_s"],
+                dtype=like.dtype,
+                device=like.device,
+            ),
+            pressure_pa=torch.as_tensor(
+                precursor["contact_pressure_pa"],
+                dtype=like.dtype,
+                device=like.device,
+            ),
+        )
     jwl = precursor["jwl"]
 
     def scalar(value: float) -> torch.Tensor:
@@ -525,6 +568,7 @@ __all__ = [
     "ContactFields",
     "ContactNet",
     "JWLClosure",
+    "ContactPressureClosure",
     "ModelError",
     "Scales",
     "SIMILARITY_INPUT_DIVISOR_DEFAULT",

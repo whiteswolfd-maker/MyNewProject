@@ -139,7 +139,7 @@ def test_base_and_main_configs_select_time_inputs():
     assert air.describe()["time_input"] == "legacy"
 
     main = _section(load_config(
-        ROOT / "configs" / "contact_air" / "r50_joint.yaml"
+        ROOT / "tests" / "fixtures" / "r50_legacy.yaml"
     ))
     contact, air = _networks(main)
     for net in (contact, air):

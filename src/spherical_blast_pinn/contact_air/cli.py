@@ -60,6 +60,7 @@ from .data import (
     synthetic_case,
 )
 from .geometry import GeometryError
+from .air_shock_emergence import AirShockEmergenceConfig, solve_air_shock_emergence
 from .losses import LossError, data_coordinates, masked_rmse
 from .models import AirNet, ContactNet, ModelError
 from .one_d import (
@@ -68,6 +69,7 @@ from .one_d import (
     read_standard_1d,
 )
 from .prelude import ShockDetectionConfig
+from .post_cj_case import build_post_cj_case
 from .precursor import PrecursorConfig, PrecursorError, compute_precursor
 from .sampling import SamplingError
 from .trainer import (
@@ -277,8 +279,34 @@ def _check_cached_case(
         raise CommandError(
             f"{label}: cache R0={case.charge_radius_m!r}, config says {radius!r}"
         )
-    expected = compute_precursor(_precursor_config(section, radius)).as_dict()
-    _compare_cached_precursor(case.precursor, expected, label=label)
+    post_cj = dict(section.get("post_cj_precursor", {}) or {})
+    if post_cj:
+        expected = solve_air_shock_emergence(
+            AirShockEmergenceConfig.from_precursor_section(
+                section["precursor"],
+                charge_radius_m=float(radius),
+                epsilon_s=float(post_cj["epsilon_s"]),
+            )
+        )
+        for key, value in (
+            ("t0", expected.t0_s),
+            ("Rc0", expected.contact_radius_m),
+            ("Rs0", expected.shock_radius_m),
+            ("p_a_sep", expected.pressure_pa),
+            ("rho_a_sep", expected.density_kg_m3),
+            ("u_a_sep", expected.velocity_m_s),
+        ):
+            if not math.isclose(
+                float(case.precursor[key]), float(value),
+                rel_tol=1.0e-10, abs_tol=1.0e-12,
+            ):
+                raise CommandError(
+                    f"{label}: cached post-CJ precursor {key}="
+                    f"{case.precursor[key]!r} differs from {value!r}; rebuild cache"
+                )
+    else:
+        expected = compute_precursor(_precursor_config(section, radius)).as_dict()
+        _compare_cached_precursor(case.precursor, expected, label=label)
 
 
 def _make_case(
@@ -475,6 +503,8 @@ def _train_config(
         "joint_contact_physics": training.get("joint_contact_physics", False),
         "joint_air_ic_source": training.get("joint_air_ic_source", "observations"),
         "joint_pde_paths": training.get("joint_pde_paths", "shared"),
+        "air_ic_weight": float(training.get("air_ic_weight", 1.0)),
+        "contact_ic_weight": float(training.get("contact_ic_weight", 1.0)),
         "pressure_data_loss": str(
             training.get("pressure_data_loss", "linear")
         ),
@@ -642,21 +672,34 @@ def command_build_cache(args) -> int:
             f"source charge_radius_m={source.charge_radius_m!r} does not match "
             f"the configured {radius!r}"
         )
-    precursor = compute_precursor(_precursor_config(section, float(radius)))
-    case = build_case(
-        source, precursor=precursor, role=role,
-        tolerances=dict(section.get("tolerances", {})),
-        contact_config=_contact_config(section),
-        shock_config=_shock_config(section),
-        source_meta={
-            "case_id": args.case,
-            "source_path": str(args.source),
-            # Recorded at build time so a later process can prove that this
-            # cache belongs to this standard, not merely to frame times that
-            # happen to have the same length.
-            "standard_data_digest": standard_source_digest(args.source),
-        },
-    )
+    source_meta = {
+        "case_id": args.case,
+        "source_path": str(args.source),
+        "standard_data_digest": standard_source_digest(args.source),
+    }
+    post_cj = dict(section.get("post_cj_precursor", {}) or {})
+    if post_cj:
+        case = build_post_cj_case(
+            source,
+            section=section,
+            role=role,
+            tolerances=dict(section.get("tolerances", {})),
+            contact_config=_contact_config(section),
+            shock_config=_shock_config(section),
+            epsilon_s=float(post_cj["epsilon_s"]),
+            source_meta=source_meta,
+        )
+    else:
+        precursor = compute_precursor(_precursor_config(section, float(radius)))
+        case = build_case(
+            source,
+            precursor=precursor,
+            role=role,
+            tolerances=dict(section.get("tolerances", {})),
+            contact_config=_contact_config(section),
+            shock_config=_shock_config(section),
+            source_meta=source_meta,
+        )
     save_case(case, args.out)
     print(json.dumps(case.as_dict(), indent=2, default=_jsonable))
     return 0
@@ -688,9 +731,6 @@ def command_train(args) -> int:
     config = load_config(args.config)
     section = _section(config)
     specs = _select_specs(section, args.cases)
-    if section.get("experiments", {}).get("split_on_train", False):
-        from .experiment_cli import train_with_split
-        return train_with_split(args, config, section, specs)
     cases = [_make_case(section, spec, config, allow_synthetic=not args.no_synthetic)
              for spec in specs]
     # Explicit validation cases are scored but never sampled for training.
@@ -756,6 +796,8 @@ def command_train(args) -> int:
         "gradient_clip": float(train_config.gradient_clip),
         "phase_weighting": "uniform",
         "n_schedule": int(train_config.n_schedule),
+        "air_ic_weight": float(train_config.air_ic_weight),
+        "contact_ic_weight": float(train_config.contact_ic_weight),
         "seed": int(train_config.seed),
         "time_statistics": trainer.time_statistics,
         "field_statistics": trainer.field_statistics,
@@ -797,10 +839,10 @@ def _load_checkpoint(path: Path, contact: ContactNet, air: AirNet) -> dict[str, 
     payload = torch.load(path, map_location="cpu", weights_only=False)
     if payload.get("format") != "spherical_blast_pinn.contact_air_checkpoint":
         raise CommandError(f"{path}: not a contact-air checkpoint")
-    if payload.get("version") != 6:
+    if payload.get("version") != 7:
         raise CommandError(
             f"{path}: checkpoint version {payload.get('version')!r} is not supported; "
-            "retrain with the current network definition (version 6)"
+            "retrain under the controlled fixed-physical protocol (version 7)"
         )
     _check_checkpoint_state(contact, payload["contact_net"], "contact_net", Path(path))
     _check_checkpoint_state(air, payload["air_net"], "air_net", Path(path))
@@ -896,7 +938,11 @@ def command_predict(args) -> int:
         radius=c_fields.radius.detach(), speed=c_fields.speed.detach(),
         sigmoid=c_fields.sigmoid.detach(), raw=c_fields.raw.detach(),
         pressure=c_fields.pressure.detach(),
-        relative_volume=c_fields.relative_volume.detach(),
+        relative_volume=(
+            None
+            if c_fields.relative_volume is None
+            else c_fields.relative_volume.detach()
+        ),
     )
     with torch.no_grad():
         air_fields = air(
@@ -1106,7 +1152,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             ExperimentCommandError,
             dispatch as dispatch_experiment_commands,
         )
-        from .experiments import ExperimentError
+        from .experiment_protocol import ExperimentError
 
         handled = dispatch_experiment_commands(args)
         if handled is not None:

@@ -38,13 +38,12 @@ from .one_d import (
     RadialCase,
     RadialFrame,
     contact_interval_from_fractions,
-    pure_air_run_between,
 )
 from .prelude import (
     ShockDetection,
     ShockDetectionConfig,
-    align_event,
     detect_shock_trajectory,
+    select_outflow_position_event,
 )
 from .precursor import PrecursorResult
 
@@ -410,6 +409,8 @@ class CaseData:
 
     @property
     def length_scale(self) -> float:
+        if "reference_radius_m" in self.precursor:
+            return float(self.precursor["reference_radius_m"])
         return float(self.precursor["R_sep"])
 
     @property
@@ -426,10 +427,14 @@ class CaseData:
 
     @property
     def u_c_sep(self) -> float:
+        if "contact_velocity_m_s" in self.precursor:
+            return float(self.precursor["contact_velocity_m_s"])
         return float(self.precursor["u_c_sep"])
 
     @property
     def p_c_at_t0(self) -> float:
+        if "surface_pressure_pa" in self.precursor:
+            return float(self.precursor["surface_pressure_pa"])
         jwl = self.precursor["jwl"]
         V = float(self.precursor["V_sep"]) * (
             self.initial.Rc0 / float(self.precursor["R_sep"])
@@ -967,40 +972,16 @@ def build_case(
         pure_air_threshold=contact_config.pure_air_threshold,
         config=shock_config,
     )
-    pure_counts = np.zeros(len(frames), dtype=np.int64)
-    for index, frame in enumerate(frames):
-        if not (bool(contact_valid[index]) and bool(shock_valid[index])):
-            continue
-        _, count = pure_air_run_between(
-            frame,
-            low=float(up[index]),
-            high=float(shock_radii[index]),
-            pure_air_threshold=contact_config.pure_air_threshold,
-            minimum=1,
-            geometry_tolerance_m=contact_config.geometry_tolerance_m,
-        )
-        pure_counts[index] = int(count)
     try:
-        alignment = align_event(
+        alignment = select_outflow_position_event(
             times_s=raw_times,
+            contact_low=low,
             contact_up=up,
             contact_valid=contact_valid,
             shock_radius=shock_radii,
             shock_valid=shock_valid,
-            t_separation=float(precursor.t_sep),
-            t0=float(precursor.t0),
-            min_pure_air_cells=contact_config.min_pure_air_cells,
-            pure_air_counts=pure_counts,
-            allow_first_frame=bool(
-                source.source.get("synthetic", False)
-                or source.source.get("event_already_separated_at_first_frame", False)
-                or (
-                    isinstance(source.source.get("metadata"), Mapping)
-                    and source.source["metadata"].get(
-                        "event_already_separated_at_first_frame", False
-                    )
-                )
-            ),
+            precursor=precursor,
+            geometry_tolerance_m=contact_config.geometry_tolerance_m,
         )
     except ValueError as exc:
         raise CaseDataError(str(exc)) from exc
@@ -1215,9 +1196,17 @@ def load_case(path: Path | str, *, role: str | None = None) -> CaseData:
         Rc0=float(case_meta["initial"]["Rc0"]),
         Rs0=float(case_meta["initial"]["Rs0"]),
         zeta_s0=float(case_meta["initial"]["zeta_s0"]),
-        R_sep=float(precursor["R_sep"]),
-        u_c_sep=float(precursor["u_c_sep"]),
-        D_s_sep=float(precursor["D_s_sep"]),
+        R_sep=float(
+            precursor.get("reference_radius_m", precursor.get("R_sep"))
+        ),
+        u_c_sep=float(
+            precursor.get(
+                "contact_velocity_m_s", precursor.get("u_c_sep")
+            )
+        ),
+        D_s_sep=float(
+            precursor.get("shock_speed_m_s", precursor.get("D_s_sep"))
+        ),
         Rs_data_at_t0=float(case_meta["initial"]["Rs_data_at_t0"]),
     )
     return CaseData(
@@ -1271,8 +1260,18 @@ def load_prediction_case(path: Path | str, *, role: str | None = None) -> Predic
         )
     initial = build_initial_geometry(
         t0=t0, Rc0=float(precursor["Rc0"]), Rs0=float(precursor["Rs0"]),
-        R_sep=float(precursor["R_sep"]), u_c_sep=float(precursor["u_c_sep"]),
-        D_s_sep=float(precursor["D_s_sep"]), shock=shock,
+        R_sep=float(
+            precursor.get("reference_radius_m", precursor.get("R_sep"))
+        ),
+        u_c_sep=float(
+            precursor.get(
+                "contact_velocity_m_s", precursor.get("u_c_sep")
+            )
+        ),
+        D_s_sep=float(
+            precursor.get("shock_speed_m_s", precursor.get("D_s_sep"))
+        ),
+        shock=shock,
     )
     span = shock.continuous_interval_containing(t0)
     source = dict(case_meta.get("source", {}))
@@ -1334,7 +1333,10 @@ def synthetic_radial_case(
     for index, time_raw in enumerate(raw_times):
         dt = float(time_raw - t0)
         rc = rc0 + float(precursor.u_c_sep) * dt
-        rs = rs0 + float(precursor.D_s_sep) * dt
+        # The outflow-position contract requires the measured initial shock
+        # to contain the theoretical Rs0.  Place the synthetic fitted shock a
+        # small discretization margin outside it at the first frame.
+        rs = rs0 + max(2.0 * dr, 0.0) + float(precursor.D_s_sep) * dt
         band = max(2.0 * dr, 0.002 * rs0)
         alpha_product = np.clip((rc + 0.5 * band - centers) / band, 0.0, 1.0)
         rho = np.full(centers.size, ambient[0])

@@ -1,11 +1,11 @@
 """Data-side prelude for event-aligned spherical blast reconstruction.
 
 The theoretical :mod:`precursor` supplies model initial values.  This module
-does not use those values to discard earlier raw candidates.  It fits the
-numerically smeared pressure profile on a pure-air radial run, locates the
-sub-cell inflection, validates the jump, and identifies a strict
-previous-unseparated -> current-separated event.  Model time is then aligned
-to the event frame with one fixed offset.
+fits the numerically smeared pressure profile on a pure-air radial run,
+locates the sub-cell inflection, validates the jump, and selects the first
+outflow-position-matched frame whose measured contact interval contains the
+theoretical initial contact and whose fitted shock contains the theoretical
+initial shock.  Model time is aligned with one fixed offset.
 """
 from __future__ import annotations
 
@@ -89,8 +89,8 @@ class EventAlignment:
     preceding_frame_confirmed: bool
     reasons: tuple[str, ...]
     event_rule: str = (
-        "strict first transition from no resolved pure-air shocked layer to a "
-        "resolved pure-air shocked layer"
+        "outflow position match: contact_low <= Rc0 <= contact_up and "
+        "Rs_data >= Rs0; first eligible frame"
     )
 
     def as_dict(self) -> dict[str, Any]:
@@ -358,75 +358,72 @@ def detect_shock_trajectory(
     return radii, valid, detections
 
 
-def align_event(
+def select_outflow_position_event(
     *,
     times_s: Sequence[float],
+    contact_low: Sequence[float],
     contact_up: Sequence[float],
     contact_valid: Sequence[bool],
     shock_radius: Sequence[float],
     shock_valid: Sequence[bool],
-    t_separation: float,
-    t0: float,
-    min_pure_air_cells: int,
-    pure_air_counts: Sequence[int],
-    allow_first_frame: bool = False,
+    precursor: Any,
+    geometry_tolerance_m: float = 1.0e-9,
 ) -> EventAlignment:
-    times = np.asarray(times_s, dtype=float)
-    up = np.asarray(contact_up, dtype=float)
-    cv = np.asarray(contact_valid, dtype=bool)
-    shock = np.asarray(shock_radius, dtype=float)
-    sv = np.asarray(shock_valid, dtype=bool)
-    counts = np.asarray(pure_air_counts, dtype=int)
-    if not (times.ndim == up.ndim == cv.ndim == shock.ndim == sv.ndim == counts.ndim == 1):
-        raise ValueError("event arrays must be one-dimensional")
-    if not (times.size == up.size == cv.size == shock.size == sv.size == counts.size):
-        raise ValueError("event arrays must have equal lengths")
-    has_air = cv & sv & np.isfinite(shock) & (shock > up)
-    has_air &= counts >= int(min_pure_air_cells)
-    if times.size and has_air[0] and allow_first_frame:
-        return EventAlignment(
-            event_frame=0,
-            event_time_raw_s=float(times[0]),
-            offset_s=float(t0) - float(times[0]),
-            t0_model_s=float(t0),
-            t_separation_theoretical_s=float(t_separation),
-            preceding_frame_confirmed=False,
-            reasons=(
-                "source declares that separation already exists at its first frame",
-                "no earlier frame is available to bracket onset",
-                "first frame is aligned to model t0 with a fixed offset",
-            ),
+    arrays = [
+        np.asarray(value)
+        for value in (
+            times_s,
+            contact_low,
+            contact_up,
+            contact_valid,
+            shock_radius,
+            shock_valid,
         )
-    for index in range(1, times.size):
-        if has_air[index] and not has_air[index - 1]:
-            if not cv[index - 1]:
-                # The previous frame must at least be comparable through the
-                # contact label.  A missing shock result is allowed: it means
-                # that no complete contact-shock air layer could be read.
-                raise ValueError(
-                    "the frame before the first candidate must be a valid "
-                    "unseparated contact frame; the previous contact could not be read"
-                )
-            event = index
-            return EventAlignment(
-                event_frame=event,
-                event_time_raw_s=float(times[event]),
-                offset_s=float(t0) - float(times[event]),
-                t0_model_s=float(t0),
-                t_separation_theoretical_s=float(t_separation),
-                preceding_frame_confirmed=True,
-                reasons=(
-                    "previous valid frame had no resolved pure-air shocked layer",
-                    "current frame is the first with a resolved pure-air shocked layer",
-                    "raw event time is aligned to model t0 without filtering by t_sep",
-                ),
-            event_rule=(
-                "strict first transition from no resolved pure-air shocked layer "
-                "to a resolved pure-air shocked layer; raw clock is not filtered "
-                "by the theoretical absolute t_sep"
-            ),
-            )
-    raise ValueError(
-        "no confirmed previous-unseparated -> current-separated event was found"
+    ]
+    if (
+        any(value.ndim != 1 for value in arrays)
+        or len({len(value) for value in arrays}) != 1
+    ):
+        raise ValueError("outflow-position arrays must be one-dimensional and aligned")
+    times, low, up, cv, shock, sv = arrays
+    low = low.astype(float)
+    up = up.astype(float)
+    shock = shock.astype(float)
+    cv = cv.astype(bool)
+    sv = sv.astype(bool)
+    eligible = (
+        cv
+        & sv
+        & np.isfinite(low)
+        & np.isfinite(up)
+        & np.isfinite(shock)
+        & (shock > up)
+        & (low - geometry_tolerance_m <= precursor.Rc0)
+        & (precursor.Rc0 <= up + geometry_tolerance_m)
+        & (precursor.Rs0 <= shock + geometry_tolerance_m)
+    )
+    indexes = np.flatnonzero(eligible)
+    if not len(indexes):
+        raise ValueError(
+            "no frame contains both the theoretical initial contact radius and "
+            "initial shock radius"
+        )
+    event = int(indexes[0])
+    return EventAlignment(
+        event_frame=event,
+        event_time_raw_s=float(times[event]),
+        offset_s=float(precursor.t0) - float(times[event]),
+        t0_model_s=float(precursor.t0),
+        t_separation_theoretical_s=float(precursor.t_sep),
+        preceding_frame_confirmed=bool(event > 0 and cv[event - 1]),
+        reasons=(
+            f"measured contact interval contains theoretical Rc0={precursor.Rc0!r} m",
+            f"measured fitted shock contains theoretical Rs0={precursor.Rs0!r} m",
+            "first frame satisfying both position conditions is selected",
+        ),
+        event_rule=(
+            "outflow position match: contact_low <= Rc0 <= contact_up and "
+            "Rs_data >= Rs0; first eligible frame"
+        ),
     )
 

@@ -22,7 +22,7 @@ import hashlib
 import json
 import math
 import random
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
@@ -194,6 +194,76 @@ class TermPlan:
         }
 
 
+def controlled_term_weights(
+    plan: TermPlan,
+    *,
+    lambda_pde: float,
+    lambda_data: float,
+    joint: bool = False,
+    air_ic_weight: float = 1.0,
+    contact_ic_weight: float = 1.0,
+) -> tuple[dict[str, float], dict[str, float]]:
+    """Return the numeric coefficients used by every backward expression.
+
+    Disabled terms are represented by the number zero.  This is deliberately
+    different from the older ``None`` log convention: logs must describe the
+    objective that was actually differentiated.
+    """
+    air = {
+        "pde": float(lambda_pde) if plan.pde else 0.0,
+        "ic": float(air_ic_weight) if plan.air_ic else 0.0,
+        "interface": 1.0 if plan.interface else 0.0,
+        "right": 1.0 if plan.right else 0.0,
+        "data": float(lambda_data) if plan.data else 0.0,
+    }
+    contact = {
+        "pde": float(lambda_pde) if plan.pde else 0.0,
+        "ic": float(contact_ic_weight) if plan.contact_ic else 0.0,
+        "interface": 0.0 if joint else (1.0 if plan.interface else 0.0),
+        "data": float(lambda_data) if plan.contact_data else 0.0,
+    }
+    return air, contact
+
+
+def _flat_effective_weights(
+    air: Mapping[str, float], contact: Mapping[str, float],
+) -> dict[str, float]:
+    return {
+        "air_pde": float(air["pde"]),
+        "air_ic": float(air["ic"]),
+        "air_interface": float(air["interface"]),
+        "air_right": float(air["right"]),
+        "air_data": float(air["data"]),
+        "contact_pde": float(contact["pde"]),
+        "contact_ic": float(contact["ic"]),
+        "contact_interface": float(contact["interface"]),
+        "contact_data": float(contact["data"]),
+    }
+
+
+def _weighted_contributions(
+    weights: Mapping[str, float],
+    terms: Mapping[str, TermResult | None],
+) -> dict[str, float]:
+    return {
+        name: (
+            0.0
+            if terms.get(name) is None
+            else float(weights[name]) * float(terms[name].total.detach())
+        )
+        for name in weights
+    }
+
+
+def _attach_contributions(
+    result: TermResult, contributions: Mapping[str, float],
+) -> TermResult:
+    # TermResult is intentionally a small transport object owned by losses.py.
+    # Attaching the audit breakdown here avoids changing any physical loss.
+    setattr(result, "weighted_contributions", dict(contributions))
+    return result
+
+
 def _detach_fields(fields: AirFields) -> AirFields:
     return AirFields(
         density=fields.density.detach(), velocity=fields.velocity.detach(),
@@ -207,7 +277,11 @@ def _detach_contact(fields: ContactFields) -> ContactFields:
         radius=fields.radius.detach(), speed=fields.speed.detach(),
         sigmoid=fields.sigmoid.detach(), raw=fields.raw.detach(),
         pressure=fields.pressure.detach(),
-        relative_volume=fields.relative_volume.detach(),
+        relative_volume=(
+            None
+            if fields.relative_volume is None
+            else fields.relative_volume.detach()
+        ),
     )
 
 
@@ -286,7 +360,21 @@ def _summarise(results: Sequence[TermResult], like: torch.Tensor) -> TermResult:
             parts[name] = parts.get(name, 0.0) + float(value)
     for name in parts:
         parts[name] /= float(len(results))
-    return TermResult(total=total, counts=counts, parts=parts)
+    summary = TermResult(total=total, counts=counts, parts=parts)
+    breakdowns = [
+        getattr(result, "weighted_contributions", None) for result in results
+    ]
+    if breakdowns and all(value is not None for value in breakdowns):
+        names = set().union(*(value.keys() for value in breakdowns))
+        _attach_contributions(
+            summary,
+            {
+                name: sum(float(value.get(name, 0.0)) for value in breakdowns)
+                / float(len(breakdowns))
+                for name in names
+            },
+        )
+    return summary
 
 
 @dataclass
@@ -316,6 +404,8 @@ class TrainConfig:
     joint_contact_physics: bool = False
     joint_air_ic_source: str = "observations"
     joint_pde_paths: str = "shared"
+    air_ic_weight: float = 1.0
+    contact_ic_weight: float = 1.0
 
     def __post_init__(self) -> None:
         if self.joint_pde_paths not in ("shared", "separate"):
@@ -330,6 +420,12 @@ class TrainConfig:
             raise TrainingError("joint_contact_physics must be a boolean")
         if self.joint_contact_physics and self.training_mode != "joint":
             raise TrainingError("joint_contact_physics requires training_mode='joint'")
+        for name in ("air_ic_weight", "contact_ic_weight"):
+            value = float(getattr(self, name))
+            if not math.isfinite(value) or value < 0.0:
+                raise TrainingError(
+                    f"initial-condition weight {name} must be finite and non-negative"
+                )
         for name in ("n_pde", "n_ic", "n_right", "n_data", "n_contact"):
             if int(getattr(self, name)) < 0:
                 raise TrainingError(f"{name} must be non-negative")
@@ -689,6 +785,199 @@ class AlternatingTrainer:
             result.append((case, move_case_batch(batch, self.device)))
         return result
 
+    @staticmethod
+    def _row_summary(row_ids: np.ndarray) -> dict[str, Any]:
+        values = np.asarray(row_ids, dtype=np.int64).reshape(-1)
+        return {
+            "n": int(values.size),
+            "unique_n": int(np.unique(values).size),
+            "row_ids": [int(value) for value in values],
+            "digest": hashlib.sha256(
+                np.ascontiguousarray(values).tobytes()
+            ).hexdigest(),
+        }
+
+    def effective_observation_masks(
+        self, batches: Sequence[tuple[CaseData, CaseBatch]],
+    ) -> dict[str, dict[str, Any]]:
+        """Classify every candidate occurrence by actual data-loss validity.
+
+        The predicted contact radius defines the moving domain.  A row is
+        effective for a variable only when the original label is valid, the
+        row lies in the predicted domain, and its prediction is finite.
+        """
+        output: dict[str, dict[str, Any]] = {}
+        for case, batch in batches:
+            n = int(batch.t_data.numel())
+            candidate = np.asarray(batch.data_row_index, dtype=np.int64)
+            fields: dict[str, Any] = {}
+            if n == 0:
+                for name in ("rho", "u", "p"):
+                    fields[name] = {
+                        "mask": np.zeros(0, dtype=bool),
+                        **self._row_summary(np.zeros(0, dtype=np.int64)),
+                    }
+                output[case.case_id] = {
+                    "candidate": self._row_summary(np.zeros(0, dtype=np.int64)),
+                    "fields": fields,
+                }
+                continue
+            closure = self._closures[case.case_id]
+            scales = self._scales[case.case_id]
+            r0, rs, ds = self._contact_inputs(case, batch.t_data)
+            with torch.enable_grad():
+                contact = self.contact_net(
+                    batch.t_data.reshape(-1, 1), r0, rs, ds, closure,
+                    time_input=case.time_input, create_graph=False,
+                )
+            zeta, inside, _outside = data_coordinates(
+                radius=batch.radius_data,
+                t=batch.t_data,
+                contact=_detach_contact(contact),
+                case=case,
+            )
+            inside_np = inside.detach().reshape(-1).cpu().numpy().astype(bool)
+            with torch.no_grad():
+                predicted = self.air_net(
+                    zeta.detach().reshape(-1, 1),
+                    batch.t_data.reshape(-1, 1),
+                    scales,
+                    time_input=case.time_input,
+                )
+                predictions = {
+                    "rho": predicted.density,
+                    "u": predicted.velocity,
+                    "p": predicted.pressure,
+                }
+            for name, prediction in predictions.items():
+                original = getattr(
+                    batch, {"rho": "valid_rho", "u": "valid_u", "p": "valid_p"}[name]
+                )
+                original_np = original.detach().reshape(-1).cpu().numpy().astype(bool)
+                finite = np.isfinite(
+                    prediction.detach().reshape(-1).cpu().numpy()
+                )
+                effective = original_np & inside_np & finite
+                bad = original_np & inside_np & ~finite
+                if np.any(bad):
+                    raise TrainingError(
+                        f"{case.case_id}: non-finite AirNet prediction for "
+                        f"{name} on {int(bad.sum())} candidate row(s); data loss "
+                        "cannot silently exclude a non-finite prediction"
+                    )
+                status = np.zeros(n, dtype=np.int8)
+                status[original_np & ~inside_np] = 2
+                status[bad] = 3
+                status[effective] = 1
+                fields[name] = {
+                    "mask": effective,
+                    **self._row_summary(candidate[effective]),
+                    "reasons": {
+                        "not_originally_valid": int(
+                            np.count_nonzero(~finite & ~original_np)
+                        ) + int(np.count_nonzero(~original_np)),
+                        "outside_predicted_domain": int(
+                            np.count_nonzero(original_np & ~inside_np)
+                        ),
+                        "nonfinite_prediction": int(np.count_nonzero(bad)),
+                    },
+                    "row_ids_by_reason": {
+                        "not_originally_valid": [
+                            int(v) for v in candidate[~original_np]
+                        ],
+                        "outside_predicted_domain": [
+                            int(v) for v in candidate[original_np & ~inside_np]
+                        ],
+                        "nonfinite_prediction": [
+                            int(v) for v in candidate[bad]
+                        ],
+                    },
+                }
+            output[case.case_id] = {
+                "candidate": self._row_summary(candidate),
+                "fields": fields,
+            }
+        return output
+
+    @staticmethod
+    def _apply_valid_masks(
+        batch: CaseBatch, masks: Mapping[str, np.ndarray],
+    ) -> CaseBatch:
+        def tensor(name: str):
+            value = np.asarray(masks[name], dtype=bool).reshape(-1)
+            if value.size != int(batch.t_data.numel()):
+                raise TrainingError(
+                    f"effective mask {name!r} has {value.size} rows, batch has "
+                    f"{int(batch.t_data.numel())}"
+                )
+            return torch.as_tensor(
+                value, dtype=batch.valid_rho.dtype,
+                device=batch.valid_rho.device,
+            )
+
+        return replace(
+            batch,
+            valid_rho=tensor("rho"),
+            valid_u=tensor("u"),
+            valid_p=tensor("p"),
+        )
+
+    def observation_accounting(
+        self,
+        batches: Sequence[tuple[CaseData, CaseBatch]],
+        *,
+        actual: Mapping[str, Mapping[str, Any]],
+        common: Mapping[str, Mapping[str, Any]] | None = None,
+        pairing_scope: str,
+    ) -> dict[str, Any]:
+        """Create JSON-safe membership records for one optimizer loop."""
+        entries = []
+        for case, _batch in batches:
+            allowed = np.asarray(case.observations.origin_index, dtype=np.int64)
+            actual_case = actual[case.case_id]
+            common_case = (
+                None if common is None else common[case.case_id]
+            )
+            if isinstance(common_case, Mapping) and "fields" in common_case:
+                common_fields = common_case["fields"]
+            else:
+                common_fields = common_case
+            entries.append({
+                "case_id": case.case_id,
+                "pairing_scope": pairing_scope,
+                "allowed_case_rows": {
+                    "n": int(allowed.size),
+                    "unique_n": int(np.unique(allowed).size),
+                    "digest": hashlib.sha256(
+                        np.ascontiguousarray(allowed).tobytes()
+                    ).hexdigest(),
+                    "note": (
+                        "complete allowed rows are declared by the manifest; "
+                        "this restricted case view also contains common initial rows"
+                    ),
+                },
+                "candidate": actual_case["candidate"],
+                "actual_effective": {
+                    name: {
+                        key: value
+                        for key, value in actual_case["fields"][name].items()
+                        if key not in ("mask",)
+                    }
+                    for name in ("rho", "u", "p")
+                },
+                "common_effective": (
+                    None if common_fields is None else {
+                        name: {
+                            key: value
+                            for key, value in common_fields[name].items()
+                            if key != "mask"
+                        }
+                        for name in ("rho", "u", "p")
+                    }
+                ),
+            })
+        return entries[0] if len(entries) == 1 else {"cases": entries}
+
     def _build_validation(self) -> list[ValidationSample]:
         generator = torch.Generator().manual_seed(int(self.config.seed) + 20261110)
         samples: list[ValidationSample] = []
@@ -811,16 +1100,34 @@ class AlternatingTrainer:
         self, *, pde, ic, interface, right, data, lambda_pde, lambda_data,
     ) -> TermResult:
         """Assemble only the enabled AirNet terms (full mode uses the original)."""
+        air_weights, _ = controlled_term_weights(
+            self.term_plan,
+            lambda_pde=lambda_pde,
+            lambda_data=lambda_data,
+            air_ic_weight=self.config.air_ic_weight,
+            contact_ic_weight=self.config.contact_ic_weight,
+        )
+        contributions = _weighted_contributions(
+            air_weights,
+            {
+                "pde": pde, "ic": ic, "interface": interface,
+                "right": right, "data": data,
+            },
+        )
         if self.term_plan.name == "full":
-            return combine_air(
-                pde=pde, ic=ic, interface=interface, right=right, data=data,
-                lambda_pde=lambda_pde, lambda_data=lambda_data,
+            return _attach_contributions(
+                combine_air(
+                    pde=pde, ic=ic, interface=interface, right=right, data=data,
+                    lambda_pde=lambda_pde, lambda_data=lambda_data,
+                    ic_weight=self.config.air_ic_weight,
+                ),
+                contributions,
             )
         total = torch.zeros((), dtype=data.total.dtype, device=data.total.device)
         counts: dict[str, int] = {}
         parts: dict[str, float] = {}
         if self.term_plan.air_ic and ic is not None:
-            total = total + ic.total
+            total = total + float(air_weights["ic"]) * ic.total
             counts.update(ic.counts)
             parts.update(ic.parts)
         if self.term_plan.pde:
@@ -836,16 +1143,19 @@ class AlternatingTrainer:
             counts.update(right.counts)
             parts.update(right.parts)
         if self.term_plan.data:
-            coefficient = (
-                1.0 if self.term_plan.name in ("ann", "data_only")
-                else float(lambda_data)
-            )
-            total = total + coefficient * data.total
+            total = total + float(air_weights["data"]) * data.total
             counts.update(data.counts)
             parts.update(data.parts)
-        return TermResult(total=total, counts=counts, parts=parts)
+        return _attach_contributions(
+            TermResult(total=total, counts=counts, parts=parts),
+            contributions,
+        )
 
-    def _air_update(self, batches) -> tuple[TermResult, float, float]:
+    def _air_update(
+        self,
+        batches,
+        effective_masks: Mapping[str, Mapping[str, np.ndarray]] | None = None,
+    ) -> tuple[TermResult, float, float]:
         """AirNet stage, exactly as used by :meth:`step`.
 
         Disabled terms are skipped before their expensive graph is built.  The
@@ -919,9 +1229,15 @@ class AlternatingTrainer:
                 c_data = _detach_contact(c_data)
             else:
                 c_data = None
+            loss_batch = (
+                batch if effective_masks is None
+                else self._apply_valid_masks(
+                    batch, effective_masks[case.case_id]
+                )
+            )
             data = (
                 air_data_loss(
-                    self.air_net, batch, case, scales, c_data,
+                    self.air_net, loss_batch, case, scales, c_data,
                     pressure_loss=self.config.pressure_data_loss,
                 )
                 if c_data is not None and plan.data else None
@@ -1032,11 +1348,29 @@ class AlternatingTrainer:
         lambda_pde: float, lambda_data: float,
     ) -> TermResult:
         """Assemble only the enabled ContactNet terms."""
+        _, contact_weights = controlled_term_weights(
+            self.term_plan,
+            lambda_pde=lambda_pde,
+            lambda_data=lambda_data,
+            air_ic_weight=self.config.air_ic_weight,
+            contact_ic_weight=self.config.contact_ic_weight,
+        )
+        contributions = _weighted_contributions(
+            contact_weights,
+            {
+                "pde": terms["pde"], "ic": terms["contact_ic"],
+                "interface": terms["interface"], "data": terms["contact_data"],
+            },
+        )
         if self.term_plan.name == "full":
-            return combine_contact(
-                pde=terms["pde"], ic=terms["contact_ic"],
-                interface=terms["interface"], data=terms["contact_data"],
-                lambda_pde=lambda_pde, lambda_data=lambda_data,
+            return _attach_contributions(
+                combine_contact(
+                    pde=terms["pde"], ic=terms["contact_ic"],
+                    interface=terms["interface"], data=terms["contact_data"],
+                    lambda_pde=lambda_pde, lambda_data=lambda_data,
+                    ic_weight=self.config.contact_ic_weight,
+                ),
+                contributions,
             )
         data_total = terms["contact_data"]
         total = torch.zeros(
@@ -1045,7 +1379,7 @@ class AlternatingTrainer:
         counts: dict[str, int] = {}
         parts: dict[str, float] = {}
         if self.term_plan.contact_ic and terms["contact_ic"] is not None:
-            total = total + terms["contact_ic"].total
+            total = total + float(contact_weights["ic"]) * terms["contact_ic"].total
             counts.update(terms["contact_ic"].counts)
             parts.update(terms["contact_ic"].parts)
         if self.term_plan.pde:
@@ -1057,14 +1391,13 @@ class AlternatingTrainer:
             counts.update(terms["interface"].counts)
             parts.update(terms["interface"].parts)
         if self.term_plan.contact_data:
-            coefficient = (
-                1.0 if self.term_plan.name in ("ann", "data_only")
-                else float(lambda_data)
-            )
-            total = total + coefficient * data_total.total
+            total = total + float(contact_weights["data"]) * data_total.total
             counts.update(data_total.counts)
             parts.update(data_total.parts)
-        return TermResult(total=total, counts=counts, parts=parts)
+        return _attach_contributions(
+            TermResult(total=total, counts=counts, parts=parts),
+            contributions,
+        )
 
     def contact_update(
         self, batches, *, lambda_pde: float, lambda_data: float,
@@ -1151,6 +1484,7 @@ class AlternatingTrainer:
     def _joint_terms(
         self, case: CaseData, batch: CaseBatch, *, lambda_pde: float,
         lambda_data: float,
+        effective_masks: Mapping[str, np.ndarray] | None = None,
     ) -> tuple[TermResult, TermResult]:
         """Build both losses from the same pre-update network state.
 
@@ -1183,8 +1517,12 @@ class AlternatingTrainer:
                 batch.t_data.reshape(-1, 1), r0d, rsd, dsd, closure,
                 time_input=case.time_input, create_graph=False,
             )
+            loss_batch = (
+                batch if effective_masks is None
+                else self._apply_valid_masks(batch, effective_masks)
+            )
             data = air_data_loss(
-                self.air_net, batch, case, scales, _detach_contact(c_data),
+                self.air_net, loss_batch, case, scales, _detach_contact(c_data),
                 pressure_loss=self.config.pressure_data_loss,
             )
         else:
@@ -1253,12 +1591,8 @@ class AlternatingTrainer:
         flow = combine_air(
             pde=pde, ic=air_ic, interface=interface, right=right, data=data,
             lambda_pde=(0.0 if not use_pde else lambda_pde),
-            lambda_data=(
-                1.0 if (
-                    legacy_data_only or plan.name in ("ann", "data_only")
-                )
-                else lambda_data
-            ),
+            lambda_data=lambda_data,
+            ic_weight=self.config.air_ic_weight,
         )
 
         if use_contact_data and batch.t_contact.numel():
@@ -1267,8 +1601,14 @@ class AlternatingTrainer:
                 batch.t_contact.reshape(-1, 1), r0c, rsc, dsc, closure,
                 time_input=case.time_input, create_graph=True,
             )
-            contact = contact_data_loss(c_contact, batch, case)
+            contact_data = contact_data_loss(c_contact, batch, case)
+            contact = TermResult(
+                total=float(lambda_data) * contact_data.total,
+                counts=dict(contact_data.counts),
+                parts=dict(contact_data.parts),
+            )
         else:
+            contact_data = zero
             contact = zero
         if use_contact_ic:
             # One independent initial position per case, regardless of how
@@ -1280,7 +1620,7 @@ class AlternatingTrainer:
             )
             ic = contact_ic_loss(c0, case)
             contact = TermResult(
-                total=contact.total + ic.total,
+                total=contact.total + float(self.config.contact_ic_weight) * ic.total,
                 counts={**contact.counts, **ic.counts},
                 parts={**contact.parts, **ic.parts},
             )
@@ -1290,26 +1630,84 @@ class AlternatingTrainer:
                 counts={**contact.counts, **contact_residual.counts},
                 parts={**contact.parts, **contact_residual.parts},
             )
+        air_contributions = {
+            "pde": float(lambda_pde if use_pde else 0.0) * float(pde.total.detach()),
+            "ic": float(self.config.air_ic_weight) * float(air_ic.total.detach()),
+            "interface": float(interface.total.detach()),
+            "right": float(right.total.detach()),
+            "data": float(use_data) * float(lambda_data) * float(data.total.detach()),
+        }
+        contact_contributions = {
+            "pde": (
+                0.0 if contact_residual is None
+                else float(lambda_pde) * float(contact_residual.total.detach())
+            ),
+            "ic": (
+                0.0 if not use_contact_ic
+                else float(self.config.contact_ic_weight) * float(ic.total.detach())
+            ),
+            "interface": 0.0,
+            "data": (
+                float(lambda_data) * float(contact_data.total.detach())
+                if use_contact_data and batch.t_contact.numel() else 0.0
+            ),
+        }
+        _attach_contributions(flow, air_contributions)
+        _attach_contributions(contact, contact_contributions)
         return flow, contact
 
-    def joint_step(self) -> dict[str, Any]:
+    def joint_step(
+        self,
+        *,
+        batches=None,
+        effective_masks: Mapping[str, Mapping[str, np.ndarray]] | None = None,
+        observation_accounting: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]:
         """One simultaneous flow + interface update.
 
         In separate mode both backward passes precede either optimizer step.
         The log sums both objectives, including their equal PDE values.
         """
         self._apply_learning_rate_schedule()
-        batches = self._batches()
+        batches = self._batches() if batches is None else list(batches)
+        if effective_masks is None:
+            actual = self.effective_observation_masks(batches)
+            effective_masks = {
+                case_id: {name: entry["mask"] for name, entry in value["fields"].items()}
+                for case_id, value in actual.items()
+            }
+            if observation_accounting is None:
+                observation_accounting = self.observation_accounting(
+                    batches, actual=actual, common=None,
+                    pairing_scope="independent_model_only",
+                )
         lambda_pde, lambda_data = schedule_weights(
             self.loop, self.config.n_schedule
         )
-        effective_pde, effective_data = (
-            (0.0, 1.0)
-            if (
-                self.config.physics_terms == "data_only"
-                or self.term_plan.name in ("ann", "data_only")
-            )
-            else (lambda_pde, lambda_data)
+        air_weights, contact_weights = controlled_term_weights(
+            self.term_plan,
+            lambda_pde=lambda_pde,
+            lambda_data=lambda_data,
+            joint=True,
+            air_ic_weight=self.config.air_ic_weight,
+            contact_ic_weight=self.config.contact_ic_weight,
+        )
+        if self.config.physics_terms == "data_only":
+            air_weights = {
+                "pde": 0.0, "ic": 0.0, "interface": 0.0,
+                "right": 0.0, "data": float(lambda_data),
+            }
+            contact_weights = {
+                "pde": 0.0, "ic": 0.0, "interface": 0.0,
+                "data": float(lambda_data),
+            }
+        if self.config.joint_air_ic_source != "precursor":
+            air_weights["ic"] = 0.0
+        if not self.config.joint_contact_physics:
+            contact_weights["ic"] = 0.0
+            contact_weights["pde"] = 0.0
+        effective_weights = _flat_effective_weights(
+            air_weights, contact_weights
         )
         self.opt_contact.zero_grad(set_to_none=True)
         self.opt_air.zero_grad(set_to_none=True)
@@ -1317,7 +1715,8 @@ class AlternatingTrainer:
         contact_results: list[TermResult] = []
         for case, batch in batches:
             flow, contact = self._joint_terms(
-                case, batch, lambda_pde=lambda_pde, lambda_data=lambda_data
+                case, batch, lambda_pde=lambda_pde, lambda_data=lambda_data,
+                effective_masks=effective_masks[case.case_id],
             )
             flow_results.append(flow)
             contact_results.append(contact)
@@ -1358,8 +1757,21 @@ class AlternatingTrainer:
             "total_loss": float(total.detach()),
             "physics_terms": self.config.physics_terms,
             "phase_weighting": "uniform",
-            "lambda_pde": effective_pde,
-            "lambda_data": effective_data,
+            "effective_weights": effective_weights,
+            "term_contributions": {
+                "air": dict(getattr(
+                    flow_total, "weighted_contributions",
+                    {"pde": 0.0, "ic": 0.0, "interface": 0.0,
+                     "right": 0.0, "data": 0.0},
+                )),
+                "contact": dict(getattr(
+                    contact_total, "weighted_contributions",
+                    {"pde": 0.0, "ic": 0.0, "interface": 0.0, "data": 0.0},
+                )),
+            },
+            "lambda_pde": lambda_pde,
+            "lambda_data": lambda_data,
+            "observation_accounting": dict(observation_accounting or {}),
             "lr_schedule": self.config.lr_schedule,
             "min_learning_rate": float(self.config.min_learning_rate),
             "lr_decay_loops": int(self.config.lr_decay_loops),
@@ -1385,16 +1797,49 @@ class AlternatingTrainer:
         self.history.loops.append(record)
         return record
 
-    def step(self) -> dict[str, Any]:
+    def step(
+        self,
+        *,
+        batches=None,
+        effective_masks: Mapping[str, Mapping[str, np.ndarray]] | None = None,
+        observation_accounting: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]:
         if self.config.training_mode == "joint":
-            return self.joint_step()
+            return self.joint_step(
+                batches=batches,
+                effective_masks=effective_masks,
+                observation_accounting=observation_accounting,
+            )
         self._apply_learning_rate_schedule()
-        batches = self._batches()
-        air_total, lambda_pde, lambda_data = self._air_update(batches)
+        batches = self._batches() if batches is None else list(batches)
+        if effective_masks is None:
+            actual = self.effective_observation_masks(batches)
+            effective_masks = {
+                case_id: {name: entry["mask"] for name, entry in value["fields"].items()}
+                for case_id, value in actual.items()
+            }
+            if observation_accounting is None:
+                observation_accounting = self.observation_accounting(
+                    batches, actual=actual, common=None,
+                    pairing_scope="independent_model_only",
+                )
+        air_total, lambda_pde, lambda_data = self._air_update(
+            batches, effective_masks=effective_masks
+        )
         contact_total = self.contact_update(
             batches, lambda_pde=lambda_pde, lambda_data=lambda_data
         )
         self.loop += 1
+        air_weights, contact_weights = controlled_term_weights(
+            self.term_plan,
+            lambda_pde=lambda_pde,
+            lambda_data=lambda_data,
+            air_ic_weight=self.config.air_ic_weight,
+            contact_ic_weight=self.config.contact_ic_weight,
+        )
+        effective_weights = _flat_effective_weights(
+            air_weights, contact_weights
+        )
         record = {
             "loop": self.loop,
             "physics_terms": self.config.physics_terms,
@@ -1402,19 +1847,21 @@ class AlternatingTrainer:
             "term_plan": self.term_plan.as_dict(joint=self.config.joint_pde_paths == "separate"),
             "air_stage_update": self.last_air_update_status,
             "contact_stage_update": self.last_contact_update_status,
-            "effective_weights": {
-                "air_pde": lambda_pde if self.term_plan.pde else None,
-                "air_ic": 1.0,
-                "air_interface": 1.0 if self.term_plan.interface else None,
-                "air_right": 1.0,
-                "air_data": lambda_data,
-                "contact_pde": lambda_pde if self.term_plan.pde else None,
-                "contact_ic": 1.0,
-                "contact_interface": 1.0 if self.term_plan.interface else None,
-                "contact_data": lambda_data if self.term_plan.contact_data else None,
+            "effective_weights": effective_weights,
+            "term_contributions": {
+                "air": dict(getattr(
+                    air_total, "weighted_contributions",
+                    {"pde": 0.0, "ic": 0.0, "interface": 0.0,
+                     "right": 0.0, "data": 0.0},
+                )),
+                "contact": dict(getattr(
+                    contact_total, "weighted_contributions",
+                    {"pde": 0.0, "ic": 0.0, "interface": 0.0, "data": 0.0},
+                )),
             },
             "lambda_pde": lambda_pde,
             "lambda_data": lambda_data,
+            "observation_accounting": dict(observation_accounting or {}),
             "lr_schedule": self.config.lr_schedule,
             "min_learning_rate": float(self.config.min_learning_rate),
             "lr_decay_loops": int(self.config.lr_decay_loops),
@@ -1582,13 +2029,13 @@ class AlternatingTrainer:
                 verdict = self.evaluate()
                 if self.on_validation is not None:
                     self.on_validation(self.loop, verdict)
-                if verdict["evaluable"] and verdict["score"] is not None:
-                    print(f"  validation score = {verdict['score']:.6e}")
-                else:
+                if not verdict["evaluable"]:
                     print(
                         "  validation not evaluable: "
                         f"{verdict.get('reason') or 'no usable validation samples'}"
                     )
+                else:
+                    print("  validation monitoring updated (no scalar score)")
             if self.config.checkpoint_every > 0 and self.loop % self.config.checkpoint_every == 0:
                 self.save(self.output_dir / "last.pt")
         self.save(self.output_dir / "last.pt")
@@ -1775,7 +2222,8 @@ class AlternatingTrainer:
         path.parent.mkdir(parents=True, exist_ok=True)
         payload = {
             "format": "spherical_blast_pinn.contact_air_checkpoint",
-            "version": 6,
+            "version": 7,
+            "protocol": "controlled_fixed_physical_v4",
             "loop": self.loop,
             "stage_state": self.stage_state,
             "term_plan": self.term_plan.as_dict(joint=self.config.joint_pde_paths == "separate"),
@@ -1818,11 +2266,11 @@ class AlternatingTrainer:
         payload = torch.load(path, map_location="cpu", weights_only=False)
         if payload.get("format") != "spherical_blast_pinn.contact_air_checkpoint":
             raise TrainingError(f"{path}: not a contact-air checkpoint")
-        if payload.get("version") != 6:
+        if payload.get("version") != 7:
             raise TrainingError(
                 f"{path}: checkpoint version {payload.get('version')!r} is not "
-                "supported. Retrain with the current network definition (version 6) "
-                "without theta-cell weights"
+                "supported. Controlled fixed-physical protocol requires version 7; "
+                "legacy experiment checkpoints are rejected"
             )
         if "experiment" in payload and not self.is_experiment:
             raise TrainingError(
@@ -1887,6 +2335,7 @@ class AlternatingTrainer:
             "validation_contact_points", "n_schedule", "n_pde", "n_ic",
             "n_right", "n_data", "n_contact", "seed", "learning_rate",
             "min_learning_rate", "lr_decay_loops", "gradient_clip",
+            "air_ic_weight", "contact_ic_weight",
         ):
             saved = saved_config.get(key)
             if saved is None:
@@ -1898,6 +2347,8 @@ class AlternatingTrainer:
                     saved = 0
                 elif key == "gradient_clip":
                     saved = 0.0
+                elif key in ("air_ic_weight", "contact_ic_weight"):
+                    saved = 1.0
             current = getattr(self.config, key)
             if saved is None or float(saved) != float(current):
                 raise TrainingError(

@@ -649,11 +649,82 @@ def test_data_only_joint_loop_keeps_data_and_contact_but_no_physics_parts(tmp_pa
     air_before = [p.detach().clone() for p in trainer.air_net.parameters()]
     record = trainer.step()
     assert record["physics_terms"] == "data_only"
-    assert record["lambda_pde"] == 0.0
-    assert record["lambda_data"] == 1.0
+    assert record["effective_weights"]["air_pde"] == 0.0
+    assert record["effective_weights"]["contact_pde"] == 0.0
+    assert record["effective_weights"]["air_data"] == pytest.approx(0.9)
+    assert record["effective_weights"]["contact_data"] == pytest.approx(0.9)
+    assert record["term_contributions"]["air"]["data"] == pytest.approx(
+        0.9 * sum(
+            record["air_parts"][name]
+            for name in ("data_rho", "data_u", "data_p")
+        )
+    )
     assert record["counts"]["air.data_p"] > 0
     assert record["counts"]["contact.contact_data"] > 0
     assert "air.pde_points" not in record["counts"]
     assert "air.right" not in record["counts"]
     assert any(not torch.equal(p, q) for p, q in zip(contact_before, trainer.contact_net.parameters()))
     assert any(not torch.equal(p, q) for p, q in zip(air_before, trainer.air_net.parameters()))
+
+
+def test_controlled_modes_use_scheduled_data_weight_in_the_actual_alternating_loss(tmp_path):
+    from spherical_blast_pinn.contact_air.losses import schedule_weights
+    from spherical_blast_pinn.contact_air.trainer import TermPlan
+
+    case = synthetic_case_for(0.05, case_id="r050", n_frames=11, n_radial=1600)
+    lambda_pde, lambda_data = schedule_weights(0, 3300)
+    records = {}
+    for mode in ("ann", "no_pde", "full"):
+        trainer = _trainer(
+            tmp_path / mode,
+            cases=[case],
+            holdout=0.0,
+            config_overrides={"n_schedule": 3300},
+        )
+        trainer.term_plan = TermPlan.for_mode(mode)
+        records[mode] = trainer.step()
+
+    for mode, record in records.items():
+        air_parts = record["air_parts"]
+        enabled_air_data = sum(
+            air_parts[name] for name in ("data_rho", "data_u", "data_p")
+        )
+        enabled_contact_data = record["contact_parts"]["contact_data"]
+        contributions = record["term_contributions"]
+        assert sum(contributions["air"].values()) == pytest.approx(
+            record["air_loss"], rel=1.0e-12, abs=1.0e-12
+        )
+        assert sum(contributions["contact"].values()) == pytest.approx(
+            record["contact_loss"], rel=1.0e-12, abs=1.0e-12
+        )
+        assert contributions["air"]["data"] == pytest.approx(
+            lambda_data * enabled_air_data, rel=1.0e-9, abs=1.0e-12
+        )
+        assert contributions["contact"]["data"] == pytest.approx(
+            lambda_data * enabled_contact_data, rel=1.0e-9, abs=1.0e-12
+        )
+        weights = record["effective_weights"]
+        assert weights["air_data"] == pytest.approx(lambda_data)
+        assert weights["contact_data"] == pytest.approx(lambda_data)
+        assert weights["air_pde"] == pytest.approx(
+            lambda_pde if mode == "full" else 0.0
+        )
+        assert weights["contact_pde"] == pytest.approx(
+            lambda_pde if mode == "full" else 0.0
+        )
+        for name in (
+            "air_ic", "air_interface", "air_right",
+            "contact_ic", "contact_interface",
+        ):
+            assert weights[name] in (0.0, 1.0)
+        assert all(
+            value == 0.0
+            for name, value in contributions["air"].items()
+            if not ({
+                "pde": mode == "full",
+                "ic": mode != "ann",
+                "interface": mode != "ann",
+                "right": mode != "ann",
+                "data": True,
+            })[name]
+        )

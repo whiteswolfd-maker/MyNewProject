@@ -11,18 +11,28 @@
 
 | 用途 | 配置 | 说明 |
 |---|---|---|
-| R50 联合训练 | [r50_joint.yaml](configs/contact_air/r50_joint.yaml) | 主 PINN 训练配置 |
-| ANN/no-PDE/完整 PINN 对照实验 | [r50_controlled.yaml](configs/contact_air/experiments/r50_controlled.yaml) | [实验矩阵与评价协议](docs/contact_air_experiment_guide.md) |
+| 当前 `radial_air_r50` 联合模型 | [radial_air_r50.yaml](configs/contact_air/radial_air_r50.yaml) | 50 mm TNT、1 mm 球对称 ALE1D 径向场；显式 CUDA |
+| 固定物理测点 ANN/no-PDE/完整 PINN 对照 | [controlled.yaml](configs/contact_air/experiments/controlled.yaml) | [唯一实验矩阵与评价协议](docs/contact_air_experiment_guide.md) |
 
-A/B/C 在各训练帧沿相对空间坐标选取 100%、50%、10% 的有效原始观测。
-[D 组](configs/contact_air/experiments/r50_gap.yaml) 删除各帧中间 10% 相对区间
-`ζ ∈ [0.45, 0.55]` 的流场观测，并在相同测试行上分区评价。
-新清单版本为 3，矩阵输出分别进入 `outputs/contact_air_zeta` 和 `outputs/contact_air_zeta_gap`。
+A/B/C 使用训练部分确定的固定物理测点，分别保留基准测点的 100%、50%、10%，
+且 `C ⊂ B ⊂ A`。D 使用一个显式固定的物理半径闭区间，在所有训练帧删除同一
+区间；正式配置当前没有给出该区间，因此正式 12 组计划会被拒绝，不能从旧 ζ
+区间反推。唯一协议为 `controlled_fixed_physical_v4`，输出根为
+`outputs/controlled_radial_air_r50_v4`。旧 `contact_air_zeta*`、manifest v3 和
+旧实验 checker 不再兼容。
 
-主配置按时间块划分训练、验证和测试集，目标比例为 70%、15%、15%。普通 `train` 使用全部候选训练标签，结果写入 `outputs/r50_joint_zeta`。验证和测试标签不参与统计量拟合或参数更新。
+三种模型的数据项统一采用 0.9→0.3、3300 步余弦调度。正式评价只写每个变量、
+每个时刻、共同原始行上的 RL2；不报告三场/时间平均、综合分、RMSE 分数、
+覆盖率分数或模型排名。
 
-主配置的 `networks.device: auto` 会在 CUDA 分配/内核探测成功后使用 GPU，否则回退
-CPU。RTX 50 系列（`sm_120`）需要支持 Blackwell 的 PyTorch CUDA 12.8 构建；
+受控配置按时间块划分训练、验证和测试集，目标比例为 70%、15%、15%；验证和
+测试标签不参与统计量拟合或参数更新。普通 `train` 不是完整 12 组矩阵入口。
+当前生产数据是 `radial_air_r50_standard_1d.npz`，已用新 CJ 后局部
+JWL—空气 Hugoniot 前置生成 `radial_air_r50_ale1d.npz` 训练缓存。正式计划仍需
+用户明确 D 组的固定物理区间。
+
+主配置显式使用 `networks.device: cuda`，CUDA失败时不会回退CPU。
+RTX 50 系列（`sm_120`）需要支持 Blackwell 的 PyTorch CUDA 12.8 构建；
 当前验证环境为 PyTorch 2.11.0+cu128。安装示例：
 
 ```bash
@@ -111,15 +121,10 @@ ALE1D 的 beam 数据在 LS-PrePost 中的标签与实际含义不一致；当�
 示例：
 
 ```bash
-python scripts/import_lsdyna_d3plot_1d.py \
-  --d3plot G:/50-500/50/d3plot \
-  --case r50_full --radius-m 0.05 \
-  --expected-cells 50000 --expected-outer-radius-m 5.0 \
-  --out outputs/fullframes/standard/r50_full.npz
 PYTHONPATH=src python -m spherical_blast_pinn.contact_air.cli build-cache \
-  --config configs/contact_air/r50_joint.yaml \
-  --case r50_full --source outputs/fullframes/standard/r50_full.npz \
-  --out outputs/fullframes/cache/r50_full.npz
+  --config configs/contact_air/air2d_r5_joint.yaml \
+  --case yue_tnt_r5 --source path/to/current/standard_1d.npz \
+  --out outputs/yue_tnt_r5/cache/yue_tnt_r5.npz
 ```
 
 ## 3. 接触区间、激波与事件对齐
@@ -166,31 +171,31 @@ p(r) = p_out + (p_in-p_out)/(1+exp((r-R_s)/w))
 
 ### 事件对齐
 
-理论前置只提供模型初始参数 `t0, Rc0, Rs0` 和初始场。数据事件帧按严格的
-前后帧转换确定：
+理论前置只提供模型初始参数 `t0, Rc0, Rs0` 和初始场。事件帧采用当前 Yue
+模型的出流位置匹配 `outflow_position_match`，选择第一个同时满足以下条件的
+帧：
 
 ```text
-前一帧：接触可定位，但接触与激波之间没有可分辨纯空气层
-当前帧：首次出现接触、拟合激波和至少一个纯空气单元
+contact_low <= Rc0 <= contact_up
+measured Rs >= theoretical Rs0
+同时 measured Rs > contact_up
 ```
 
-不再用原始时间是否早于理论绝对 `t_sep` 删除更早的数据候选。找到事件帧
-`t_event_data` 后，用一个固定偏移把它映射到模型 `t0`：
+它要求测量接触区间包含理论初始接触半径，并要求拟合激波包含理论初始激波。
+找到事件帧 `t_event_data` 后，用一个固定偏移映射到模型 `t0`：
 
 ```text
 t_model = t0 + (t_data - t_event_data)
 ```
 
-没有严格前后帧转换时明确报错，不能用“理论时间之后的第一个可用帧”替代。
-只有显式声明首帧之前已经分离的合成工程夹具可以关闭首帧事件要求。原始帧时间
-不平移、不缩放；事件对齐只作用于模型时间。后续空气观测、接触标签和激波轨迹
-共用同一偏移，事件前帧落到 `t_model < t0`，不进入训练。保存原始时间、帧号、
-前后帧状态、事件帧和偏移。不平移半径。
+找不到同时包含理论初始接触和激波的帧时明确报错。原始帧时间不平移、不缩放；
+事件对齐只作用于模型时间。后续空气观测、接触标签和激波轨迹共用同一偏移，
+事件前帧落到 `t_model < t0`，不进入训练。保存原始时间、帧号、接触区间、
+拟合激波、事件帧和偏移。不平移半径。
 
 岳军政复现配置使用 `precursor.time_origin: post_cj_release`。此时模型原点取
-`tc=t_sep-t_cj` 再加原有 `epsilon`。事件仍由物理可分辨性定义：前一接触有效帧
-无独立空气层，当前帧首次在接触尾段和拟合激波之间分辨出纯空气层。不得用
-“接触区间包含理论半径”挑选一个已经分离后的帧来替代事件。
+`tc=t_sep-t_cj` 再加原有 `epsilon`。R5 标准数据在第一个满足出流位置匹配的
+第 9 帧对齐到模型 `t0`。
 
 ### ShockTrajectory
 
@@ -206,18 +211,18 @@ t_model = t0 + (t_data - t_event_data)
 
 ## 4. 前置与初场
 
-保留 `contact_air/precursor.py` 的 CJ + JWL 等熵释放 + 空气 Hugoniot 匹配、
-`R_sep`、`t_sep` 和 JWL `C` 的来源。初始薄层尺度：
+生产配置使用 `contact_air/air_shock_emergence.py`：从 CJ 态出发，把药球
+最外层JWL产物的局部等熵稀疏波与空气精确Rankine–Hugoniot关系匹配。求解出的
+是表面局部状态，不再把整个产物球赋给一个全局相对比容，因此不使用
+`R_sep=R0 V_sep^(1/3)`。初始薄层从药球外表面推进：
 
 ```text
-epsilon = R_sep / [200 * (D_s_sep - u_c_sep)]
-t0      = t_sep + epsilon
-Rc0     = R_sep + u_c_sep * epsilon
-Rs0     = R_sep + D_s_sep * epsilon
+Rc0 = R0 + u_air epsilon
+Rs0 = R0 + D_s epsilon
 ```
 
-`epsilon_denominator_factor` 参与计算；固定 `epsilon_s` 输入被明确拒绝。
-硬检查 `factor > 0`、`D_s_sep > u_c_sep`、`epsilon` 有限为正、初始厚度为正。
+`epsilon_s` 是配置中的小正量。ContactNet 的压力闭合使用从ALE径向场接触
+单元提取的压力时程，不再从预测接触半径反算全局JWL比容。
 
 ## 5. 工程检查
 
@@ -261,7 +266,7 @@ PYTHONPATH=src python -m spherical_blast_pinn.cli.contact_air evaluate \
   --output outputs/contact_air_smoke/evaluation.json
 
 # 6. 检查主配置的 AirNet 输入，可用 --checkpoint 指定检查点
-python scripts/check_r0_gate_design.py --config configs/contact_air/r50_joint.yaml
+python scripts/check_r0_gate_design.py --config configs/contact_air/air2d_r5_joint.yaml
 
 # 7. 测试
 python -m pytest -q
@@ -287,8 +292,9 @@ src/spherical_blast_pinn/
     sampling.py    帧优先采样、标签时刻、右边界资格
     trainer.py     联合与交替训练、梯度检查、检查点
     cli.py         precheck/build-cache/train/predict/evaluate
-    experiments.py      版本化 split manifest、固定标签池、审计、身份、矩阵
-    experiment_eval.py  固定验证/测试/gap 评价、覆盖率、最终模型评价、补充 PDE 诊断
+    experiment_protocol.py  固定物理测点/区间、manifest v4、身份与审计
+    experiment_eval.py  共同原行上的逐变量逐帧 RL2 与逐行证据
+    experiment_pairing.py  显式同进程三模型共同有效掩码协调器
     experiment_trainer.py  受控模式训练器扩展（复用 AlternatingTrainer）
     experiment_cli.py   受控实验命令，注册在同一个 CLI
     testing.py     小型工程夹具默认值
@@ -305,11 +311,11 @@ tests/             当前方案测试与端到端流水线
 初值范围、数据坐标跟随预测 Rc、域外计数、映射/物理 PDE 一致、两阶段梯度隔离、
 检查点恢复与不匹配拒绝、删除内部参考数组后的预测、任意半径按 role 隔离，以及
 标准 `.npz → build-cache → train → resume → predict → evaluate` 新进程全链路。
-受控实验另覆盖划分互斥与时间分层的块覆盖、三档预算嵌套与精确
-数量、固定池外不可抽样、三种模式共享同一内部随机状态、禁用项不构建计算
-图、初值/界面不被 PDE 关闭误删、两优化器阶段隔离、训练不调用测试评价、标签
-过滤不缩短求解域、域外/非有限预测显式计数、不匹配检查点拒绝、分段续训与连续
-训练一致、日志/验证不改变训练 RNG、逐帧嵌套与时间覆盖、相对缺口划分及共享测试行。
+受控实验另覆盖固定物理测点身份、A/B/C 嵌套、D 固定区间与训练/验证隔离、
+6600 步三模式数据权重一致、实际损失与日志一致、同候选原行、动态有效点差异、
+三模型共同测试行、逐帧 RL2 独立复算、A/D 同区域配对、12 身份唯一性、续训、
+旧产物拒绝、训练统计量无验证泄漏、合成 12 组短训练，以及模型/物理模块字节
+不变。测试通过不等于真实 TNT 数据验证。
 
 ## 8. 已知相容性差异
 
@@ -317,3 +323,5 @@ tests/             当前方案测试与端到端流水线
   状态和 RH 诊断保存在 `CaseData.initial_compatibility()`。
 - `p_c(t0)`（JWL）与 `p_a_sep` 的差值按实际大小报告，不强行相等。
 - 若理论 `R_c0 >= R_s_data(t0)`，硬几何无法容纳初始接触位置，明确报错。
+- 正式 D 组固定物理区间尚无用户给定数值；未补齐前不能生成或运行正式 12 组
+  矩阵。正式独立进程也不能保证逐轮三模型共同有效训练，身份会明确记录该边界。

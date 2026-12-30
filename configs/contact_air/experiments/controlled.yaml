@@ -1,0 +1,33 @@
+# General fixed-physical A/B/C/D control protocol for the current simulation.
+#
+# Physics, networks, optimizer and 6600-loop budget come from the current
+# radial ALE1D simulation. This file owns only experiment membership and audit.
+inherits: ../radial_air_r50.yaml
+
+contact_air:
+  experiments:
+    protocol: controlled_fixed_physical_v4
+    output_root: outputs/controlled_radial_air_r50_v4
+    init_seed_offset: 0
+    sampling_seed_offset: 100000
+    split_seed: 20261201
+    validation_seed: 20261203
+    test_seed: 20261204
+    diagnostic_seed: 20261205
+    block_frames: 10
+    n_strata: 3
+    fractions: {train: 0.70, validation: 0.15, test: 0.15}
+    station_fractions: [1.00, 0.50, 0.10]
+    station_position_tolerance_m: 1.0e-9
+    min_station_frames: 1
+    min_candidate_frames: 9
+    validation_max_points_per_case: 8192
+    test_max_points_per_case: 16384
+    evaluation:
+      chunk_size: 8192
+    gap:
+      enabled: true
+      # Required before plan-experiments can build the formal 12-run matrix.
+      # Supply one physical-radius closed interval [low_m, high_m] for the
+      # current simulation.  No legacy R50 or zeta value is carried over.
+      physical_interval_m: null

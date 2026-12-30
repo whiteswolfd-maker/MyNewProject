@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import replace
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -12,9 +13,9 @@ from spherical_blast_pinn.contact_air.one_d import (
 )
 from spherical_blast_pinn.contact_air.prelude import (
     ShockDetectionConfig,
-    align_event,
     detect_frame_shock,
     detect_shock_trajectory,
+    select_outflow_position_event,
 )
 
 
@@ -92,40 +93,43 @@ def test_trajectory_uses_fitted_positions_not_cell_center_plateaus():
     assert all(item.speed_status == "outward" for item in detections[1:])
 
 
-def test_event_requires_false_to_true_transition_and_ignores_absolute_tsep_filter():
+def test_outflow_event_selects_first_frame_containing_the_theoretical_shell():
     times = np.array([0.5, 1.0, 1.5, 2.0]) * 1.0e-6
-    contact_up = np.full(4, 0.005)
-    shock = np.array([np.nan, 0.0061, 0.0071, 0.0081])
-    shock_valid = np.array([False, True, True, True])
-    alignment = align_event(
-        times_s=times,
-        contact_up=contact_up,
-        contact_valid=np.ones(4, dtype=bool),
-        shock_radius=shock,
-        shock_valid=shock_valid,
-        t_separation=1.8e-6,
-        t0=1.7e-6,
-        min_pure_air_cells=1,
-        pure_air_counts=np.array([0, 1, 1, 1]),
+    precursor = SimpleNamespace(
+        Rc0=0.0095, Rs0=0.0097, t0=1.1e-6, t_sep=1.7e-6
     )
-    assert alignment.event_frame == 1
-    assert alignment.event_time_raw_s == pytest.approx(1.0e-6)
-    assert alignment.offset_s == pytest.approx(0.7e-6)
+    alignment = select_outflow_position_event(
+        times_s=times,
+        contact_low=np.array([0.004, 0.005, 0.0090, 0.0092]),
+        contact_up=np.array([0.005, 0.006, 0.0100, 0.0102]),
+        contact_valid=np.ones(4, dtype=bool),
+        shock_radius=np.array([0.0055, 0.0065, 0.0102, 0.0105]),
+        shock_valid=np.ones(4, dtype=bool),
+        precursor=precursor,
+    )
+    # Frames 0 and 1 are visible as shock/contact separation, but neither
+    # contains the theoretical initial shell.  Frame 2 is the first eligible
+    # outflow-position match.
+    assert alignment.event_frame == 2
+    assert alignment.event_time_raw_s == pytest.approx(1.5e-6)
+    assert alignment.offset_s == pytest.approx(-0.4e-6)
     assert alignment.preceding_frame_confirmed
+    assert alignment.event_rule.startswith("outflow position match:")
 
 
-def test_event_without_previous_unseparated_frame_is_rejected():
-    with pytest.raises(ValueError, match="previous"):
-        align_event(
+def test_outflow_event_requires_contact_interval_and_shock_to_contain_theory():
+    precursor = SimpleNamespace(
+        Rc0=0.0095, Rs0=0.0097, t0=1.1e-6, t_sep=1.7e-6
+    )
+    with pytest.raises(ValueError, match="no frame contains"):
+        select_outflow_position_event(
             times_s=np.array([1.0, 2.0]) * 1.0e-6,
-            contact_up=np.full(2, 0.005),
-            contact_valid=np.array([False, True]),
-            shock_radius=np.array([np.nan, 0.006]),
-            shock_valid=np.array([False, True]),
-            t_separation=1.5e-6,
-            t0=1.7e-6,
-            min_pure_air_cells=1,
-            pure_air_counts=np.array([0, 1]),
+            contact_low=np.array([0.004, 0.005]),
+            contact_up=np.array([0.006, 0.010]),
+            contact_valid=np.array([True, True]),
+            shock_radius=np.array([0.0100, 0.0090]),
+            shock_valid=np.array([True, True]),
+            precursor=precursor,
         )
 
 

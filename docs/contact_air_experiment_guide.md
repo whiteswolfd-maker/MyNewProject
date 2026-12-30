@@ -1,276 +1,169 @@
-# R50 流场重构实验最终执行方案
+# 固定物理测点与连续缺测受控实验方案
 
-本文是当前代码的唯一正式实验说明，适用于
-`configs/contact_air/experiments/r50_controlled.yaml` 和
-`configs/contact_air/experiments/r50_gap.yaml`。
+本文是唯一正式实验说明，当前仿真配置为
+`configs/contact_air/experiments/controlled.yaml`，协议名
+`controlled_fixed_physical_v4`。旧 ζ 选点、相对缺测区间、综合分数、RMSE
+评价、覆盖率评分和自动排名均已删除。
 
-## 1. 任务
+## 1. 任务与不变量
 
-所有结果都定义为：
+结果限定为：给定测得激波轨迹 `R_s(t)`、`dR_s/dt`，在同工况下重构空气流场
+和接触区间。`R_s/D_s` 是共同外部输入，不是网络输出。
 
-> 给定测得激波轨迹 `R_s(t)` 与 `dR_s/dt`，重建同一工况下的空气流场和
-> 接触面区间。
+实验层不改变模型结构、激活、联合/交替训练、跨网络梯度隔离、JAC/轨迹映射、
+前置物理、初始条件、界面、RH 边界、PDE、数据转换、缓存生成以及原有数据
+完整性和物理一致性检查。普通 `train` 不是 12 组正式矩阵入口。
 
-`R_s` 和 `D_s` 是共同外部输入，不是网络输出。接触面参考值是区间
-`[R_c,low, R_c,up]`，不构造或使用区间中点。
+## 2. 三种模型和统一权重
 
-## 2. 三种同架构模型
+| 损失 | Full PINN | PINN w/o PDE | ANN |
+|---|---:|---:|---:|
+| 空气观测 | 是 | 是 | 是 |
+| 接触区间观测 | 是 | 是 | 是 |
+| 接触/空气初值及界面、RH | 是 | 是 | 否 |
+| PDE 残差 | 是 | 否 | 否 |
 
-三种模型均继承主 PINN 工程配置：
-
-- ContactNet：6 个隐藏层，每层 100 个神经元；
-- AirNet：10 个隐藏层，每层 64 个神经元；
-- 隐藏层采用 `tanh`，空间输入采用移动域坐标 `zeta`；
-- ContactNet 固定采用 `R_c = R0 + (R_s(t) - R0) * sigmoid(raw)`，
-  给定的外边界参与输出变换，接触速度包含外边界随时间变化的贡献；
-- 时间与空气场采用训练集统计量做 Z-score 标准化；
-- AirNet 密度和压力输出采用平移 Softplus，速度输出采用线性反标准化；
-- 两个网络各自使用 Adam，学习率按同一余弦日程从 `1e-4` 衰减到 `1e-5`；
-- 接触区间项采用 R0 归一化平方越界损失，系数固定为 1；
-- 每网络梯度裁剪阈值 `10.0`；
-- 6600 轮，损失权重调度 `n_schedule=3300`；损失权重与 Adam 学习率是两个独立调度；
-- `n_pde=2048`、`n_ic=64`、`n_right=512`、`n_data=512`、
-  `n_contact=983`。
-
-三种模型均参考 [Xing 等论文](https://arxiv.org/abs/2508.07633) 第 3.3 节的区间约束。
-按正文“仅惩罚越界预测”的定义，约定 `low <= up`，区间内及端点的损失为零。
-式（3.10）印刷版的上下界顺序和外层平方与该定义有出入。本项目采用
+“否”表示不构图。三种模式允许的损失类别保持上述定义，所有数据项统一使用
+`schedule_weights(loop, 3300)`：
 
 ```text
-d = ReLU(low - Rc) + ReLU(Rc - up)
-L_interval = mean((d / R0)^2)
+lambda_data(0) = 0.9
+lambda_data(t) = 0.3 + 0.3 * (1 + cos(pi*t/3300)), 0 <= t < 3300
+lambda_data(t) = 0.3, t >= 3300
 ```
 
-`R0` 是本项目选定的长度尺度。两种 PINN 的接触初值偏差也按 `R0` 归一化。
-联合训练中，接触区间项与启用的初值、边界和界面相容项的系数均为 1。
-两种 PINN 的空气观测权重在前 3300 轮由 0.9 余弦衰减至 0.3，之后保持不变。
-完整 PINN 的两个方程残差权重均为 1 减去空气观测权重。ANN 的两项数据权重均为 1。
-单元宽度仅用于诊断。更换接触面映射后，不得把旧映射的检查点或结果混入同一组对照。
+空气和接触数据项都乘实际 `lambda_data`；启用 PDE 时乘 `1-lambda_data`。
+Adam 学习率余弦是独立调度。每轮 `term_contributions` 是组成反向目标的实际
+数值贡献，`effective_weights` 中禁用项为数值 0。日志、实际损失和图用同一
+掩码。ANN 不再把数据权重强制为 1。
 
-| 损失项 | ANN | PINN w/o PDE | Full PINN |
-|---|---:|:---:|:---:|
-| 空气场数据 MSE | 是 | 是 | 是 |
-| 接触区间数据 | 是 | 是 | 是 |
-| 初始条件 | 否 | 是 | 是 |
-| 界面相容 | 否 | 是 | 是 |
-| 有限马赫 RH 边界 | 否 | 是 | 是 |
-| 空气/接触 PDE 残差 | 否 | 否 | 是 |
+## 3. 五类观测集合与稳定行号
 
-“否”表示该项不构建计算图，不是把权重设为零。
+必须区分：
 
-## 3. 数据划分
+1. 原始观测集：缓存全表，由 `(case_id, original_row_index)` 和 cache SHA-256
+   标识。
+2. 实验允许训练集：manifest 中某条件允许的原始行。
+3. 当轮候选集：采样器按固定 RNG 流和预算抽出的原行号，可含重复抽样。
+4. 模型实际有效集：原字段有效、位于该模型当轮预测 `R_c..R_s` 域内且预测
+   有限的行。
+5. 共同有效集：模型组在同一候选批次上实际有效集合的交集。
 
-固定划分比例：
+每轮 `observation_accounting` 记录候选行、各变量实际行号/数量/摘要、失效
+原因和所用公共掩码。禁止 clamp、填零、参考标签替换预测或只比较数量。
 
-| 数据集 | 比例 | 用途 |
-|---|---:|---|
-| 训练 | 70% | 反向传播 |
-| 验证 | 15% | 泛化监控和结果报告 |
-| 测试 | 15% | 训练结束后的独立最终评价 |
+缓存保留物理半径但无原始 `cell_id`。`station_id` 从训练部分允许的物理位置
+派生，来源标为 `derived_from_training_physical_positions`，不冒充原始单元
+ID。容差、出现帧数和清单指纹版本化保存；训练行不能唯一映射到固定物理位置
+即硬失败。`station_frame_status` 分开记录未观测、原无效、有效和重复歧义。
+个别时刻无效时保留测点编号，不以邻点替代。
 
-划分按连续时间块完成，并在早、中、晚三个时间层内分配。训练、验证和测试
-互斥，`t0` 初始条件帧固定进入训练。测试集不参与训练、损失权重调整、
-检查点选择或缺失区间定义。
+## 4. A/B/C 固定测点稀疏实验
 
-500 mm 算例继续作为独立盲测，不进入归一化、训练和验证。
+A 是训练时间块内注册的全部物理测点。B 为 A 的 50%，C 为 A 的 10%，数量
+半入取整且至少一个；C 从 B 中确定，因此 `C ⊂ B ⊂ A`。清单版本 4 保存测点
+索引、物理位置、行池和逐帧计数。逐帧有效数量可以不同，同一 `station_id`
+在不同时刻必须对应同一物理位置。
 
-## 4. 四种观测条件
+测点清单只生成一次，三模型共用；不逐帧重选、不插值、不重复原始行、不邻近
+替代、不利用测试误差。
 
-| 编号 | 观测条件 |
-|---|---|
-| A | 每帧保留全部有效原始点 |
-| B | 每帧保留约 50%，沿相对坐标分散选取 |
-| C | 每帧保留约 10%，从 B 中分散选取 |
-| D | 每帧从 A 中删除相对区间 `ζ ∈ [0.45, 0.55]` 内的流场观测（含端点） |
+## 5. D 固定物理区间连续缺测
 
-### 4.1 移动域与逐帧计数
+D 使用与 A 相同的测点、时间划分和规范测试行。必须显式配置闭区间：
 
-按缓存构造有效空气域时的边界定义采样坐标。左端取接触区间上界
-`L = contact.up`，右端取同一时刻给定的 `R = Rs(t)`。令 `ζ = (r - L)/(R - L)`。
-该坐标只用于建立观测清单和评价分区，模型输入仍由原始物理半径和各自预测的接触位置映射。
-三种模型共用预先划定的行号，模型预测不能改变缺口位置或测试集合。
+```yaml
+gap:
+  enabled: true
+  physical_interval_m: [low_m, high_m]
+```
 
-先划分时间块。对每个非初始训练帧，令 N 为至少一个流场变量有效的原始观测行数。
-每条记录的三个变量分开掩码，整行计一次。B、C 的目标数量均按 A 的 N 计算，
-`max(1, floor(f × N + 0.5))`，例如 125 点对应 125、63、13 点。
-对目标数量 k，在 [0,1] 上取 k 个等宽区间的中心，按 ζ 递增选择最近可用原始点，
-冲突时保留足够的后续点，距离相同时取左侧。A → B → C 逐级选取，保证嵌套。
-抽样清单不插值、不重复，训练批次从该清单抽取。训练帧数和实际比例由数据决定。
-共同初始帧不计入空间预算，正式配置不额外抽取该帧的空气观测。
+正式 `controlled.yaml` 当前为 `physical_interval_m: null`。旧
+`[0.45, 0.55]` 是随时间变化的 ζ，不能擅自换成米制数值；未提供正式区间时
+12 组计划必须失败。工程测试使用通用合成夹具；R50 专用受控配置已删除。
 
-### 4.2 连续空间缺测
+给定正式区间后，所有训练帧删除区间内 A 有效训练行；验证保留区外行；区内
+参考行保留做独立测试。`gap_removed_train_rows` 只含原有效而人为删除的行，
+与原始无效状态分开。原行号、测点、物理位置、移除标记和原因均保存；区内目标
+不进入训练统计量、训练验证和选模。
 
-D 组删除每帧有效域中间 10% 宽度内的全部空气场标签，保留区间外全部点。
-实际删除点数随网格而变。某帧若被全部删除，生成清单时会报错。
-缺口内的流场数据不参与训练、统计量拟合或验证监控。接触标签和给定轨迹不随缺口移除。
-物理损失按模型模式开关。先固定与 A/B/C 相同的完整测试行，再分缺口内和缺口外。
-以缺口内为主，另列缺口外与完整测试结果。代码同时核对缓存、划分、训练候选行和测试行。
+## 6. 数据划分和公平对照
 
-清单采用版本 3。每帧原始行的 ζ、各预算保留数、D 组移除数可在清单中复核。
-汇总输出 `sampling_per_frame.csv`，包括帧号、时间、A/B/C/D 保留数和 D 移除数。
-旧版清单和检查点不能用于本轮实验。新输出单独存放，不覆盖旧实验。
+连续帧块按 70%/15%/15% 划分，并在早/中/晚三层内固定种子分配；`t0` 块强制
+训练。A/B/C/D 共享时间划分；同一观测条件下三模型共享标签、接触观测、
+结构、初始化、训练统计量、优化器、学习率、数据权重、更新数、验证集和测试集。
+接触标签不随测点比例变化。内部随机状态只保证复现和续训，不是实验变量。
 
-最终矩阵为：
+## 7. 12 个正式身份
 
 | 条件 | Full PINN | PINN w/o PDE | ANN |
-|---|---|---|---|
+|---|---:|---:|---:|
 | A 100% | A1 | A2 | A3 |
 | B 50% | B1 | B2 | B3 |
 | C 10% | C1 | C2 | C3 |
-| D 空间缺测 | D1 | D2 | D3 |
+| D 固定物理缺测 | D1 | D2 | D3 |
 
-每个组合只训练一次，共 12 次正式训练，每次 6600 轮。随机数的内部起点只用于
-可复现和断点续训，不作为实验变量，不比较不同起点，也不报告均值加减标准差。
+`plan-experiments` 验证数据、配置和代码指纹后生成恰好 12 个唯一身份，目录
+为 `runs/A1` 等，计划为 `matrix_plan_v4.json`。正式预算 6600 轮；短试跑
+只算测试，不能通过正式完成检查。
 
-## 5. 正式评价协议
+## 8. 严格训练配对的架构边界
 
-正式评价采用 `final_epoch`。命令 `evaluate-split` 自动读取实验目录的 `last.pt`。
-验证指标配置位于 `contact_air.experiments.evaluation`，报告用 `field_score` 记录三场综合分数。
+正式矩阵每个身份是独立进程。该进程不知道另外两模型同轮预测接触面，因此无法
+保证逐轮共同有效点。计划与身份明确写 `strict_common_training_mask: false`
+及原因；逐轮仍审计动态差异，不把独立训练冒称强制共同训练。
 
-训练入口每 100 轮把完整验证报告写入运行目录的
-`validation_history.jsonl`，包括逐变量 RL2、RMSE、覆盖率和接触指标。
-该文件只用于诊断训练过程，不用于选择检查点。
+`PairedExperimentTrainer` 是同进程锁步实现：同一候选批先预览三模型真实有效
+掩码，按变量取交集，再把固定公共掩码用于三个更新。只有声明使用该协调器时才
+能声称严格共同训练。独立正式运行不会引用这项声明。
 
-1. 每个组合完成声明的 6600 轮训练；
-2. 评价该次训练结束时的最终模型；
-3. 不在训练过程中挑选另一轮保存为正式模型；
-4. 测试集只在训练完成后读取；
-5. 不使用测试结果反向调整训练。
+## 9. 正式评价与保存
 
-这与 Xu 等论文固定训练轮数后直接评价最终模型的做法一致。项目自身的扩展是
-保留独立 15% 测试集和 15% 验证集，分别用于泛化检查和最终报告。
-
-### 5.1 相对 L2 主指标
-
-对每个评价时刻 `t_j`：
+唯一协议 `final_epoch`：只评价声明预算结束时的最终 `last.pt`。验证只监控，
+不选 checkpoint、不调权重。对每个变量 `rho/u/p` 和每个时刻：
 
 ```text
-RL2(t_j) = ||prediction(t_j) - reference(t_j)||_2
-           / ||reference(t_j)||_2
+RL2(t) = 100 * sqrt(sum((prediction-reference)^2))
+              / sqrt(sum(reference^2))
 ```
 
-再对所有可评价时刻取等权平均：
+分子、分母使用同一组共同可评价原行。参考范数为零、共同集为空或数值非有限
+时值为 `null` 并记录原因。不输出三场平均、时间平均、综合分、RMSE 分数、
+覆盖率分数或自动排名；计数只用于工程审计。
 
-```text
-mean RL2 = (1/N_t) * sum_j RL2(t_j)
-```
+每个实验保存逐帧 RL2 CSV、逐行 CSV/NPZ 和 JSON。逐行至少含原行号、帧、时间、
+`station_id`、物理位置、三变量参考与预测、逐变量有效/可评价掩码、观测状态、
+实验号和区域。D 保存区内、区外和完整测试三套结果。A1-D1、A2-D2、A3-D3
+在相同变量、时刻和共同原行上分别算 RL2，差值固定为 `D-A` 百分点。
 
-密度、速度、压力分别报告。验证综合分数定义为：
-
-```text
-validation score = (RL2_rho + RL2_u + RL2_p) / 3
-```
-
-该分数只用于验证集综合汇总。接触误差、命中率、RMSE、MAE、评价覆盖率和
-训练耗时全部独立报告，不进入流场主排名。
-
-### 5.2 辅助指标
-
-- 密度/速度/压力 RMSE 与 MAE；
-- 接触区间命中率；
-- 接触违反距离 MAE、RMSE、P95、最大值；
-- 空气场逐变量评价覆盖率；
-- 域外、非有限预测和求值失败计数；
-- 训练耗时。
-
-域外和非有限点不得 clamp、填零或静默删除；它们保留在固定参考分母和覆盖率
-报告中。
-
-除各模型自身可评价支持上的主 RL2 外，结果脚本还输出
-`common_support_results.csv` 和 `paired_differences.csv`：三个模型都有效且
-都位于预测域内的行取交集，在共同支持上计算标准化 RMSE。配对差值固定为
-“左侧模型减右侧模型”，正值表示左侧误差更大。
-
-### 5.3 D 组区域指标
-
-D 组同时输出三套固定评价：
-
-- `inside_gap`：缺口内主指标；
-- `outside_gap`：缺口外对照；
-- `full_test_evaluation_set`：完整固定测试集合。
-
-三套集合使用相同测试行定义，不按模型重新采样。
-
-## 6. 输出目录
-
-```text
-outputs/contact_air_zeta/
-  split/split_manifest.npz
-  runs/<experiment_id>/
-  evaluations/final_epoch/
-    validation/
-    test/
-    logs/
-  final_results/
-    sampling_per_frame.csv
-    common_support_results.csv
-    paired_differences.csv
-    cross_condition_alignment.csv
-
-outputs/contact_air_zeta_gap/
-  split/split_manifest.npz
-  runs/<experiment_id>/
-  evaluations/final_epoch/
-    validation/
-    test/
-    gap/
-    logs/
-```
-
-每次 run 的正式结果唯一来自其 6600 轮结束时的最终训练状态。训练中间状态
-只服务于断点续训；正式结果不包含第二个候选模型。
-
-## 7. 执行命令
+## 10. 执行与产物隔离
 
 ```powershell
 $PY = 'C:\Users\work\AppData\Local\Programs\Python\Python310\python.exe'
 $env:PYTHONPATH = 'src'
+$config = 'configs/contact_air/experiments/controlled.yaml'
 
-& $PY -c "import torch; print(torch.__version__, torch.version.cuda); print(torch.ones(1, device='cuda'))"
-
-$pipeline = 'scripts/run_contact_air_experiment_pipeline.py'
-foreach ($name in @('r50_controlled', 'r50_gap')) {
-    $config = "configs/contact_air/experiments/$name.yaml"
-    & $PY $pipeline --config $config --stage all
-    if ($LASTEXITCODE -ne 0) { throw "检查或计划失败 $name" }
-    & $PY $pipeline --config $config --stage matrix
-    if ($LASTEXITCODE -ne 0) { throw "训练失败 $name" }
-}
+& $PY -m spherical_blast_pinn.cli.contact_air audit-data --config $config
+& $PY -m spherical_blast_pinn.cli.contact_air build-split --config $config
+& $PY -m spherical_blast_pinn.cli.contact_air check-split `
+  --config $config --manifest outputs/controlled_yue_tnt_r5_v4/split/split_manifest.npz
+& $PY -m spherical_blast_pinn.cli.contact_air plan-experiments --config $config
 ```
 
-`all` 只执行数据审计、生成与检查划分、生成计划。两个矩阵分别有 9 和 3 个组合。
-同一批次续训时复用原清单和计划。
+当前正式配置无物理缺测区间，因此计划命令按设计失败。补齐真实物理区间且数据
+审计全通过后，才允许运行 `run-matrix` 和评价。输出根为
+`outputs/controlled_yue_tnt_r5_v4/`。历史 `contact_air_zeta*` 不兼容，不会
+被读取为新结果，也不会被自动覆盖或删除。
 
-## 8. 汇总
+manifest 版本 4、identity schema 3、checkpoint 版本 7、矩阵 schema 3、
+evaluation rule 5。旧产物硬拒绝。
 
-```powershell
-& $PY scripts/evaluate_experiment_matrix.py `
-  --config configs/contact_air/experiments/r50_controlled.yaml `
-  --manifest outputs/contact_air_zeta/split/split_manifest.npz `
-  --plan outputs/contact_air_zeta/matrix_plan_final.json --workers 2
+## 11. 图表
 
-& $PY scripts/evaluate_experiment_matrix.py `
-  --config configs/contact_air/experiments/r50_gap.yaml `
-  --manifest outputs/contact_air_zeta_gap/split/split_manifest.npz `
-  --plan outputs/contact_air_zeta_gap/matrix_plan_gap_final.json --workers 2
+结果脚本生成四类图：原始/映射/固定稀疏/连续缺测四分图；A/B/C 三行三列逐帧
+RL2 图，三列为密度/速度/压力；D 区内三变量对比；A/D 同区域配对图。不使用
+综合误差柱状图或排名。
 
-& $PY scripts/build_experiment_results.py `
-  --main-plan outputs/contact_air_zeta/matrix_plan_final.json `
-  --gap-plan outputs/contact_air_zeta_gap/matrix_plan_gap_final.json `
-  --output-dir outputs/contact_air_zeta/final_results
-```
-
-汇总前保留同一批实验的计划、划分清单、运行记录、最终检查点和评价报告。
-只使用可信的本地训练产物。汇总程序逐项核对实验身份、划分指纹、检查点内容和
-实际完成轮数。遇到不匹配会停止写表。每个组合只记录一次，不计算跨种子均值或标准差。
-
-覆盖不全的变量仍报告误差与覆盖率，只有两种模型对该变量的覆盖率均为 100%
-时才计算配对差值。D 组验证使用缺口外观测，缺口内误差来自独立的缺测测试。
-
-## 9. 解释边界
-
-1. 所有结论都限定在已知 `R_s(t)`、`dR_s/dt` 的条件下。
-2. 不预设完整 PINN 最优；结果可以显示无优势、局部优势或失败。
-3. 不同模型的总损失定义不同，不能直接比较最终总损失大小。
-4. PDE 残差只作为补充诊断，不替代留出场误差。
-5. D 组被称为“连续缺失空气观测重建”，不是完全盲外推，也不是所有信息缺失。
+D 是固定物理空间中的连续缺测重构，不是完全盲外推。给轨迹、接触训练标签、
+初边值和启用物理项仍可用；不能仅凭区内、外误差大小判断缺测影响，必须读取
+严格配对结果。

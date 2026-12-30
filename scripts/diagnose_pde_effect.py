@@ -23,7 +23,7 @@ if str(ROOT / "src") not in sys.path:
     sys.path.insert(0, str(ROOT / "src"))
 
 from spherical_blast_pinn.config import load_config  # noqa: E402
-from spherical_blast_pinn.contact_air import cli, experiments  # noqa: E402
+from spherical_blast_pinn.contact_air import cli, experiment_protocol  # noqa: E402
 from spherical_blast_pinn.contact_air.trainer import (  # noqa: E402
     AlternatingTrainer,
     TermPlan,
@@ -70,7 +70,7 @@ def _diagnose_spec(
     gap: bool,
 ) -> dict[str, Any]:
     section = cli._section(config)
-    manifest = experiments.load_manifest(_resolve(plan["manifest_path"]))
+    manifest = experiment_protocol.load_manifest(_resolve(plan["manifest_path"]))
     case_spec = next(
         value for value in cli._case_specs(section)
         if str(value["case_id"]) == str(spec["case_id"])
@@ -78,7 +78,7 @@ def _diagnose_spec(
     case = cli._make_case(
         section, case_spec, config, allow_synthetic=False,
     )
-    train_case = experiments.training_case(
+    train_case = experiment_protocol.training_case(
         case, manifest,
         budget=float(spec["budget_fraction"]),
         gap=gap,

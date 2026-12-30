@@ -1,13 +1,13 @@
 """Trainer subclass for the controlled physics/data experiments.
 
-It reuses :class:`AlternatingTrainer` unchanged for both persistent Adam
-optimizers, the two-stage gradient isolation and the checkpoint machinery.  It
-adds only:
+It extends :class:`AlternatingTrainer` while preserving both persistent Adam
+optimizers, the two-stage gradient isolation, joint training and checkpoint
+machinery.  It adds only:
 
 * a fixed term plan (ann / no_pde / full);
 * fixed validation batches drawn from the split manifest (never resampled by
   the training seed);
-* a fixed validation gate and score rule;
+* fixed validation monitoring with per-variable, per-frame RL2;
 * an experiment identity block and the access tracker in the checkpoint.
 """
 from __future__ import annotations
@@ -19,7 +19,7 @@ from .experiment_eval import (
     aggregate_reports,
     evaluate_batch,
 )
-from .experiments import LabelAccessTracker, identity_matches
+from .experiment_protocol import LabelAccessTracker, identity_matches
 from .sampling import SamplingStreams
 from .trainer import AlternatingTrainer, TermPlan, TrainingError, ValidationSample
 
@@ -54,8 +54,8 @@ class ExperimentTrainer(AlternatingTrainer):
         if int(self.config.n_pde) <= 0:
             raise TrainingError(
                 "controlled experiment modes need n_pde > 0: the same collocation "
-                "set carries the contact initial condition (and, in mode B, the "
-                "interface constraint).  Setting n_pde=0 would silently delete "
+                "set carries the contact initial condition and interface "
+                "constraint in PINN modes.  Setting n_pde=0 would silently delete "
                 "common constraints when the PDE term is disabled."
             )
 
@@ -77,25 +77,17 @@ class ExperimentTrainer(AlternatingTrainer):
                 settings=self.evaluation_settings,
                 include_pde=False,
             )
-            # Per-row arrays are for the independent test report; the
-            # validation loop only needs aggregates and must stay JSON-clean.
+            # Per-row arrays belong to the explicit evaluation files.
             report.pop("_per_row", None)
             reports.append(report)
         aggregate = aggregate_reports(reports, self.evaluation_settings)
-        return {
-            "score": aggregate["score"],
-            "evaluable": aggregate["evaluable"],
-            "qualified": aggregate["qualified"],
-            "reason": aggregate["reason"],
-            "gate": aggregate.get("gate"),
-            "settings": self.evaluation_settings.as_dict(),
-            "cases": reports,
-        }
+        return aggregate
 
     # -- checkpoint identity --------------------------------------------
     def _checkpoint_extra_payload(self) -> dict[str, Any]:
         return {
             "experiment": dict(self.identity),
+            "experiment_protocol": self.identity.get("protocol"),
             "initial_parameter_sha256": self.initial_parameter_sha256,
             "access_tracker": (
                 None if self.access_tracker is None

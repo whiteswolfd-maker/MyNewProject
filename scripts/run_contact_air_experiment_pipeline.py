@@ -34,12 +34,10 @@ def _config_paths(config: Path) -> tuple[Path, Path]:
     loaded = load_config(config)
     section = loaded.section("contact_air")
     payload = dict(section.get("experiments", {}) or {})
-    root = Path(str(payload.get("output_root", "outputs/contact_air_zeta")))
+    root = Path(str(payload.get("output_root", "outputs/controlled_yue_tnt_r5_v4")))
     if not root.is_absolute():
         root = loaded.root / root
-    gap = bool(payload.get("gap", {}).get("enabled", False))
-    name = "matrix_plan_gap_final.json" if gap else "matrix_plan_final.json"
-    return root / "split" / "split_manifest.npz", root / name
+    return root / "split" / "split_manifest.npz", root / "matrix_plan_v4.json"
 
 
 def _run(command: list[str], dry_run: bool) -> int:
@@ -120,9 +118,16 @@ def main(argv: list[str] | None = None) -> int:
         )
 
     def stage_test() -> int:
-        return _run([
+        code = _run([
             sys.executable, str(ROOT / "scripts" / "evaluate_experiment_matrix.py"),
             "--config", str(config), "--manifest", str(manifest), "--plan", str(plan),
+        ], args.dry_run)
+        if code:
+            return code
+        return _run([
+            sys.executable, str(ROOT / "scripts" / "build_experiment_results.py"),
+            "--plan", str(plan),
+            "--output-dir", str(plan.parent / "final_results"),
         ], args.dry_run)
 
     stages = {

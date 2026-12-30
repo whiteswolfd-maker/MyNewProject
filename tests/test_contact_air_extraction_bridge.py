@@ -50,7 +50,7 @@ def test_standard_source_builds_contact_labels_shock_and_cache(tmp_path):
         tmp_path / "source.npz", case_id="bridge", charge_radius_m=0.05,
         frames=[_arrays(frame) for frame in radial.frames],
         frame_times=[frame.time_raw_s for frame in radial.frames],
-            source={"kind": "test_fixture", "event_already_separated_at_first_frame": True},
+        source={"kind": "test_fixture"},
     )
     source = read_standard_1d(path)
     assert source.position_type == "cell_center"

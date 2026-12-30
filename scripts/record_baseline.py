@@ -8,9 +8,9 @@ checkpoint or training output; the only file it writes is the requested JSON.
 Example:
 
     PYTHONPATH=src python scripts/record_baseline.py \
-        --config configs/contact_air/experiments/r50_controlled.yaml \
-        --checkpoint-dir outputs/contact_air_zeta/runs/<experiment_id> \
-        --output outputs/fullframes/baseline_manifest.json
+        --config configs/contact_air/experiments/controlled.yaml \
+        --checkpoint-dir outputs/controlled_yue_tnt_r5_v4/runs/<experiment_id> \
+        --output outputs/yue_tnt_r5/baseline_manifest.json
 """
 from __future__ import annotations
 
@@ -174,7 +174,7 @@ def main(argv=None) -> int:
         "format": "spherical_blast_pinn.baseline_manifest",
         "version": 1,
         "generated_at_utc": datetime.now(timezone.utc).isoformat(),
-        "baseline_name": "r50_pinn_6600",
+        "baseline_name": "controlled_yue_tnt_r5_v4",
         "config": {
             "path": str(config_path),
             "sha256": _sha256(config_path),

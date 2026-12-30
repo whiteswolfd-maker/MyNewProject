@@ -6,9 +6,9 @@ indexed sampler with its own scan fallback (the pre-index code path) on the
 same observations and random seeds.  The fallback is used only for timing.
 
     PYTHONPATH=src python scripts/benchmark_sampling.py \
-        --config configs/contact_air/experiments/r50_controlled.yaml \
-        --case r50_full --calls 30 \
-        --output outputs/fullframes/sampling_benchmark.json
+        --config configs/contact_air/experiments/controlled.yaml \
+        --case yue_tnt_r5 --calls 30 \
+        --output outputs/yue_tnt_r5/sampling_benchmark.json
 
 Add ``--full-step`` to build the configured 10/10 split and time one complete
 alternating step (fast vs scan), the contact-stage forward/backward on one
@@ -88,7 +88,7 @@ def _contact_stage_forward(trainer, case, batch):
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--config", required=True)
-    parser.add_argument("--case", default="r50_full")
+    parser.add_argument("--case", default="yue_tnt_r5")
     parser.add_argument("--calls", type=int, default=30)
     parser.add_argument("--scan-calls", type=int, default=5)
     parser.add_argument("--full-step", action="store_true")

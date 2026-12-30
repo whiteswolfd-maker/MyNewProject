@@ -519,11 +519,12 @@ def contact_violation_cells_rmse(
 def combine_air(
     *, pde: TermResult, ic: TermResult, interface: TermResult,
     right: TermResult, data: TermResult, lambda_pde: float, lambda_data: float,
+    ic_weight: float = 1.0,
 ) -> TermResult:
     total = (
         float(lambda_pde) * pde.total
         + float(lambda_data) * data.total
-        + 1.0 * ic.total
+        + float(ic_weight) * ic.total
         + 1.0 * interface.total
         + 1.0 * right.total
     )
@@ -534,12 +535,12 @@ def combine_air(
 
 def combine_contact(
     *, pde: TermResult, ic: TermResult, interface: TermResult, data: TermResult,
-    lambda_pde: float, lambda_data: float,
+    lambda_pde: float, lambda_data: float, ic_weight: float = 1.0,
 ) -> TermResult:
     total = (
         float(lambda_pde) * pde.total
         + float(lambda_data) * data.total
-        + ic.total
+        + float(ic_weight) * ic.total
         + 1.0 * interface.total
     )
     counts = {**pde.counts, **ic.counts, **interface.counts, **data.counts}

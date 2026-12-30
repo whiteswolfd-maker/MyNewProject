@@ -9,6 +9,125 @@
 
 > 早期条目保留当时的本地操作记录。当前输出映射与验证状态以文末的合并修复记录为准。
 
+## 2026-12-30：固定物理测点与连续缺测受控协议 v4
+
+依据用户提供的严格受控重构说明，旧逐帧 ζ 预算、相对 D 区间和综合评分协议
+整体退出；没有修改原始仿真、缓存、模型、映射、物理损失或梯度传播语义。
+
+### 修改
+
+- `experiment_protocol.py`：固定物理测点注册、A/B/C 嵌套、D 物理区间、
+  manifest v4、原始行集合审计、12 身份、绑定新版本指纹。
+- `experiment_eval.py`：逐变量逐帧 RL2、共同原行评价、完整逐行实测/预测/
+  掩码证据；删除综合分、时间平均、RMSE 分数和覆盖率评分。
+- `experiment_pairing.py`：显式同进程三模型共同有效掩码协调器。
+- `trainer.py`、`experiment_trainer.py`：三模式统一 0.9→0.3/3300 步数据
+  权重，实际逐项贡献与数值权重日志，训练有效点行号审计，checkpoint v7，
+  验证只监控；保留联合/交替训练和梯度隔离。
+- `experiment_cli.py`、`cli.py`：唯一新协议命令、最终模型评价、逐行/逐帧
+  文件、旧协议和旧检查点拒绝；普通 `train` 不再伪装成受控矩阵入口。
+- 配置：新增通用 `experiments/controlled.yaml`，继承当前 `air2d_r5_joint.yaml`
+  并绑定 `yue_tnt_r5`；删除 `r50_controlled.yaml`、`r50_smoke.yaml`、
+  `r50_gap.yaml`，`r50_joint.yaml` 仅保留为历史模型回归夹具。正式物理缺测
+  区间保持未填写。
+- 汇总：重写 `build_experiment_results.py`，更新流水线、基线记录和 PDE
+  诊断导入；删除只服务旧协议的 `analyze_experiment_errors.py`。
+- 测试：删除旧协议测试，新增 `test_controlled_protocol_v4.py` 和
+  `test_controlled_cli_v4.py`，更新训练与联合物理契约。
+- 文档：同步 `AGENTS.md`、`README.md`、`contact_air_experiment_guide.md`；
+  删除 `experiments.py` 旧 2444 行实现和兼容空壳。
+
+### 保留与验证
+
+`models.py`、`mapping.py`、`losses.py`、`one_d.py`、`geometry.py`、
+`precursor.py`、`sampling.py` 与快照基线字节一致。合成工程测试覆盖 6600 步
+权重、实际损失/日志、固定测点、嵌套、D 隔离、
+统计量、原行批次、动态有效点、共同评价点、RL2 复算、A/D 配对、12 身份、
+续训、旧产物拒绝和 12 组短训练。该次提交未启动正式训练。
+
+## 2026-12-30：同步新模型事件前置，删除严格首次转换规则
+
+对照 `ANN-PINN/ANN-PINN-yue-migration/ann_pinn/yue_ray.py` 后确认，两边
+`precursor.py` 的核心状态方程、`Rc0/Rs0` 公式和时间原点一致；F 盘旧项目仍保留
+了旧的“首次无空气层→有空气层”事件函数，导致错误选择第 4 帧并拒绝 R5 数据。
+
+### 删除与替换
+
+- `prelude.py`：删除 `align_event`；新增新模型同规则的
+  `select_outflow_position_event`，选择首个同时满足
+  `contact_low <= Rc0 <= contact_up`、`Rs_data >= Rs0` 且 `Rs_data > contact_up`
+  的帧。
+- `data.py`：删除旧事件调用与首帧特例，改用出流位置匹配；合成工程夹具在首帧
+  为拟合激波保留离散余量，使其满足新事件契约。
+- `scripts/diagnose_air2d_prelude.py`：删除硬编码旧参数，直接读取当前
+  `air2d_r5_joint.yaml`、当前前置和标准源，并调用真实 `build_case` 前置。
+- `tests/test_contact_air_prelude.py`：删除旧转换规则测试，改为出流位置匹配及
+  无匹配帧失败测试。
+- `README.md`、`AGENTS.md`、R5 配置注释和本日志：删除第 4 帧/严格转换的旧
+  声明，记录第 9 帧匹配规则。
+
+### 当前验证
+
+真实 R5 标准源前置得到第 9 帧：接触区间 `9–10 mm` 包含理论
+`Rc0=9.903819 mm`，拟合激波 `11.017538 mm` 包含理论
+`Rs0=9.952131 mm`，`training_ready=true`。随后生成
+`outputs/yue_tnt_r5/cache/yue_tnt_r5.npz`，`audit-data` 通过；受控清单生成
+111 个训练测点（A/B/C 为 111/56/11），`check-split` 通过。正式计划仍因用户
+尚未提供 D 固定物理区间而停止；未启动训练。
+
+## 2026-12-30：R5 基础模型初值权重调低并完成 CUDA 6600 轮运行
+
+用户要求当前 R5 基础模型在两个网络上降低初始条件影响，并在 CUDA 上运行。
+
+- `TrainConfig` 新增独立 `air_ic_weight`、`contact_ic_weight`，要求有限且非负；
+  alternating、joint、TermPlan 与贡献日志使用同一实际系数。默认仍为 1.0，
+  不改变其他实验配置；checkpoint 恢复会核对这两个值。
+- 新增 `configs/contact_air/air2d_r5_joint_ic010.yaml`：继承
+  `air2d_r5_joint.yaml`，显式 `networks.device: cuda`，两个初值权重均为 0.1。
+- `cli.py` 解析并记录最终初值权重；`losses.py` 的组合函数接收 IC 乘数，
+  不改初值损失本体、PDE、数据、界面或 RH 公式。
+- 联合测试验证原始 IC 损失乘 0.1/0.2 后进入实际目标与日志，并拒绝负数、
+  NaN、Inf。
+
+验证：原权重基线的 5 轮 GPU 检查成功；调权 20 轮探针显示 AirNet IC 从
+`2.41540654` 计为 `0.24154065`、ContactNet IC 从 `0.10591836` 计为
+`0.01059184`。完整 joint 运行在 RTX 5060 Ti CUDA 0 上完成 6600 loops，
+两优化器各更新 6600 次，最终学习率均为 `1e-5`，最终 checkpoint
+`outputs/yue_tnt_r5/joint_ic010/last.pt` 可由 predict/evaluate 正常加载。
+
+## 2026-12-30：建立 CJ 后局部 JWL—空气出流初值并对比第 4 帧
+
+用户明确限定前置从 CJ 爆轰后开始，不求解此前的点火和反应过程，也不再把
+整个产物球压成一个均匀膨胀比容。此前按显式 Mach 输入并需要“独立
+Mach 来源”的试验方向已经删除。
+
+- `air_shock_emergence.py` 现在从 CJ 状态沿 JWL 等熵线计算局部稀疏波速度
+  `u_c(V)`，与常比热完全空气的精确 Rankine–Hugoniot 关系
+  `u_a[p(V)]` 联立，解出药球表面的共同压力、速度、密度和冲击 Mach 数。
+  `V*` 只表示药球最外层产物微元的局部相对比容，不用于计算全局
+  `R_sep`。
+- 小时间步只推进初始位置：
+  `t0=R0/D_CJ+epsilon`、`Rc0=R0+u* epsilon`、
+  `Rs0=R0+D* epsilon`。热力学出流状态不依赖 `epsilon`；恒定 `D_CJ`
+  明确定位为常速程序燃烧时钟近似。
+- `air2d_r5_emergence.yaml` 删除显式/诊断 Mach 输入。R5 取
+  `epsilon=2.650002917735e-8 s`，使 `t0` 与第 4 帧原始时刻
+  `7.480007506780715e-7 s` 对齐。
+- `audit_air_shock_emergence.py` 读取第 4 帧，保存理论点态出流状态和包含
+  理论接触面、冲击波的实际 ALE 单元原始值，不再从第 4–9 帧拟合 Mach 数。
+  `alpha_air≈1` 只表示该单元被标为空气，不表示接触面和冲击波已经分开。
+
+R5 结果为 `p*=56.7875 MPa`、`u*=6531.47 m/s`、`rho_a*=6.56185 kg/m3`、
+`M*=21.9215`、`D*=7854.10 m/s`、`Rc0=5.17308 mm`、`Rs0=5.20813 mm`。
+第 4 帧的理论接触面和冲击波都落在同一个 `5–6 mm` ALE 单元内；该单元
+原始值为 `p=16.4358 MPa`、`u=168.825 m/s`、`rho=4.33048 kg/m3`，并含
+约 0.41% 产物体积分数。它是网格平均，不是冲击波后点态样本。第 4 帧只
+提供时间和几何区间检查，点态压力、密度、速度与理论值不可做数值误差比较，
+也不用于反求或校正前置参数。
+
+新模块目前是独立前置与只读诊断，不替换现有训练入口；现有双网络和联合
+训练代码未改。
+
 ## 2026-12-14：删除论文方案之外的设计与试验产物（历史记录）
 
 ### 判定依据
