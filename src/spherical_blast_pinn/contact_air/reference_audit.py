@@ -1124,7 +1124,7 @@ def constraint_compatibility(case: dict, root: Path, ambient: dict) -> dict:
     states = initial.get("event_frame_shock_states", {})
     corrected_rh = None
     if states:
-        from .one_d import _rh_diagnostic
+        from .prelude import _rh_diagnostic
         corrected_rh = _rh_diagnostic(
             float(states["rho_inner_kg_m3"]),
             float(states["u_inner_m_s"]),

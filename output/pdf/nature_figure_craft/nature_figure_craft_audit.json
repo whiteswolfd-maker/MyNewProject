@@ -1,0 +1,146 @@
+{
+  "underwater_early25us": {
+    "written": [
+      "output\\pdf\\nature_figure_craft\\pdf\\underwater_early25us.pdf",
+      "output\\pdf\\nature_figure_craft\\svg\\underwater_early25us.svg",
+      "output\\pdf\\nature_figure_craft\\png\\underwater_early25us.png"
+    ],
+    "audit": {
+      "canvas_mm": [
+        180.0,
+        132.0
+      ],
+      "target_width_mm": 180.0,
+      "pdf_mm": [
+        179.99999999998556,
+        132.0000000000153
+      ],
+      "width_drift": 8.021237994802909e-14,
+      "file_mb": 0.07399654388427734,
+      "text_rows": [
+        [
+          8.500000000000682,
+          8.5,
+          3,
+          "a",
+          true,
+          "ok"
+        ],
+        [
+          6.500000000000521,
+          6.5,
+          69,
+          "80",
+          false,
+          "ok"
+        ]
+      ],
+      "tick_sizes": [
+        6.5
+      ],
+      "label_sizes": [
+        6.5
+      ],
+      "uniform_ticks": true,
+      "uniform_labels": true,
+      "notes": [],
+      "violations": 0
+    }
+  },
+  "missing_conditions": {
+    "written": [
+      "output\\pdf\\nature_figure_craft\\pdf\\missing_conditions_full_pinn.pdf",
+      "output\\pdf\\nature_figure_craft\\svg\\missing_conditions_full_pinn.svg",
+      "output\\pdf\\nature_figure_craft\\png\\missing_conditions_full_pinn.png"
+    ],
+    "audit": {
+      "canvas_mm": [
+        180.0,
+        92.0
+      ],
+      "target_width_mm": 180.0,
+      "pdf_mm": [
+        179.99999999998556,
+        91.99999999999889
+      ],
+      "width_drift": 8.021237994802909e-14,
+      "file_mb": 0.1374826431274414,
+      "text_rows": [
+        [
+          8.500000000000682,
+          8.5,
+          3,
+          "a",
+          true,
+          "ok"
+        ],
+        [
+          6.500000000000521,
+          6.5,
+          123,
+          "0",
+          false,
+          "ok"
+        ]
+      ],
+      "tick_sizes": [
+        6.5
+      ],
+      "label_sizes": [
+        6.5
+      ],
+      "uniform_ticks": true,
+      "uniform_labels": true,
+      "notes": [],
+      "violations": 0
+    }
+  },
+  "gap_models": {
+    "written": [
+      "output\\pdf\\nature_figure_craft\\pdf\\missing_gap_model_comparison.pdf",
+      "output\\pdf\\nature_figure_craft\\svg\\missing_gap_model_comparison.svg",
+      "output\\pdf\\nature_figure_craft\\png\\missing_gap_model_comparison.png"
+    ],
+    "audit": {
+      "canvas_mm": [
+        180.0,
+        107.99999999999999
+      ],
+      "target_width_mm": 180.0,
+      "pdf_mm": [
+        179.99999999998556,
+        108.00000000001249
+      ],
+      "width_drift": 8.021237994802909e-14,
+      "file_mb": 0.1299734115600586,
+      "text_rows": [
+        [
+          8.500000000000682,
+          8.5,
+          3,
+          "a",
+          true,
+          "ok"
+        ],
+        [
+          6.500000000000521,
+          6.5,
+          115,
+          "0",
+          false,
+          "ok"
+        ]
+      ],
+      "tick_sizes": [
+        6.5
+      ],
+      "label_sizes": [
+        6.5
+      ],
+      "uniform_ticks": true,
+      "uniform_labels": true,
+      "notes": [],
+      "violations": 0
+    }
+  }
+}

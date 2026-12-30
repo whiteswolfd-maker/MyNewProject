@@ -13,11 +13,13 @@ import pytest
 
 from spherical_blast_pinn.contact_air.one_d import (
     OneDDataError,
-    ShockDetectionConfig,
-    detect_frame_shock,
     pure_air_run_between,
     read_standard_1d,
     write_standard_1d,
+)
+from spherical_blast_pinn.contact_air.prelude import (
+    ShockDetectionConfig,
+    detect_frame_shock,
 )
 
 N = 4

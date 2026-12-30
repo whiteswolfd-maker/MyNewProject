@@ -251,7 +251,7 @@ def test_data_coordinates_use_the_predicted_contact_and_shock():
         radius=radius, t=t, contact=contact(case.initial.Rc0), case=case
     )
     zeta_b, inside_b, _ = data_coordinates(
-        radius=radius, t=t, contact=contact(case.initial.Rc0 * 1.01), case=case
+        radius=radius, t=t, contact=contact(case.initial.Rc0 * 1.001), case=case
     )
     assert bool(inside_a.all()) and bool(inside_b.all())
     assert not torch.allclose(zeta_a, zeta_b)

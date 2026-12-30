@@ -64,10 +64,10 @@ from .losses import LossError, data_coordinates, masked_rmse
 from .models import AirNet, ContactNet, ModelError
 from .one_d import (
     OneDDataError,
-    ShockDetectionConfig,
     standard_source_digest,
     read_standard_1d,
 )
+from .prelude import ShockDetectionConfig
 from .precursor import PrecursorConfig, PrecursorError, compute_precursor
 from .sampling import SamplingError
 from .trainer import (

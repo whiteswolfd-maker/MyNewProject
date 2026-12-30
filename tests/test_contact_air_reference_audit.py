@@ -18,7 +18,8 @@ from spherical_blast_pinn.contact_air.blast_reference import (
     kb_positive_impulse,
     scaled_distance,
 )
-from spherical_blast_pinn.contact_air.one_d import _rh_diagnostic, write_standard_1d
+from spherical_blast_pinn.contact_air.one_d import write_standard_1d
+from spherical_blast_pinn.contact_air.prelude import _rh_diagnostic
 from spherical_blast_pinn.contact_air.reference_audit import (
     AuditError,
     fixed_radius_histories,

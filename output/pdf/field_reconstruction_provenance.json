@@ -1,0 +1,279 @@
+{
+  "source": "archived actual checkpoints, final-epoch reports and r50 cache",
+  "data_facts": {
+    "n_time_frames": 983,
+    "n_zeta": 146,
+    "time_range_us": [
+      18.913854868023137,
+      999.9264581102959
+    ],
+    "cache": "outputs\\fullframes\\cache\\r50_full.npz",
+    "cache_sha256": "ea2516bb4094c791d01ad413dfff5013f6acd1ae7e4ed4278b2d95c33cb6100b",
+    "grid_rule": "all panels in a condition share the physical grid r=R_low(t)+zeta_cell*(Rs(t)-R_low(t)), where R_low is the pointwise maximum of the reference contact_up and the three model-predicted Rc(t); each model maps r back with zeta_model=(r-Rc_model(t))/(Rs(t)-Rc_model(t))",
+    "zeta_rule": "cell-centred zeta=(k+0.5)/nz; exact shock endpoint excluded"
+  },
+  "display_ranges_by_condition": {
+    "A": {
+      "rho": {
+        "actual_min": 0.18790986729022685,
+        "actual_max": 7.5319773189563834,
+        "display_vmin": 0.18790986729022685,
+        "display_vmax": 7.5319773189563834,
+        "normalization": "log10"
+      },
+      "u": {
+        "actual_min": 55.845489814824475,
+        "actual_max": 5164.031217082745,
+        "display_vmin": 55.845489814824475,
+        "display_vmax": 5164.031217082745,
+        "normalization": "log10"
+      },
+      "p": {
+        "actual_min": 0.08793974275695364,
+        "actual_max": 23.56836249772734,
+        "display_vmin": 0.08793974275695364,
+        "display_vmax": 23.56836249772734,
+        "normalization": "log10"
+      }
+    },
+    "B": {
+      "rho": {
+        "actual_min": 0.18790986729022685,
+        "actual_max": 7.532387678420171,
+        "display_vmin": 0.18790986729022685,
+        "display_vmax": 7.532387678420171,
+        "normalization": "log10"
+      },
+      "u": {
+        "actual_min": 63.62074099644826,
+        "actual_max": 5207.351668107703,
+        "display_vmin": 63.62074099644826,
+        "display_vmax": 5207.351668107703,
+        "normalization": "log10"
+      },
+      "p": {
+        "actual_min": 0.09069407925361801,
+        "actual_max": 23.56873050321577,
+        "display_vmin": 0.09069407925361801,
+        "display_vmax": 23.56873050321577,
+        "normalization": "log10"
+      }
+    },
+    "C": {
+      "rho": {
+        "actual_min": 0.18790986729022685,
+        "actual_max": 7.532658139779202,
+        "display_vmin": 0.18790986729022685,
+        "display_vmax": 7.532658139779202,
+        "normalization": "log10"
+      },
+      "u": {
+        "actual_min": 58.38281524664524,
+        "actual_max": 5235.342757909118,
+        "display_vmin": 58.38281524664524,
+        "display_vmax": 5235.342757909118,
+        "normalization": "log10"
+      },
+      "p": {
+        "actual_min": 0.08792820373938344,
+        "actual_max": 23.56897438679548,
+        "display_vmin": 0.08792820373938344,
+        "display_vmax": 23.56897438679548,
+        "normalization": "log10"
+      }
+    },
+    "D": {
+      "rho": {
+        "actual_min": 0.18790986729022685,
+        "actual_max": 7.531927380060956,
+        "display_vmin": 0.18790986729022685,
+        "display_vmax": 7.531927380060956,
+        "normalization": "log10"
+      },
+      "u": {
+        "actual_min": 65.76829260602136,
+        "actual_max": 5187.233130231899,
+        "display_vmin": 65.76829260602136,
+        "display_vmax": 5187.233130231899,
+        "normalization": "log10"
+      },
+      "p": {
+        "actual_min": 0.09022763652671185,
+        "actual_max": 23.568316943945234,
+        "display_vmin": 0.09022763652671185,
+        "display_vmax": 23.568316943945234,
+        "normalization": "log10"
+      }
+    }
+  },
+  "conditions": {
+    "A": {
+      "title": "100% 空气观测条件下的流场重构",
+      "common_r_low_range_mm": [
+        108.06252475762409,
+        730.5
+      ],
+      "models": {
+        "full": {
+          "checkpoint": "C:\\Users\\work\\.codex\\trash\\mynewproject-nondesign-20261214\\archive\\contact_air_zeta_baseline_pre_contact_lr_20261214\\runs\\r50_full__full__air100__seed20261212\\last.pt",
+          "checkpoint_loop": 6600,
+          "checkpoint_sha256": "d08d9ce62c3a15b70746e707cfe00c2c36b2f7363668977b1d407e2de08d71ab",
+          "report": "C:\\Users\\work\\.codex\\trash\\mynewproject-nondesign-20261214\\archive\\contact_air_zeta_baseline_pre_contact_lr_20261214\\evaluations\\final_epoch\\test\\r50_full__full__air100__seed20261212.json",
+          "l2_percent": {
+            "rho": 3.4668195143672835,
+            "u": 1.9786813875748919,
+            "p": 4.728493149683521
+          }
+        },
+        "no_pde": {
+          "checkpoint": "C:\\Users\\work\\.codex\\trash\\mynewproject-nondesign-20261214\\archive\\contact_air_zeta_baseline_pre_contact_lr_20261214\\runs\\r50_full__no_pde__air100__seed20261212\\last.pt",
+          "checkpoint_loop": 6600,
+          "checkpoint_sha256": "65443f676d416adbaa5d63cc7226c393df0729da7e7edc5064eb25e4fb36db6f",
+          "report": "C:\\Users\\work\\.codex\\trash\\mynewproject-nondesign-20261214\\archive\\contact_air_zeta_baseline_pre_contact_lr_20261214\\evaluations\\final_epoch\\test\\r50_full__no_pde__air100__seed20261212.json",
+          "l2_percent": {
+            "rho": 3.4809546881236004,
+            "u": 2.2517093456765536,
+            "p": 4.786330754305608
+          }
+        },
+        "ann": {
+          "checkpoint": "C:\\Users\\work\\.codex\\trash\\mynewproject-nondesign-20261214\\archive\\contact_air_zeta_baseline_pre_contact_lr_20261214\\runs\\r50_full__ann__air100__seed20261212\\last.pt",
+          "checkpoint_loop": 6600,
+          "checkpoint_sha256": "4947f29cb019edc496bddccda4c56f01d4692855caf8f0334f32d5e2ae21a9c8",
+          "report": "C:\\Users\\work\\.codex\\trash\\mynewproject-nondesign-20261214\\archive\\contact_air_zeta_baseline_pre_contact_lr_20261214\\evaluations\\final_epoch\\test\\r50_full__ann__air100__seed20261212.json",
+          "l2_percent": {
+            "rho": 2.9358898136172993,
+            "u": 1.7534133644096976,
+            "p": 3.854370764915221
+          }
+        }
+      }
+    },
+    "B": {
+      "title": "50% 空气观测条件下的流场重构",
+      "common_r_low_range_mm": [
+        108.0842336637647,
+        730.5
+      ],
+      "models": {
+        "full": {
+          "checkpoint": "C:\\Users\\work\\.codex\\trash\\mynewproject-nondesign-20261214\\archive\\contact_air_zeta_baseline_pre_contact_lr_20261214\\runs\\r50_full__full__air050__seed20261212\\last.pt",
+          "checkpoint_loop": 6600,
+          "checkpoint_sha256": "e36224f6fbaa0806ec65b1a59b2a5fb17033554217b53ca8bb9e077ccb6a708a",
+          "report": "C:\\Users\\work\\.codex\\trash\\mynewproject-nondesign-20261214\\archive\\contact_air_zeta_baseline_pre_contact_lr_20261214\\evaluations\\final_epoch\\test\\r50_full__full__air050__seed20261212.json",
+          "l2_percent": {
+            "rho": 3.403523126728971,
+            "u": 1.8536416295687559,
+            "p": 4.08251715579523
+          }
+        },
+        "no_pde": {
+          "checkpoint": "C:\\Users\\work\\.codex\\trash\\mynewproject-nondesign-20261214\\archive\\contact_air_zeta_baseline_pre_contact_lr_20261214\\runs\\r50_full__no_pde__air050__seed20261212\\last.pt",
+          "checkpoint_loop": 6600,
+          "checkpoint_sha256": "3c139f839ffa0ebfbeac2a917d4b2769f31c60cf265201d5fbdfdf368c09cf2e",
+          "report": "C:\\Users\\work\\.codex\\trash\\mynewproject-nondesign-20261214\\archive\\contact_air_zeta_baseline_pre_contact_lr_20261214\\evaluations\\final_epoch\\test\\r50_full__no_pde__air050__seed20261212.json",
+          "l2_percent": {
+            "rho": 3.3958566005099056,
+            "u": 1.8439823177971986,
+            "p": 4.024123877767061
+          }
+        },
+        "ann": {
+          "checkpoint": "C:\\Users\\work\\.codex\\trash\\mynewproject-nondesign-20261214\\archive\\contact_air_zeta_baseline_pre_contact_lr_20261214\\runs\\r50_full__ann__air050__seed20261212\\last.pt",
+          "checkpoint_loop": 6600,
+          "checkpoint_sha256": "e66a22c536d3cf670378b730d363ef800c03570db04866482eef72226890a53d",
+          "report": "C:\\Users\\work\\.codex\\trash\\mynewproject-nondesign-20261214\\archive\\contact_air_zeta_baseline_pre_contact_lr_20261214\\evaluations\\final_epoch\\test\\r50_full__ann__air050__seed20261212.json",
+          "l2_percent": {
+            "rho": 2.8011688533029897,
+            "u": 1.8984381239773764,
+            "p": 3.6797129798215193
+          }
+        }
+      }
+    },
+    "C": {
+      "title": "10% 空气观测条件下的流场重构",
+      "common_r_low_range_mm": [
+        108.09862053001409,
+        730.5
+      ],
+      "models": {
+        "full": {
+          "checkpoint": "C:\\Users\\work\\.codex\\trash\\mynewproject-nondesign-20261214\\archive\\contact_air_zeta_baseline_pre_contact_lr_20261214\\runs\\r50_full__full__air010__seed20261212\\last.pt",
+          "checkpoint_loop": 6600,
+          "checkpoint_sha256": "4e483c07335437a128b7763b82c993b5fab4d95873a572ac31e562b3c23575c7",
+          "report": "C:\\Users\\work\\.codex\\trash\\mynewproject-nondesign-20261214\\archive\\contact_air_zeta_baseline_pre_contact_lr_20261214\\evaluations\\final_epoch\\test\\r50_full__full__air010__seed20261212.json",
+          "l2_percent": {
+            "rho": 3.305936590499446,
+            "u": 1.9525916406311727,
+            "p": 4.7252388190407775
+          }
+        },
+        "no_pde": {
+          "checkpoint": "C:\\Users\\work\\.codex\\trash\\mynewproject-nondesign-20261214\\archive\\contact_air_zeta_baseline_pre_contact_lr_20261214\\runs\\r50_full__no_pde__air010__seed20261212\\last.pt",
+          "checkpoint_loop": 6600,
+          "checkpoint_sha256": "1732528cbb985b02bd2df9b5f2b6e4d276ab16951967fc710cf6f9094f79977b",
+          "report": "C:\\Users\\work\\.codex\\trash\\mynewproject-nondesign-20261214\\archive\\contact_air_zeta_baseline_pre_contact_lr_20261214\\evaluations\\final_epoch\\test\\r50_full__no_pde__air010__seed20261212.json",
+          "l2_percent": {
+            "rho": 3.2828189017572056,
+            "u": 1.91631986436915,
+            "p": 4.462751851416723
+          }
+        },
+        "ann": {
+          "checkpoint": "C:\\Users\\work\\.codex\\trash\\mynewproject-nondesign-20261214\\archive\\contact_air_zeta_baseline_pre_contact_lr_20261214\\runs\\r50_full__ann__air010__seed20261212\\last.pt",
+          "checkpoint_loop": 6600,
+          "checkpoint_sha256": "54221374c677b818ee881112edf02104a7c485f4ee3aa494ef74f53f16bada56",
+          "report": "C:\\Users\\work\\.codex\\trash\\mynewproject-nondesign-20261214\\archive\\contact_air_zeta_baseline_pre_contact_lr_20261214\\evaluations\\final_epoch\\test\\r50_full__ann__air010__seed20261212.json",
+          "l2_percent": {
+            "rho": 2.6068749143746395,
+            "u": 1.4655658668712181,
+            "p": 3.6795957121910834
+          }
+        }
+      }
+    },
+    "D": {
+      "title": "连续空间缺测条件下的流场重构",
+      "common_r_low_range_mm": [
+        108.05983750753937,
+        730.5
+      ],
+      "models": {
+        "full": {
+          "checkpoint": "C:\\Users\\work\\.codex\\trash\\mynewproject-nondesign-20261214\\archive\\contact_air_zeta_gap_baseline_pre_contact_lr_20261214\\runs\\gap_r50_full__full__air100__seed20261212\\last.pt",
+          "checkpoint_loop": 6600,
+          "checkpoint_sha256": "c679b8e12d9835c8784842c96b5fbda575a9e32c1d68c847998b058a545a9430",
+          "report": "C:\\Users\\work\\.codex\\trash\\mynewproject-nondesign-20261214\\archive\\contact_air_zeta_gap_baseline_pre_contact_lr_20261214\\evaluations\\final_epoch\\gap\\gap_r50_full__full__air100__seed20261212.json",
+          "l2_percent": {
+            "rho": 3.5404159293163673,
+            "u": 2.170247661317636,
+            "p": 3.9027532185036335
+          }
+        },
+        "no_pde": {
+          "checkpoint": "C:\\Users\\work\\.codex\\trash\\mynewproject-nondesign-20261214\\archive\\contact_air_zeta_gap_baseline_pre_contact_lr_20261214\\runs\\gap_r50_full__no_pde__air100__seed20261212\\last.pt",
+          "checkpoint_loop": 6600,
+          "checkpoint_sha256": "c2ac2629ea08a6572bfee75ae3323e09b13b6e6b1d03830a6977bda50c2f7ae5",
+          "report": "C:\\Users\\work\\.codex\\trash\\mynewproject-nondesign-20261214\\archive\\contact_air_zeta_gap_baseline_pre_contact_lr_20261214\\evaluations\\final_epoch\\gap\\gap_r50_full__no_pde__air100__seed20261212.json",
+          "l2_percent": {
+            "rho": 3.58071947014178,
+            "u": 2.1889702500148935,
+            "p": 3.9175472615898066
+          }
+        },
+        "ann": {
+          "checkpoint": "C:\\Users\\work\\.codex\\trash\\mynewproject-nondesign-20261214\\archive\\contact_air_zeta_gap_baseline_pre_contact_lr_20261214\\runs\\gap_r50_full__ann__air100__seed20261212\\last.pt",
+          "checkpoint_loop": 6600,
+          "checkpoint_sha256": "ebd2cf5c63bcc89517c3ba4c7b62947992fd8e05ae48731307e9cf73a6ea07b2",
+          "report": "C:\\Users\\work\\.codex\\trash\\mynewproject-nondesign-20261214\\archive\\contact_air_zeta_gap_baseline_pre_contact_lr_20261214\\evaluations\\final_epoch\\gap\\gap_r50_full__ann__air100__seed20261212.json",
+          "l2_percent": {
+            "rho": 3.0086867468801715,
+            "u": 1.7449203673019302,
+            "p": 3.6585616158371503
+          }
+        }
+      }
+    }
+  }
+}

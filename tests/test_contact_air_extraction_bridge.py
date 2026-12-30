@@ -12,10 +12,10 @@ from spherical_blast_pinn.contact_air.data import (
     synthetic_radial_case,
 )
 from spherical_blast_pinn.contact_air.one_d import (
-    ShockDetectionConfig,
     read_standard_1d,
     write_standard_1d,
 )
+from spherical_blast_pinn.contact_air.prelude import ShockDetectionConfig
 from spherical_blast_pinn.contact_air.testing import (
     DEFAULT_TOLERANCES,
     default_precursor,
@@ -50,7 +50,7 @@ def test_standard_source_builds_contact_labels_shock_and_cache(tmp_path):
         tmp_path / "source.npz", case_id="bridge", charge_radius_m=0.05,
         frames=[_arrays(frame) for frame in radial.frames],
         frame_times=[frame.time_raw_s for frame in radial.frames],
-        source={"kind": "test_fixture"},
+            source={"kind": "test_fixture", "event_already_separated_at_first_frame": True},
     )
     source = read_standard_1d(path)
     assert source.position_type == "cell_center"

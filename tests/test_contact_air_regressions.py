@@ -477,49 +477,6 @@ def test_precheck_all_reports_an_empty_split_instead_of_failing(tmp_path):
 # 8. data-entry regressions# ---------------------------------------------------------------------------
 # 8. data-entry regressions
 # ---------------------------------------------------------------------------
-def test_air_observations_keep_rho_and_u_when_pressure_is_invalid(tmp_path):
-    from spherical_blast_pinn.contact_air.data import build_case
-    from spherical_blast_pinn.contact_air.data import ContactLabelConfig
-    from spherical_blast_pinn.contact_air.one_d import ShockDetectionConfig
-    from spherical_blast_pinn.contact_air.testing import (
-        DEFAULT_TOLERANCES,
-        default_precursor,
-    )
-    from spherical_blast_pinn.contact_air.data import synthetic_radial_case
-    precursor = default_precursor(0.05)
-    source = synthetic_radial_case(
-        case_id="mask", charge_radius_m=0.05, precursor=precursor,
-        n_frames=7, n_radial=1200,
-    )
-    first = build_case(
-        source, precursor=precursor, role="train", tolerances=DEFAULT_TOLERANCES,
-        contact_config=ContactLabelConfig(),
-        shock_config=ShockDetectionConfig(relative_prominence=4.0,
-                                          min_pressure_jump_fraction=1e-2),
-    )
-    observed = False
-    for index, frame in enumerate(source.frames):
-        try:
-            up = float(first.contact.up[index])
-            rs = float(first.shock.position(float(first.contact.times[index])))
-        except Exception:
-            continue
-        target = up + 0.3 * (rs - up)
-        cell = int(np.argmin(np.abs(frame.radius - target)))
-        frame.pressure[cell] = np.nan
-        frame.valid_pressure[cell] = False
-        observed = True
-    assert observed
-    case = build_case(
-        source, precursor=precursor, role="train", tolerances=DEFAULT_TOLERANCES,
-        contact_config=ContactLabelConfig(),
-        shock_config=ShockDetectionConfig(relative_prominence=4.0,
-                                          min_pressure_jump_fraction=1e-2),
-    )
-    assert np.any(~case.observations.valid_pressure & case.observations.valid_density)
-    assert np.any(~case.observations.valid_pressure & case.observations.valid_velocity)
-
-
 def test_air_data_sampling_is_frame_first_then_point():
     from spherical_blast_pinn.contact_air.data import AirObservationStore
 

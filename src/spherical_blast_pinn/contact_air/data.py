@@ -34,14 +34,16 @@ from .geometry import (
 )
 from .models import TimeInput
 from .one_d import (
-    EventAlignment,
     OneDDataError,
     RadialCase,
     RadialFrame,
+    contact_interval_from_fractions,
+    pure_air_run_between,
+)
+from .prelude import (
     ShockDetection,
     ShockDetectionConfig,
     align_event,
-    contact_interval_from_fractions,
     detect_shock_trajectory,
 )
 from .precursor import PrecursorResult
@@ -965,17 +967,42 @@ def build_case(
         pure_air_threshold=contact_config.pure_air_threshold,
         config=shock_config,
     )
-    try:
-        alignment = align_event(
-            frames, contact_up=up, contact_valid=contact_valid,
-            shock_radius=shock_radii, shock_valid=shock_valid,
-            t_separation=float(precursor.t_sep), t0=float(precursor.t0),
+    pure_counts = np.zeros(len(frames), dtype=np.int64)
+    for index, frame in enumerate(frames):
+        if not (bool(contact_valid[index]) and bool(shock_valid[index])):
+            continue
+        _, count = pure_air_run_between(
+            frame,
+            low=float(up[index]),
+            high=float(shock_radii[index]),
             pure_air_threshold=contact_config.pure_air_threshold,
-            window_s=contact_config.event_search_window_s,
-            min_pure_air_cells=contact_config.min_pure_air_cells,
+            minimum=1,
             geometry_tolerance_m=contact_config.geometry_tolerance_m,
         )
-    except OneDDataError as exc:
+        pure_counts[index] = int(count)
+    try:
+        alignment = align_event(
+            times_s=raw_times,
+            contact_up=up,
+            contact_valid=contact_valid,
+            shock_radius=shock_radii,
+            shock_valid=shock_valid,
+            t_separation=float(precursor.t_sep),
+            t0=float(precursor.t0),
+            min_pure_air_cells=contact_config.min_pure_air_cells,
+            pure_air_counts=pure_counts,
+            allow_first_frame=bool(
+                source.source.get("synthetic", False)
+                or source.source.get("event_already_separated_at_first_frame", False)
+                or (
+                    isinstance(source.source.get("metadata"), Mapping)
+                    and source.source["metadata"].get(
+                        "event_already_separated_at_first_frame", False
+                    )
+                )
+            ),
+        )
+    except ValueError as exc:
         raise CaseDataError(str(exc)) from exc
     offset = float(alignment.offset_s)
     times_model = raw_times + offset

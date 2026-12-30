@@ -876,7 +876,7 @@ def test_audit_flags_synthetic_fixtures(tmp_path):
 
 def test_gap_manifest_removes_a_moving_relative_interval(tmp_path):
     case, _cache, settings, manifest, _code = _setup(
-        tmp_path, n_frames=61, n_radial=800,
+        tmp_path, n_frames=61, n_radial=1200,
         gap_zeta_range=(0.4, 0.6),
     )
     gap = manifest.case_array(case.case_id, "gap_test_rows")
@@ -931,10 +931,10 @@ def test_gap_manifest_removes_a_moving_relative_interval(tmp_path):
 
 def test_gap_reuses_the_canonical_full_test_rows(tmp_path):
     case_a, _cache_a, _settings_a, manifest_a, _code_a = _setup(
-        tmp_path / "base", n_frames=61, n_radial=800,
+        tmp_path / "base", n_frames=61, n_radial=1200,
     )
     case_b, _cache_b, _settings_b, manifest_b, _code_b = _setup(
-        tmp_path / "gap", n_frames=61, n_radial=800,
+            tmp_path / "gap", n_frames=61, n_radial=1200,
         gap_zeta_range=(0.4, 0.6),
     )
     canonical = manifest_a.case_array(case_a.case_id, "air_test_eval_rows")

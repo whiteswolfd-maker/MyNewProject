@@ -9,7 +9,7 @@ from __future__ import annotations
 from typing import Any
 
 from .data import CaseData, ContactLabelConfig, synthetic_case
-from .one_d import ShockDetectionConfig
+from .prelude import ShockDetectionConfig
 from .precursor import PrecursorConfig, PrecursorResult, compute_precursor
 
 DEFAULT_PRECURSOR: dict[str, Any] = {

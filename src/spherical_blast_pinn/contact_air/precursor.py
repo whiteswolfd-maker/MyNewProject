@@ -105,6 +105,11 @@ class PrecursorConfig:
     #: configuration placeholder, not a verified material card.
     material_source: str = "unverified_config_defaults"
     material_source_verified: bool = False
+    #: ``ignition`` is the historical t0=t_sep+epsilon convention.
+    #: ``post_cj_release`` treats the Yue-table outflow duration
+    #: (t_sep-t_cj, the time spent expanding from CJ to outflow) as the clock
+    #: origin before epsilon.  Physical state equations are unchanged.
+    time_origin: str = "ignition"
 
     def __post_init__(self) -> None:
         if not math.isfinite(float(self.charge_radius_m)) or self.charge_radius_m <= 0.0:
@@ -116,6 +121,10 @@ class PrecursorConfig:
             raise PrecursorError("epsilon_denominator_factor must be finite and positive")
         if self.shock_model not in ("strong", "exact"):
             raise PrecursorError("shock_model must be 'strong' or 'exact'")
+        if self.time_origin not in ("ignition", "post_cj_release"):
+            raise PrecursorError(
+                "time_origin must be 'ignition' or 'post_cj_release'"
+            )
         if self.v_max <= 1.0:
             raise PrecursorError("v_max must exceed 1")
         if not str(self.material_source).strip():
@@ -163,6 +172,7 @@ class PrecursorConfig:
             material_source_verified=bool(
                 payload.get("material_source_verified", False)
             ),
+            time_origin=str(payload.get("time_origin", "ignition")),
         )
 
 
@@ -483,7 +493,8 @@ def compute_precursor(config: PrecursorConfig) -> PrecursorResult:
     )
     if not math.isfinite(epsilon) or epsilon <= 0.0:
         raise PrecursorError(f"epsilon = {epsilon!r} s is not finite and positive")
-    t0 = t_sep + epsilon
+    origin_time = t_sep if config.time_origin == "ignition" else t_sep - t_cj
+    t0 = origin_time + epsilon
     Rc0 = R_sep + u_c_sep * epsilon
     Rs0 = R_sep + D_s * epsilon
     V_c0 = V_sep * (Rc0 / R_sep) ** 3
@@ -523,10 +534,12 @@ def compute_precursor(config: PrecursorConfig) -> PrecursorResult:
             "not used as t_cj and not used as the model origin"
         ),
         "t_sep_definition_s": float(t_sep),
-        "t0_definition": (
-            "t0 = t_sep + epsilon; epsilon = R_sep / "
-            "(epsilon_denominator_factor * (D_s_sep - u_c_sep))"
-        ),
+            "time_origin": str(config.time_origin),
+            "t0_definition": (
+                "t0 = (t_sep if ignition else t_sep - t_cj) + epsilon; "
+                "epsilon = R_sep / (epsilon_denominator_factor * "
+                "(D_s_sep - u_c_sep))"
+            ),
         "d3plot_clock_relation": (
             "the raw frame clock is data-side. The one-dimensional data contract "
             "aligns the first identifiable separation frame to model t0 via "
@@ -548,7 +561,7 @@ def compute_precursor(config: PrecursorConfig) -> PrecursorResult:
             abs(u_c_sep - u_a_sep) <= 1.0e-8 * max(abs(u_c_sep), abs(u_a_sep), 1.0)
         ),
         "sound_speed_positive": bool(c_cj > 0.0),
-        "t0_after_t_sep": bool(t0 > t_sep),
+            "t0_after_origin": bool(t0 > origin_time),
         "thin_layer_speed_positive": bool(D_s > u_c_sep),
         "epsilon_positive": bool(epsilon > 0.0),
         "Rc0_below_Rs0": bool(Rc0 < Rs0),

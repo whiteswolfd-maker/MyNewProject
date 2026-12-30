@@ -28,7 +28,6 @@ from pathlib import Path
 from typing import Any, Mapping, Sequence
 
 import numpy as np
-from scipy.signal import find_peaks
 
 STANDARD_FORMAT = "spherical_blast_pinn.standard_1d_source"
 STANDARD_VERSION = 1
@@ -980,25 +979,25 @@ def contact_interval_from_fractions(
     No midpoint is returned or stored: the training object never sees one.
     """
     n = int(frame.radius.size)
-    product, pure_air, mixed = frame.material_masks(
+    product_frac = np.asarray(frame.alpha_product, dtype=float)
+    product, pure_air, _mixed = frame.material_masks(
         pure_product_threshold, pure_air_threshold
     )
-    if not bool(product[0]):
+    # Numerical advection can make alpha_product dip slightly inside the
+    # product or leave detached product fragments beyond a pure-air gap.
+    # Follow the product-containing component connected to the blast centre,
+    # then identify the mixed tail at its outer edge.  The first alpha threshold
+    # crossing inside the product is not a material interface.
+    residual_product = 1.0e-6
+    empty = np.flatnonzero(product_frac <= residual_product)
+    main_stop = int(empty[0]) if empty.size else n
+    if main_stop < 2 or not bool(product[0]):
         return float("nan"), float("nan"), False, (
-            "the innermost cell is not pure product; the central product region "
-            "cannot be established"
+            "the central radially connected product component cannot be established"
         )
-    non_product = np.flatnonzero(~product)
-    index = int(non_product[0]) if non_product.size else n
-    last_product = index - 1
-    mixed_start = index
-    tail = np.flatnonzero(~mixed[mixed_start:])
-    mixed_stop = mixed_start + int(tail[0]) if tail.size else n
-    # Every step across the central product / mixing / first-air transition must
-    # be a real shared cell boundary, not merely a consecutive array index.
-    # Vectorised over the prefix; this is the same predicate as
-    # ``cells_geometrically_adjacent`` and avoids a Python loop per cell.
-    edge_count = min(mixed_stop, n - 1)
+    # The entire prefix through its last product-containing cell must share real
+    # cell boundaries.
+    edge_count = max(main_stop - 1, 0)
     if edge_count > 0:
         left = np.arange(edge_count, dtype=np.int64)
         right = left + 1
@@ -1013,28 +1012,28 @@ def contact_interval_from_fractions(
         gaps = frame.r_left[right] - frame.r_right[left]
         if np.any(np.abs(gaps) > tolerance):
             return float("nan"), float("nan"), False, (
-                "a spatial gap or overlap interrupts the central product / "
-                "contact-mixing / pure-air path"
+                "a spatial gap or overlap interrupts the central product component"
             )
-    if mixed_stop > mixed_start:
-        if mixed_stop >= n or not bool(pure_air[mixed_stop]):
-            return float("nan"), float("nan"), False, (
-                "the contact mixing segment is not bracketed by a pure-air cell "
-                "on its outer side"
-            )
-        low = float(frame.r_left[mixed_start])
-        up = float(frame.r_right[mixed_stop - 1])
-        if not (low > 0.0 and up >= low):
-            return float("nan"), float("nan"), False, (
-                "the mixing-segment boundaries are not positive and ordered"
-            )
-        return low, up, True, (
-            "mixing segment connected to the central product region; interval is "
-            "bounded by the actual cell boundaries"
+    outer = main_stop - 1
+    if bool(pure_air[main_stop]) if main_stop < n else False:
+        # The first empty cell is externally adjacent pure air.
+        pass
+    elif main_stop < n:
+        return float("nan"), float("nan"), False, (
+            "the central product component is not followed by pure air"
         )
-    # No mixing cell: a direct pure-product/pure-air interface.
-    if mixed_start < n and bool(pure_air[mixed_start]):
-        boundary = float(frame.r_left[mixed_start])
+    # Find the trailing run of cells that are not pure product.  Cells beyond
+    # main_stop are excluded even if they contain detached product fragments.
+    last_pure_product = outer
+    while last_pure_product >= 0 and not bool(product[last_pure_product]):
+        last_pure_product -= 1
+    if last_pure_product < 0:
+        return float("nan"), float("nan"), False, (
+            "the central component has no pure-product anchor"
+        )
+    if last_pure_product == outer:
+        # Direct pure-product / pure-air transition at the shared boundary.
+        boundary = float(frame.r_right[outer])
         if boundary <= 0.0:
             return float("nan"), float("nan"), False, (
                 "the direct material-transition boundary is non-positive"
@@ -1043,423 +1042,18 @@ def contact_interval_from_fractions(
             "direct pure-product/pure-air transition; both interval bounds are "
             "the shared actual cell boundary"
         )
-    return float("nan"), float("nan"), False, (
-        "no pure-air cell is adjacent to the central product region"
+    mixed_start = last_pure_product + 1
+    low = float(frame.r_right[last_pure_product])
+    up = float(frame.r_right[outer])
+    if not (low > 0.0 and up >= low):
+        return float("nan"), float("nan"), False, (
+            "the mixing-tail boundaries are not positive and ordered"
+        )
+    return low, up, True, (
+        "outer mixing tail of the radially connected central product component; "
+        "bounds are actual cell boundaries; internal dips and detached outer "
+        "fragments are excluded"
     )
-
-
-@dataclass(frozen=True)
-class ShockDetectionConfig:
-    relative_prominence: float = 8.0
-    absolute_prominence_pa_per_m: float = 0.0
-    transition_cells: int = 1
-    min_cells_from_contact: int = 1
-    min_pressure_jump_fraction: float = 1.0e-3
-    require_ambient_outside: bool = False
-    ambient_pressure_tolerance_fraction: float = 0.05
-    #: Absolute tolerance for a shared cell boundary; a larger positive gap is a
-    #: real spatial break and a larger negative gap is an overlap.
-    geometry_tolerance_m: float = GEOMETRY_TOLERANCE_M
-    #: Position difference below this is a repeated/plateau position, not an
-    #: inward motion.  It is not a speed clamp: the speed remains unresolved.
-    position_tolerance_m: float = 1.0e-9
-    smoothing: str | None = None
-
-    def __post_init__(self) -> None:
-        if self.relative_prominence <= 0.0:
-            raise OneDDataError("relative_prominence must be positive")
-        if self.absolute_prominence_pa_per_m < 0.0:
-            raise OneDDataError("absolute_prominence_pa_per_m must be non-negative")
-        if int(self.transition_cells) < 1:
-            raise OneDDataError("transition_cells must be at least one")
-        if int(self.min_cells_from_contact) < 0:
-            raise OneDDataError("min_cells_from_contact must be non-negative")
-        if self.geometry_tolerance_m < 0.0:
-            raise OneDDataError("geometry_tolerance_m must be non-negative")
-        if self.position_tolerance_m < 0.0:
-            raise OneDDataError("position_tolerance_m must be non-negative")
-        if self.smoothing not in (None, "none"):
-            raise OneDDataError(
-                "no smoothing implementation is enabled; recording a smoothing "
-                "name without applying it is forbidden"
-            )
-
-    @classmethod
-    def from_mapping(cls, payload: Mapping[str, Any] | None) -> "ShockDetectionConfig":
-        payload = dict(payload or {})
-        return cls(
-            relative_prominence=float(payload.get("relative_prominence", 8.0)),
-            absolute_prominence_pa_per_m=float(
-                payload.get("absolute_prominence_pa_per_m", 0.0)
-            ),
-            transition_cells=int(payload.get("transition_cells", 1)),
-            min_cells_from_contact=int(payload.get("min_cells_from_contact", 1)),
-            min_pressure_jump_fraction=float(
-                payload.get("min_pressure_jump_fraction", 1.0e-3)
-            ),
-            require_ambient_outside=bool(payload.get("require_ambient_outside", False)),
-            ambient_pressure_tolerance_fraction=float(
-                payload.get("ambient_pressure_tolerance_fraction", 0.05)
-            ),
-            geometry_tolerance_m=float(
-                payload.get("geometry_tolerance_m", GEOMETRY_TOLERANCE_M)
-            ),
-            position_tolerance_m=float(payload.get("position_tolerance_m", 1.0e-9)),
-            smoothing=payload.get("smoothing"),
-        )
-
-    def as_dict(self) -> dict[str, Any]:
-        return {
-            "relative_prominence": self.relative_prominence,
-            "absolute_prominence_pa_per_m": self.absolute_prominence_pa_per_m,
-            "transition_cells": self.transition_cells,
-            "min_cells_from_contact": self.min_cells_from_contact,
-            "min_pressure_jump_fraction": self.min_pressure_jump_fraction,
-            "require_ambient_outside": self.require_ambient_outside,
-            "ambient_pressure_tolerance_fraction": self.ambient_pressure_tolerance_fraction,
-            "geometry_tolerance_m": self.geometry_tolerance_m,
-            "position_tolerance_m": self.position_tolerance_m,
-            "smoothing": self.smoothing,
-            "gradient_definition": "g(r) = -dp/dr on valid contiguous air cells",
-            "position_definition": "radius of the -dp/dr peak",
-            "extrapolation": False,
-        }
-
-
-@dataclass
-class ShockDetection:
-    radius: float
-    valid: bool
-    status: str
-    reasons: tuple[str, ...]
-    candidate_radius: float
-    peak_gradient: float
-    prominence: float
-    states: dict[str, Any] = field(default_factory=dict)
-    rh: dict[str, Any] = field(default_factory=dict)
-    run_bounds: tuple[int, int] | None = None
-    tracked: bool = False
-    outward_speed: float | None = None
-    #: ``outward`` / ``plateau`` / ``inward`` / ``unresolved``.  A plateau keeps
-    #: the position valid but does not provide a usable shock speed.
-    speed_status: str = "unresolved"
-
-    def as_dict(self) -> dict[str, Any]:
-        return {
-            "radius_m": self.radius if math.isfinite(self.radius) else None,
-            "valid": self.valid,
-            "status": self.status,
-            "reasons": list(self.reasons),
-            "candidate_radius_m": (
-                self.candidate_radius if math.isfinite(self.candidate_radius) else None
-            ),
-            "peak_gradient_pa_per_m": self.peak_gradient,
-            "prominence_pa_per_m": self.prominence,
-            "states": self.states,
-            "rh_diagnostic": self.rh,
-            "run_bounds": None if self.run_bounds is None else list(self.run_bounds),
-            "tracked": self.tracked,
-            "outward_speed_m_s": self.outward_speed,
-            "speed_status": self.speed_status,
-        }
-
-
-def _rh_diagnostic(
-    rho_in: float, u_in: float, p_in: float,
-    rho_out: float, u_out: float, p_out: float,
-) -> dict[str, Any]:
-    """RH consistency from measured states only (diagnostic, not a label)."""
-    if not all(math.isfinite(v) for v in (rho_in, u_in, p_in, rho_out, u_out, p_out)):
-        return {"status": "insufficient", "reason": "non-finite side state"}
-    delta = rho_in - rho_out
-    scale = max(abs(rho_in), abs(rho_out), 1.0e-12)
-    if abs(delta) <= 1.0e-6 * scale:
-        return {
-            "status": "insufficient",
-            "reason": "density jump is inside the state precision; D_s is ill-conditioned",
-        }
-    ds = (rho_in * u_in - rho_out * u_out) / delta
-    if not math.isfinite(ds) or ds <= 0.0:
-        return {
-            "status": "inconsistent",
-            "reason": f"mass-derived shock speed {ds!r} is not positive",
-            "Ds_from_mass_m_s": ds,
-        }
-    p_ref = max(abs(p_in), abs(p_out), 1.0)
-    momentum = (
-        p_in + rho_in * (u_in - ds) ** 2 - p_out - rho_out * (u_out - ds) ** 2
-    ) / p_ref
-    g = 1.4
-    # In the shock frame the stationary-shock energy condition is
-    # h + (u-D_s)^2/2 = const with the specific enthalpy h = gamma p /
-    # ((gamma-1) rho).  The internal energy alone is missing the pressure-work
-    # term p/rho and would leave a residual for an exact RH state.
-    v_in = u_in - ds
-    v_out = u_out - ds
-    h_in = g * p_in / ((g - 1.0) * rho_in)
-    h_out = g * p_out / ((g - 1.0) * rho_out)
-    total_in = h_in + 0.5 * v_in ** 2
-    total_out = h_out + 0.5 * v_out ** 2
-    scale = max(abs(total_in), abs(total_out), 1.0)
-    energy = (total_in - total_out) / scale
-    return {
-        "status": "computed_by_mass_from_measured_states",
-        "Ds_from_mass_m_s": float(ds),
-        "momentum_residual_normalised": float(momentum),
-        "energy_residual_normalised": float(energy),
-        "energy_residual_definition": (
-            "shock-frame total enthalpy h + 0.5 (u - D_s)^2, "
-            "h = gamma p / ((gamma - 1) rho)"
-        ),
-        "note": (
-            "mass conservation was used to derive D_s, so it is not independent "
-            "evidence; the side states are measured, not synthesized from RH"
-        ),
-    }
-
-
-def detect_frame_shock(
-    frame: RadialFrame,
-    *,
-    contact_up: float,
-    ambient_pressure: float,
-    pure_air_threshold: float,
-    config: ShockDetectionConfig,
-) -> ShockDetection:
-    """Find the outer transmitted shock from ``-dp/dr`` only.
-
-    Gradient evaluation is confined to each contiguous run of air cells with a
-    valid pressure.  A run is never bridged across a missing value, a material
-    mixing band or a disjoint radial interval.  No smoothing is applied; the
-    configuration records ``smoothing=None``.
-    """
-    air = frame.air_mask(pure_air_threshold)
-    pressure_ok = np.asarray(frame.valid_pressure, dtype=bool) & np.isfinite(
-        frame.pressure
-    )
-    candidates = np.flatnonzero(air & pressure_ok & (frame.radius > contact_up))
-    if candidates.size < 3:
-        return ShockDetection(
-            float("nan"), False, "not_detected",
-            ("fewer than three valid air pressure cells outside the contact band",),
-            float("nan"), float("nan"), float("nan"),
-        )
-    # Split at both array gaps and real spatial gaps.  Consecutive indices alone
-    # do not mean the cells touch; the mesh may contain a void.
-    runs = _geometric_runs(
-        frame, candidates, tolerance_m=float(config.geometry_tolerance_m)
-    )
-    best: tuple[
-        float, float, float, int, np.ndarray, np.ndarray, int, int
-    ] | None = None
-    rejected: list[str] = []
-    for run in runs:
-        if run.size < 3:
-            continue
-        r = frame.radius[run]
-        p = frame.pressure[run]
-        g = -np.gradient(p, r)
-        noise = float(np.median(np.abs(g))) if g.size else 0.0
-        prominence = max(
-            float(config.relative_prominence) * noise,
-            float(config.absolute_prominence_pa_per_m),
-        )
-        peaks, properties = find_peaks(g, prominence=prominence)
-        k = max(1, int(config.transition_cells))
-        for local in peaks:
-            if local < int(config.min_cells_from_contact):
-                rejected.append(
-                    f"peak at r={r[local]:.6g} m is too close to the contact band"
-                )
-                continue
-            inner_index = max(0, local - k)
-            outer_index = min(run.size - 1, local + k)
-            if outer_index <= inner_index:
-                rejected.append("peak has no resolvable inner/outer pair")
-                continue
-            p_in = float(p[inner_index])
-            p_out = float(p[outer_index])
-            if not (p_in > p_out * (1.0 + float(config.min_pressure_jump_fraction))):
-                rejected.append(
-                    f"peak at r={r[local]:.6g} m does not separate a compressed "
-                    "inner state from a lower outer state"
-                )
-                continue
-            if config.require_ambient_outside:
-                tolerance = float(config.ambient_pressure_tolerance_fraction) * abs(
-                    float(ambient_pressure)
-                )
-                if abs(p_out - float(ambient_pressure)) > tolerance:
-                    rejected.append(
-                        f"outer state p={p_out:.6g} Pa is not within "
-                        f"{tolerance:.6g} Pa of the ambient pressure"
-                    )
-                    continue
-            candidate_radius = float(r[local])
-            if best is None or candidate_radius > best[0]:
-                # Keep this run's prominence with the selected candidate; using
-                # the last loop iteration's value would misreport it.
-                best = (
-                    candidate_radius, float(g[local]), float(prominence),
-                    int(local), run, g, inner_index, outer_index,
-                )
-    if best is None:
-        reason = (
-            "no significant positive -dp/dr peak satisfies the compression and "
-            "distance checks"
-        )
-        if rejected:
-            reason = reason + "; " + "; ".join(rejected[:3])
-        return ShockDetection(
-            float("nan"), False, "not_detected", (reason,), float("nan"),
-            float("nan"), float("nan"),
-        )
-    (
-        candidate_radius, peak_gradient, prominence, local, run, g,
-        inner_index, outer_index,
-    ) = best
-    states: dict[str, Any] = {}
-    rh: dict[str, Any] = {"status": "skipped"}
-    density_ok = frame.valid_density[run[inner_index]] and frame.valid_density[run[outer_index]]
-    velocity_ok = frame.valid_velocity[run[inner_index]] and frame.valid_velocity[run[outer_index]]
-    states = {
-        "inner_radius_m": float(frame.radius[run[inner_index]]),
-        "outer_radius_m": float(frame.radius[run[outer_index]]),
-        "p_inner_pa": float(frame.pressure[run[inner_index]]),
-        "p_outer_pa": float(frame.pressure[run[outer_index]]),
-        "rho_inner_available": bool(density_ok),
-        "velocity_available": bool(velocity_ok),
-    }
-    if density_ok and velocity_ok:
-        states.update({
-            "rho_inner_kg_m3": float(frame.density[run[inner_index]]),
-            "u_inner_m_s": float(frame.velocity[run[inner_index]]),
-            "rho_outer_kg_m3": float(frame.density[run[outer_index]]),
-            "u_outer_m_s": float(frame.velocity[run[outer_index]]),
-        })
-        rh = _rh_diagnostic(
-            float(frame.density[run[inner_index]]),
-            float(frame.velocity[run[inner_index]]),
-            float(frame.pressure[run[inner_index]]),
-            float(frame.density[run[outer_index]]),
-            float(frame.velocity[run[outer_index]]),
-            float(frame.pressure[run[outer_index]]),
-        )
-    return ShockDetection(
-        radius=candidate_radius, valid=True, status="detected", reasons=(),
-        candidate_radius=candidate_radius, peak_gradient=peak_gradient,
-        prominence=float(prominence), states=states, rh=rh,
-        run_bounds=(int(run[0]), int(run[-1])),
-    )
-
-
-def detect_shock_trajectory(
-    frames: Sequence[RadialFrame],
-    *,
-    contact_low: np.ndarray,
-    contact_up: np.ndarray,
-    contact_valid: np.ndarray,
-    ambient_pressure: float,
-    pure_air_threshold: float,
-    config: ShockDetectionConfig,
-) -> tuple[np.ndarray, np.ndarray, list[ShockDetection]]:
-    """Detect per-frame shocks and require an outward-moving front."""
-    n = len(frames)
-    radii = np.full(n, np.nan, dtype=np.float64)
-    valid = np.zeros(n, dtype=bool)
-    detections: list[ShockDetection] = []
-    for index, frame in enumerate(frames):
-        if not bool(contact_valid[index]):
-            detections.append(ShockDetection(
-                float("nan"), False, "not_detected",
-                ("contact interval is not locatable, so the air side has no inner bound",),
-                float("nan"), float("nan"), float("nan"),
-            ))
-            continue
-        detection = detect_frame_shock(
-            frame, contact_up=float(contact_up[index]),
-            ambient_pressure=float(ambient_pressure),
-            pure_air_threshold=float(pure_air_threshold), config=config,
-        )
-        if detection.valid and detection.radius <= float(contact_up[index]):
-            detection = ShockDetection(
-                float("nan"), False, "not_detected",
-                ("shock candidate is not outside the contact interval",),
-                detection.candidate_radius, detection.peak_gradient,
-                detection.prominence, detection.states, detection.rh,
-            )
-        detections.append(detection)
-        if detection.valid:
-            radii[index] = detection.radius
-            valid[index] = True
-    # Tracking pass.  A repeated discrete peak position is a plateau, not an
-    # inward motion: the position stays valid and the speed is unresolved.  A
-    # strictly negative displacement beyond tolerance is a true retrograde
-    # detection and is rejected.  No speed is invented or clamped.
-    for index in range(1, n):
-        if not valid[index] or not valid[index - 1]:
-            continue
-        dt = float(frames[index].time_raw_s - frames[index - 1].time_raw_s)
-        displacement = float(radii[index] - radii[index - 1])
-        tolerance = float(config.position_tolerance_m) + 1.0e-9 * max(
-            abs(float(radii[index])), abs(float(radii[index - 1])), 1.0e-30
-        )
-        if abs(displacement) <= tolerance:
-            detections[index].tracked = True
-            detections[index].outward_speed = 0.0
-            detections[index].speed_status = "plateau"
-        elif displacement < 0.0:
-            detections[index] = ShockDetection(
-                float("nan"), False, "not_detected",
-                (f"the candidate moved inward by {displacement!r} m relative to "
-                 "the previous detected frame; an outward shock is not confirmed",),
-                detections[index].candidate_radius, detections[index].peak_gradient,
-                detections[index].prominence, detections[index].states,
-                detections[index].rh, detections[index].run_bounds,
-                tracked=False, outward_speed=displacement / dt,
-                speed_status="inward",
-            )
-            radii[index] = np.nan
-            valid[index] = False
-        else:
-            detections[index].tracked = True
-            detections[index].outward_speed = displacement / dt
-            detections[index].speed_status = "outward"
-    return radii, valid, detections
-
-
-@dataclass(frozen=True)
-class EventAlignment:
-    event_frame: int
-    event_time_raw_s: float
-    offset_s: float
-    t0_model_s: float
-    t_separation_theoretical_s: float
-    searched_window_s: tuple[float, float] | None
-    preceding_frame_confirmed: bool
-    event_in_first_frame: bool
-    reasons: tuple[str, ...] = ()
-
-    def as_dict(self) -> dict[str, Any]:
-        return {
-            "event_frame": int(self.event_frame),
-            "event_time_raw_s": float(self.event_time_raw_s),
-            "offset_s": float(self.offset_s),
-            "t0_model_s": float(self.t0_model_s),
-            "t_separation_theoretical_s": float(self.t_separation_theoretical_s),
-            "searched_window_s": (
-                None if self.searched_window_s is None
-                else [float(self.searched_window_s[0]), float(self.searched_window_s[1])]
-            ),
-            "preceding_frame_confirmed": bool(self.preceding_frame_confirmed),
-            "event_in_first_frame": bool(self.event_in_first_frame),
-            "reasons": list(self.reasons),
-            "time_convention": "t_model = t0 + (t_raw - t_event_raw)",
-            "note": (
-                "the data event is aligned to the model t0 by this offset; it is "
-                "not claimed to be the same absolute physical time as t0"
-            ),
-        }
 
 
 def pure_air_run_between(
@@ -1488,123 +1082,16 @@ def pure_air_run_between(
     return largest >= int(minimum), largest
 
 
-def align_event(
-    frames: Sequence[RadialFrame],
-    *,
-    contact_up: np.ndarray,
-    contact_valid: np.ndarray,
-    shock_radius: np.ndarray,
-    shock_valid: np.ndarray,
-    t_separation: float,
-    t0: float,
-    pure_air_threshold: float,
-    window_s: float | None = None,
-    min_pure_air_cells: int = 1,
-    geometry_tolerance_m: float = GEOMETRY_TOLERANCE_M,
-) -> EventAlignment:
-    """Pick the first data-identifiable separation frame and time-align it."""
-    n = len(frames)
-    candidates: list[int] = []
-    skipped_window = 0
-    for index, frame in enumerate(frames):
-        if not bool(contact_valid[index]) or not bool(shock_valid[index]):
-            continue
-        if window_s is not None and abs(frame.time_raw_s - float(t_separation)) > float(window_s):
-            skipped_window += 1
-            continue
-        ok, _ = pure_air_run_between(
-            frame, low=float(contact_up[index]), high=float(shock_radius[index]),
-            pure_air_threshold=pure_air_threshold, minimum=min_pure_air_cells,
-            geometry_tolerance_m=geometry_tolerance_m,
-        )
-        if ok:
-            candidates.append(index)
-    if not candidates:
-        raise OneDDataError(
-            "no raw frame provides a locatable contact, an identified outer shock "
-            "and a valid pure-air interval between them; the separation event "
-            "cannot be time-aligned"
-            + (
-                f" (absolute raw time window around t_sep={t_separation!r} s "
-                f"contains no candidate; {skipped_window} frame(s) outside it)"
-                if window_s is not None else ""
-            )
-        )
-    # A frame earlier than the theoretical separation time cannot be the
-    # separation event.  The rule is "not earlier than t_sep": if the raw
-    # output contains no valid candidate at/after t_sep, fail explicitly rather
-    # than silently falling back to a pre-separation frame.  The raw frame time
-    # itself is never rescaled.
-    after_separation = [
-        index for index in candidates
-        if float(frames[index].time_raw_s) >= float(t_separation)
-    ]
-    if not after_separation:
-        raise OneDDataError(
-            "no valid contact+shock+pure-air frame exists at or after the "
-            f"theoretical t_sep={float(t_separation)!r} s; all "
-            f"{len(candidates)} candidate(s) are earlier than t_sep.  The event "
-            "rule is 'not earlier than t_sep'; a pre-separation frame is never "
-            "used as a fallback.  Extend the raw data or correct t_sep."
-        )
-    event = int(min(after_separation))
-    frame = frames[event]
-    preceding_confirmed = False
-    if event > 0 and bool(contact_valid[event - 1]) and bool(shock_valid[event - 1]):
-        ok, _ = pure_air_run_between(
-            frames[event - 1], low=float(contact_up[event - 1]),
-            high=float(shock_radius[event - 1]),
-            pure_air_threshold=pure_air_threshold, minimum=min_pure_air_cells,
-            geometry_tolerance_m=geometry_tolerance_m,
-        )
-        preceding_confirmed = not ok
-    reasons = [
-        "event frame is the first valid candidate at or after the theoretical "
-        "t_sep; the raw frame time is used unchanged, and the documented event "
-        "offset is applied to model time"
-    ]
-    if event == 0:
-        reasons.append(
-            "the event frame is the first available frame; whether separation "
-            "occurred earlier cannot be checked from this source"
-        )
-    elif not preceding_confirmed:
-        reasons.append(
-            "the immediately preceding frame is missing or already separated; the "
-            "event frame is the first usable one, but its onset is not bracketed"
-        )
-    offset = float(t0) - float(frame.time_raw_s)
-    if window_s is None:
-        searched = None
-    else:
-        searched = (float(t_separation) - float(window_s), float(t_separation) + float(window_s))
-    return EventAlignment(
-        event_frame=event,
-        event_time_raw_s=float(frame.time_raw_s),
-        offset_s=offset,
-        t0_model_s=float(t0),
-        t_separation_theoretical_s=float(t_separation),
-        searched_window_s=searched,
-        preceding_frame_confirmed=bool(preceding_confirmed),
-        event_in_first_frame=bool(event == 0),
-        reasons=tuple(reasons),
-    )
 
 
 __all__ = [
-    "EventAlignment",
     "OneDDataError",
     "RadialCase",
     "RadialFrame",
     "READER_VERSION",
     "STANDARD_FORMAT",
     "STANDARD_VERSION",
-    "ShockDetection",
-    "ShockDetectionConfig",
-    "align_event",
     "contact_interval_from_fractions",
-    "detect_frame_shock",
-    "detect_shock_trajectory",
     "GEOMETRY_TOLERANCE_M",
     "cell_gap_m",
     "cells_geometrically_adjacent",
