@@ -4,9 +4,10 @@ from __future__ import annotations
 import numpy as np
 import pytest
 
+from spherical_blast_pinn.contact_air.post_cj_case import build_post_cj_case
+from spherical_blast_pinn.contact_air.testing import fixture_section
 from spherical_blast_pinn.contact_air.data import (
     ContactLabelConfig,
-    build_case,
     load_case,
     save_case,
     synthetic_radial_case,
@@ -54,8 +55,9 @@ def test_standard_source_builds_contact_labels_shock_and_cache(tmp_path):
     )
     source = read_standard_1d(path)
     assert source.position_type == "cell_center"
-    case = build_case(
-        source, precursor=precursor, role="train", tolerances=DEFAULT_TOLERANCES,
+    case = build_post_cj_case(
+        source, section=fixture_section(), epsilon_s=precursor.config.epsilon_s,
+        role="train", tolerances=DEFAULT_TOLERANCES,
         contact_config=ContactLabelConfig(),
         shock_config=ShockDetectionConfig(relative_prominence=4.0,
                                           min_pressure_jump_fraction=1e-2),
@@ -67,7 +69,7 @@ def test_standard_source_builds_contact_labels_shock_and_cache(tmp_path):
     # No hidden frame selection between the standard source and the cache.
     assert case.shock.times.size == len(source.frames)
     assert case.contact.times.size == len(source.frames)
-    assert case.event_alignment["time_convention"] == "t_model = t0 + (t_raw - t_event_raw)"
+    assert case.event_alignment["mode"] == "first_resolved_post_cj_frame"
     cached = load_case(save_case(case, tmp_path / "case.npz"))
     assert cached.observations.size == case.observations.size
     assert np.allclose(cached.shock.radii, case.shock.radii, equal_nan=True)

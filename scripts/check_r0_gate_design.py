@@ -55,7 +55,7 @@ def inspect_inputs(config_path, checkpoint=None):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--config", default=str(ROOT / "configs/contact_air/r50_joint.yaml"))
+    parser.add_argument("--config", default=str(ROOT / "configs/contact_air/radial_air_r50.yaml"))
     parser.add_argument("--checkpoint")
     parser.add_argument("--output", default="outputs/fullframes/time_input_experiment/factor_checks/r0_gate_design.json")
     args = parser.parse_args(argv)

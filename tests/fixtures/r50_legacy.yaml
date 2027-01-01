@@ -40,29 +40,29 @@ contact_air:
     time_input: zscore
     time_reference_s: 0.01
   output_dir: outputs/r50_joint_zeta
+  post_cj_precursor:
+    epsilon_s: 2.650002917735e-8
   precursor:
     air:
-      density: 1.225
+      density: 1.105
       gamma: 1.4
       pressure: 101320.0
     detonation:
       cj_density: 2200.0
-      cj_pressure: 2.1e10
+      cj_pressure: 2.0293395867548077e10
       velocity: 6930.0
-    epsilon_denominator_factor: 200.0
     integration_limit: 200
     jwl:
-      A: 3.7120e11
-      B: 3.7471e09
-      C: null
+      A: 3.7380e11
+      B: 3.7470e09
+      C: 7.34e08
       R1: 4.15
-      R2: 0.95
-      omega: 0.3
+      R2: 0.9
+      omega: 0.35
       rho_tnt: 1630.0
-    material_source: G:/50-500/50/R50_meth2_tssfac02.k
-    material_source_verified: true
+    material_source: synthetic_fixture
+    material_source_verified: false
     root_tolerance: 1.0e-12
-    shock_model: strong
     v_max: 100.0
   sampling:
     n_contact: 983

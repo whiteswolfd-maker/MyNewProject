@@ -14,14 +14,14 @@ from spherical_blast_pinn.contact_air.models import (
     scales_from_precursor,
 )
 from spherical_blast_pinn.contact_air.testing import (
-    default_precursor,
+    fixture_fields,
     synthetic_case_for,
 )
 
 
 def _closure():
     return closure_from_precursor(
-        default_precursor(0.05).as_dict(),
+        fixture_fields(),
         like=torch.zeros(1, 1, dtype=torch.float64),
     )
 
@@ -70,7 +70,7 @@ def test_air_time_derivative_stays_per_second_with_scaled_time_input():
     torch.manual_seed(7)
     net = AirNet(width=8, depth=2, time_reference_s=0.010)
     scales = scales_from_precursor(
-        default_precursor(0.05).as_dict(), like=torch.zeros(1, 1, dtype=torch.float64)
+        fixture_fields(), like=torch.zeros(1, 1, dtype=torch.float64)
     )
     zeta = torch.tensor([[0.4]], dtype=torch.float64)
     t = torch.tensor([[3.0e-3]], dtype=torch.float64)
@@ -193,7 +193,7 @@ def test_similarity_air_derivatives_and_functional_path_are_consistent():
         similarity_input_divisor=64.0,
     )
     scales = scales_from_precursor(
-        default_precursor(0.05).as_dict(),
+        fixture_fields(),
         like=torch.zeros(1, 1, dtype=torch.float64),
     )
     zeta = torch.tensor([[0.4]], dtype=torch.float64, requires_grad=True)

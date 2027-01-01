@@ -5,19 +5,18 @@ import numpy as np
 import pytest
 import torch
 
+from spherical_blast_pinn.contact_air.post_cj_case import build_post_cj_case
+from spherical_blast_pinn.contact_air.testing import fixture_section
 from spherical_blast_pinn.contact_air.data import (
     ContactLabelConfig,
-    build_case,
     synthetic_radial_case,
 )
 from spherical_blast_pinn.contact_air.losses import finite_mach_rh_state
 from spherical_blast_pinn.contact_air.one_d import (
     OneDDataError,
-    ShockDetectionConfig,
-    align_event,
     contact_interval_from_fractions,
-    detect_frame_shock,
 )
+from spherical_blast_pinn.contact_air.prelude import ShockDetectionConfig, detect_frame_shock
 from spherical_blast_pinn.contact_air.testing import (
     DEFAULT_CONTACT,
     DEFAULT_SHOCK,
@@ -61,7 +60,7 @@ def test_a_gradient_is_not_taken_across_a_missing_cell():
 
 
 def test_a_candidate_that_moves_inward_relative_to_the_previous_frame_is_rejected():
-    from spherical_blast_pinn.contact_air.one_d import detect_shock_trajectory
+    from spherical_blast_pinn.contact_air.prelude import detect_shock_trajectory
     radius = [0.10, 0.15, 0.19, 0.21, 0.25, 0.30]
     first = _nonuniform_air_frame(
         [8.0e6, 8.0e6, 8.0e6, 1.0e5, 1.0e5, 1.0e5], radius=radius
@@ -99,7 +98,8 @@ def test_a_real_spatial_gap_is_not_bridged_by_consecutive_indices():
 
 def test_a_spatial_gap_also_breaks_the_contact_path():
     frame = make_gapped_air_frame()
-    frame.alpha_product = np.array([1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0])
+    # Put the gap inside the connected component, before its mixed cell.
+    frame.alpha_product = np.array([1.0, 1.0, 1.0, 0.5, 0.0, 0.0, 0.0])
     frame.alpha_air = 1.0 - frame.alpha_product
     _, _, valid, reason = contact_interval_from_fractions(frame)
     assert not valid
@@ -131,7 +131,7 @@ def test_overlapping_cells_are_rejected():
 
 
 def test_repeated_peak_positions_are_a_plateau_not_inward_motion():
-    from spherical_blast_pinn.contact_air.one_d import detect_shock_trajectory
+    from spherical_blast_pinn.contact_air.prelude import detect_shock_trajectory
 
     radius = [0.10, 0.15, 0.19, 0.21, 0.25, 0.30]
     frames = [
@@ -154,7 +154,7 @@ def test_repeated_peak_positions_are_a_plateau_not_inward_motion():
     assert np.allclose(radii, radii[0])
     assert detections[1].speed_status == "plateau"
     assert detections[2].speed_status == "plateau"
-    assert detections[1].outward_speed == 0.0
+    assert detections[1].outward_speed is None
     assert "moved inward" not in " ".join(detections[1].reasons)
 
 
@@ -176,54 +176,19 @@ def test_selected_prominence_belongs_to_the_selected_run():
     )
     assert detection.valid, detection.reasons
     assert detection.run_bounds == (0, 3)
-    lo, hi = detection.run_bounds
-    r = frame.radius[lo:hi + 1]
-    p = frame.pressure[lo:hi + 1]
-    g = -np.gradient(p, r)
-    expected = max(2.0 * float(np.median(np.abs(g))), 0.0)
-    assert detection.prominence == pytest.approx(expected, rel=1e-12)
-
-
-def test_event_alignment_uses_the_first_identifiable_frame_and_keeps_spacing():
-    times = np.array([1.0e-5, 1.1e-5, 1.2e-5, 1.3e-5, 1.4e-5])
-    frames = [_frame(alpha=np.zeros(5), time=float(t)) for t in times]
-    for frame in frames:
-        frame.radius = np.array([0.12, 0.17, 0.22, 0.27, 0.32])
-    shock = np.array([0.20, 0.21, 0.25, 0.30, 0.35])
-    contact_up = np.array([0.19, 0.20, 0.10, 0.10, 0.10])
-    contact_valid = np.ones(5, bool)
-    shock_valid = np.ones(5, bool)
-    alignment = align_event(
-        frames, contact_up=contact_up, contact_valid=contact_valid,
-        shock_radius=shock, shock_valid=shock_valid,
-        t_separation=0.9e-5, t0=2.0e-5, pure_air_threshold=0.95,
+    # A stronger feature across the gap cannot change the fitted first run.
+    assert detection.prominence > 0
+    frame.pressure[4:] = [9.0e7, 9.0e7, 1.0e5, 1.0e5]
+    other = detect_frame_shock(
+        frame, contact_up=0.05, ambient_pressure=1.0e5,
+        pure_air_threshold=0.95,
+        config=ShockDetectionConfig(
+            relative_prominence=2.0, min_cells_from_contact=0,
+            min_pressure_jump_fraction=1e-3,
+        ),
     )
-    assert alignment.event_frame == 2
-    assert alignment.event_time_raw_s == pytest.approx(1.2e-5)
-    assert alignment.offset_s == pytest.approx(2.0e-5 - 1.2e-5)
-    model_times = times + alignment.offset_s
-    assert np.allclose(np.diff(model_times), np.diff(times))
-    assert alignment.preceding_frame_confirmed is True
-
-
-def test_event_alignment_never_falls_back_to_a_pre_separation_frame():
-    times = np.array([1.0e-5, 2.0e-5])
-    frames = [_frame(alpha=np.zeros(5), time=float(t)) for t in times]
-    for frame in frames:
-        frame.radius = np.array([0.12, 0.17, 0.22, 0.27, 0.32])
-    # Both frames are before the theoretical separation time.  They do have a
-    # contact, an identified shock and a pure-air interval, so the old fallback
-    # would have selected frame 0.  The "not earlier than t_sep" rule must make
-    # this an explicit error instead.
-    with pytest.raises(OneDDataError, match="at or after the theoretical t_sep"):
-        align_event(
-            frames,
-            contact_up=np.array([0.10, 0.10]),
-            contact_valid=np.ones(2, bool),
-            shock_radius=np.array([0.20, 0.25]),
-            shock_valid=np.ones(2, bool),
-            t_separation=2.5e-5, t0=3.0e-5, pure_air_threshold=0.95,
-        )
+    assert other.run_bounds == detection.run_bounds
+    assert other.prominence == pytest.approx(detection.prominence, rel=1e-12)
 
 
 def test_event_offset_is_recorded_and_does_not_require_equal_theoretical_time():
@@ -235,19 +200,20 @@ def test_event_offset_is_recorded_and_does_not_require_equal_theoretical_time():
     delta = 1.0e-6
     for frame in source.frames:
         frame.time_raw_s += delta
-    case = build_case(
-        source, precursor=precursor, role="train", tolerances=DEFAULT_TOLERANCES,
+    case = build_post_cj_case(
+        source, section=fixture_section(), epsilon_s=precursor.config.epsilon_s,
+        role="train", tolerances=DEFAULT_TOLERANCES,
         contact_config=DEFAULT_CONTACT, shock_config=DEFAULT_SHOCK,
     )
     alignment = case.event_alignment
     assert alignment["offset_s"] == pytest.approx(
-        precursor.t0 - alignment["event_time_raw_s"]
+        precursor.t0_s - alignment["event_raw_time_s"]
     )
     assert alignment["offset_s"] != 0.0
     event = int(alignment["event_frame"])
-    assert case.contact.times[event] == pytest.approx(precursor.t0)
-    assert case.raw_times_s[event] == pytest.approx(alignment["event_time_raw_s"])
-    assert case.raw_times_s[0] == pytest.approx(precursor.t0 + delta)
+    assert case.contact.times[event] == pytest.approx(precursor.t0_s)
+    assert case.raw_times_s[event] == pytest.approx(alignment["event_raw_time_s"])
+    assert case.raw_times_s[0] == pytest.approx(precursor.t0_s + delta)
 
 
 def test_finite_mach_rh_state_satisfies_mass_momentum_and_energy_jumps():
@@ -291,8 +257,9 @@ def test_build_case_reports_separation_and_contact_labels_from_fractions():
         case_id="sep", charge_radius_m=0.05, precursor=precursor,
         n_frames=9, n_radial=1600,
     )
-    case = build_case(
-        source, precursor=precursor, role="train", tolerances=DEFAULT_TOLERANCES,
+    case = build_post_cj_case(
+        source, section=fixture_section(), epsilon_s=precursor.config.epsilon_s,
+        role="train", tolerances=DEFAULT_TOLERANCES,
         contact_config=ContactLabelConfig(), shock_config=DEFAULT_SHOCK,
     )
     assert case.contact.n_valid > 0

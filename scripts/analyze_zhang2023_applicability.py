@@ -303,7 +303,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument(
         "--config",
         type=Path,
-        default=repo / "configs/contact_air/air2d_r5_joint.yaml",
+        required=True,
     )
     parser.add_argument(
         "--out",

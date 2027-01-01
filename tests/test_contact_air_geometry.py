@@ -87,12 +87,12 @@ def test_torch_pchip_derivative_matches_scipy_and_autograd():
 
 def test_contact_speed_contains_the_shock_speed_term():
     from spherical_blast_pinn.contact_air.models import ContactNet, closure_from_precursor
-    from spherical_blast_pinn.contact_air.testing import default_precursor
+    from spherical_blast_pinn.contact_air.testing import fixture_fields
 
     torch.manual_seed(3)
     net = ContactNet(width=8, depth=1)
     closure = closure_from_precursor(
-        default_precursor(0.05).as_dict(), like=torch.zeros(1, 1, dtype=torch.float64)
+        fixture_fields(), like=torch.zeros(1, 1, dtype=torch.float64)
     )
 
     def rs_of(value):

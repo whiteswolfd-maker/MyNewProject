@@ -5,7 +5,7 @@ identified from the raw radial pressure profile.  There is no ``R_b`` and no
 ``R_outer`` in this contract.  Every case owns its raw frame clock, event
 alignment, contact interval table, shock trajectory and air observations.
 
-Real binary readings are not fabricated.  :func:`build_case` consumes either a
+Real binary readings are not fabricated.  :func:`post_cj_case.build_post_cj_case` consumes either a
 :class:`~spherical_blast_pinn.contact_air.one_d.RadialCase` from
 :func:`~spherical_blast_pinn.contact_air.one_d.read_standard_1d` or the
 synthetic fixture.  The synthetic path is labelled ``synthetic``.
@@ -42,10 +42,8 @@ from .one_d import (
 from .prelude import (
     ShockDetection,
     ShockDetectionConfig,
-    detect_shock_trajectory,
-    select_outflow_position_event,
 )
-from .precursor import PrecursorResult
+from .air_shock_emergence import AirShockEmergenceResult
 
 DTYPE = "float64"
 
@@ -409,9 +407,7 @@ class CaseData:
 
     @property
     def length_scale(self) -> float:
-        if "reference_radius_m" in self.precursor:
-            return float(self.precursor["reference_radius_m"])
-        return float(self.precursor["R_sep"])
+        return float(self.precursor["reference_radius_m"])
 
     @property
     def gamma_air(self) -> float:
@@ -427,19 +423,11 @@ class CaseData:
 
     @property
     def u_c_sep(self) -> float:
-        if "contact_velocity_m_s" in self.precursor:
-            return float(self.precursor["contact_velocity_m_s"])
-        return float(self.precursor["u_c_sep"])
+        return float(self.precursor["contact_velocity_m_s"])
 
     @property
     def p_c_at_t0(self) -> float:
-        if "surface_pressure_pa" in self.precursor:
-            return float(self.precursor["surface_pressure_pa"])
-        jwl = self.precursor["jwl"]
-        V = float(self.precursor["V_sep"]) * (
-            self.initial.Rc0 / float(self.precursor["R_sep"])
-        ) ** 3
-        return _jwl_pressure_numpy(V, jwl)
+        return float(self.precursor["surface_pressure_pa"])
 
     @property
     def time_scale(self) -> float:
@@ -678,7 +666,7 @@ class PredictionCaseData:
 
     @property
     def length_scale(self) -> float:
-        return float(self.precursor["R_sep"])
+        return float(self.precursor["reference_radius_m"])
 
     @property
     def time_scale(self) -> float:
@@ -734,14 +722,6 @@ class PredictionCaseData:
             "notes": list(self.notes),
             "prediction_fields": ["R_s(t)", "dR_s/dt", "precursor", "initial", "time range"],
         }
-
-
-def _jwl_pressure_numpy(V: float, jwl: Mapping[str, Any]) -> float:
-    return (
-        float(jwl["A"]) * math.exp(-float(jwl["R1"]) * V)
-        + float(jwl["B"]) * math.exp(-float(jwl["R2"]) * V)
-        + float(jwl["C"]) / V ** (1.0 + float(jwl["omega"]))
-    )
 
 
 def _contact_tables(
@@ -947,141 +927,6 @@ def _separation_report(
     }
 
 
-def build_case(
-    source: RadialCase,
-    *,
-    precursor: PrecursorResult,
-    role: str,
-    tolerances: Mapping[str, Any],
-    contact_config: ContactLabelConfig | None = None,
-    shock_config: ShockDetectionConfig | None = None,
-    t_end: float | None = None,
-    source_meta: Mapping[str, Any] | None = None,
-    notes: Sequence[str] | None = None,
-) -> CaseData:
-    contact_config = contact_config or ContactLabelConfig()
-    shock_config = shock_config or ShockDetectionConfig()
-    frames = list(source.frames)
-    raw_times = np.asarray([frame.time_raw_s for frame in frames], dtype=np.float64)
-    if raw_times.size < 2 or np.any(np.diff(raw_times) <= 0.0):
-        raise CaseDataError("raw frame times must be finite and strictly increasing")
-    low, up, contact_valid, reasons = _contact_tables(frames, contact_config)
-    shock_radii, shock_valid, detections = detect_shock_trajectory(
-        frames, contact_low=low, contact_up=up, contact_valid=contact_valid,
-        ambient_pressure=float(precursor.air_pressure),
-        pure_air_threshold=contact_config.pure_air_threshold,
-        config=shock_config,
-    )
-    try:
-        alignment = select_outflow_position_event(
-            times_s=raw_times,
-            contact_low=low,
-            contact_up=up,
-            contact_valid=contact_valid,
-            shock_radius=shock_radii,
-            shock_valid=shock_valid,
-            precursor=precursor,
-            geometry_tolerance_m=contact_config.geometry_tolerance_m,
-        )
-    except ValueError as exc:
-        raise CaseDataError(str(exc)) from exc
-    offset = float(alignment.offset_s)
-    times_model = raw_times + offset
-    contact = ContactIntervalTable(
-        case_id=source.case_id, times=times_model,
-        low=low, up=up, valid=contact_valid, reasons=reasons,
-    )
-    shock = ShockTrajectory.from_arrays(
-        case_id=source.case_id, times=times_model,
-        radii=shock_radii, valid=shock_valid,
-    )
-    initial = build_initial_geometry(
-        t0=float(precursor.t0), Rc0=float(precursor.Rc0), Rs0=float(precursor.Rs0),
-        R_sep=float(precursor.R_sep), u_c_sep=float(precursor.u_c_sep),
-        D_s_sep=float(precursor.D_s_sep), shock=shock,
-    )
-    observations = build_air_observations(
-        frames, times_model=times_model, contact=contact, shock=shock,
-        contact_config=contact_config,
-    )
-    separation = _separation_report(
-        frames, times_model=times_model, contact=contact, shock=shock,
-        contact_config=contact_config, detections=detections,
-    )
-    separation["event_alignment"] = alignment.as_dict()
-    segment = shock.continuous_interval_containing(float(precursor.t0))
-    end = float(segment[1] if t_end is None else t_end)
-    if t_end is not None:
-        shock.require_interval(float(precursor.t0), end)
-    if not (precursor.t0 < end):
-        raise CaseDataError(
-            f"case {source.case_id!r}: no training interval after t0; "
-            f"t0={precursor.t0!r}, t_end={end!r}"
-        )
-    # The right boundary is a finite-Mach RH state.  If no time in the single
-    # t0 segment has D_s > c_inf, no RH sample can ever be drawn; report that
-    # now instead of failing later inside sampling.
-    c_inf_check = math.sqrt(
-        float(precursor.gamma_air)
-        * float(precursor.air_pressure)
-        / float(precursor.air_density)
-    )
-    check_times = np.linspace(float(precursor.t0), end, 513)
-    check_speed = np.asarray(shock.derivative(check_times), dtype=np.float64)
-    supersonic = np.isfinite(check_speed) & (check_speed > c_inf_check)
-    if not bool(np.any(supersonic)):
-        raise CaseDataError(
-            f"case {source.case_id!r}: no time in the t0 segment "
-            f"[{precursor.t0!r}, {end!r}] s has D_s > c_inf={c_inf_check:.6g} m/s; "
-            "the shock cannot be used as a finite-Mach RH boundary, so the smoke "
-            "run cannot be assembled. Plateau/zero-speed positions are recorded "
-            "but are not silently promoted to a usable shock speed."
-        )
-    source_payload = {
-        "data_entry": source.source,
-        "raw_position_type": source.position_type,
-        "contact_thresholds": contact_config.as_dict(),
-        "shock_detection": shock_config.as_dict(),
-        "event_alignment": alignment.as_dict(),
-        "shock_speed_availability": {
-            "c_inf_m_s": float(c_inf_check),
-            "n_supersonic_check_times": int(np.count_nonzero(supersonic)),
-            "n_check_times": int(check_times.size),
-            "basis": "R_s derivative sampled uniformly in the single t0 segment",
-        },
-        "radial_coordinate_convention": (
-            "representative position as declared by the source "
-            "(cell centre or node); no shell averaging"
-        ),
-        "pressure_convention": (
-            "absolute pressure; overpressure is only formed at output time and "
-            "is never fed to EOS/PDE/RH"
-        ),
-    }
-    if bool(source.source.get("synthetic", False)):
-        source_payload["synthetic"] = True
-    if source_meta:
-        source_payload.update(dict(source_meta))
-    return CaseData(
-        case_id=str(source.case_id), role=str(role),
-        charge_radius_m=float(source.charge_radius_m),
-        precursor=precursor.as_dict(), contact=contact, shock=shock,
-        initial=initial, observations=observations, t_end=end,
-        tolerances=dict(tolerances),
-        event_alignment=alignment.as_dict(),
-        contact_config=contact_config.as_dict(),
-        shock_config=shock_config.as_dict(),
-        source=source_payload,
-        notes=list(notes or []) + [
-            "contact intervals use actual cell boundaries, not alpha=0.5 or midpoints",
-            "shock positions come from the -dp/dr peak on valid contiguous air cells",
-            "event alignment t_model = t0 + (t_raw - t_event_raw)",
-        ],
-        separation=separation,
-        raw_times_s=raw_times,
-    )
-
-
 def save_case(case: CaseData, path: Path | str) -> Path:
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -1138,6 +983,13 @@ def save_case(case: CaseData, path: Path | str) -> Path:
     return path
 
 
+def _current_precursor(metadata: Mapping[str, Any]) -> dict[str, Any]:
+    payload = metadata["precursor"]
+    if payload.get("schema") != "post-cj-local-riemann-case-v1":
+        raise CaseDataError("unsupported precursor cache, expected a post-CJ case")
+    return dict(payload)
+
+
 def load_case(path: Path | str, *, role: str | None = None) -> CaseData:
     path = Path(path)
     if not path.is_file():
@@ -1154,7 +1006,7 @@ def load_case(path: Path | str, *, role: str | None = None) -> CaseData:
                 "caches cannot be converted silently"
             )
         case_meta = metadata["case"]
-        precursor = metadata["precursor"]
+        precursor = _current_precursor(metadata)
         reference = (
             np.asarray(archive["contact_reference"], dtype=np.float64)
             if "contact_reference" in archive.files else None
@@ -1196,17 +1048,9 @@ def load_case(path: Path | str, *, role: str | None = None) -> CaseData:
         Rc0=float(case_meta["initial"]["Rc0"]),
         Rs0=float(case_meta["initial"]["Rs0"]),
         zeta_s0=float(case_meta["initial"]["zeta_s0"]),
-        R_sep=float(
-            precursor.get("reference_radius_m", precursor.get("R_sep"))
-        ),
-        u_c_sep=float(
-            precursor.get(
-                "contact_velocity_m_s", precursor.get("u_c_sep")
-            )
-        ),
-        D_s_sep=float(
-            precursor.get("shock_speed_m_s", precursor.get("D_s_sep"))
-        ),
+        R_sep=float(precursor["reference_radius_m"]),
+        u_c_sep=float(precursor["contact_velocity_m_s"]),
+        D_s_sep=float(precursor["shock_speed_m_s"]),
         Rs_data_at_t0=float(case_meta["initial"]["Rs_data_at_t0"]),
     )
     return CaseData(
@@ -1246,7 +1090,7 @@ def load_prediction_case(path: Path | str, *, role: str | None = None) -> Predic
             if key not in archive.files:
                 raise CaseDataError(f"{path}: prediction cache has no {key}")
         case_meta = metadata["case"]
-        precursor = dict(metadata["precursor"])
+        precursor = _current_precursor(metadata)
         shock = ShockTrajectory.from_arrays(
             case_id=case_meta["case_id"],
             times=np.asarray(archive["shock_times"]),
@@ -1260,17 +1104,9 @@ def load_prediction_case(path: Path | str, *, role: str | None = None) -> Predic
         )
     initial = build_initial_geometry(
         t0=t0, Rc0=float(precursor["Rc0"]), Rs0=float(precursor["Rs0"]),
-        R_sep=float(
-            precursor.get("reference_radius_m", precursor.get("R_sep"))
-        ),
-        u_c_sep=float(
-            precursor.get(
-                "contact_velocity_m_s", precursor.get("u_c_sep")
-            )
-        ),
-        D_s_sep=float(
-            precursor.get("shock_speed_m_s", precursor.get("D_s_sep"))
-        ),
+        R_sep=float(precursor["reference_radius_m"]),
+        u_c_sep=float(precursor["contact_velocity_m_s"]),
+        D_s_sep=float(precursor["shock_speed_m_s"]),
         shock=shock,
     )
     span = shock.continuous_interval_containing(t0)
@@ -1301,7 +1137,7 @@ def synthetic_radial_case(
     *,
     case_id: str,
     charge_radius_m: float,
-    precursor: PrecursorResult,
+    precursor: AirShockEmergenceResult,
     n_frames: int = 21,
     n_radial: int = 2400,
     duration_s: float | None = None,
@@ -1312,15 +1148,15 @@ def synthetic_radial_case(
     a post-shock air plateau and a finite-width shock.  This is an engineering
     fixture, clearly labelled ``synthetic``; it is not TNT validation data.
     """
-    t0 = float(precursor.t0)
+    t0 = float(precursor.t0_s)
     duration = float(duration_s if duration_s is not None else 2.0e-5)
     raw_times = t0 + np.arange(int(n_frames), dtype=np.float64) * (
         duration / max(int(n_frames) - 1, 1)
     )
-    rc0 = float(precursor.Rc0)
-    rs0 = float(precursor.Rs0)
+    rc0 = float(precursor.contact_radius_m)
+    rs0 = float(precursor.shock_radius_m)
     r_max = max(
-        (float(precursor.Rs0) + float(precursor.D_s_sep) * duration) * 1.12,
+        (float(precursor.shock_radius_m) + float(precursor.shock_speed_m_s) * duration) * 1.12,
         float(charge_radius_m) * 2.2,
     )
     r_min = max(1.0e-5, 0.05 * rc0)
@@ -1328,17 +1164,16 @@ def synthetic_radial_case(
     centers = 0.5 * (boundaries[:-1] + boundaries[1:])
     dr = float(boundaries[1] - boundaries[0])
     frames: list[RadialFrame] = []
-    air_state = (float(precursor.rho_a_sep), float(precursor.u_a_sep), float(precursor.p_sep))
-    ambient = (float(precursor.air_density), 0.0, float(precursor.air_pressure))
+    air_state = (float(precursor.density_kg_m3), float(precursor.velocity_m_s), float(precursor.pressure_pa))
+    ambient = (float(precursor.config.air.density), 0.0, float(precursor.config.air.pressure))
     for index, time_raw in enumerate(raw_times):
         dt = float(time_raw - t0)
-        rc = rc0 + float(precursor.u_c_sep) * dt
-        # The outflow-position contract requires the measured initial shock
-        # to contain the theoretical Rs0.  Place the synthetic fitted shock a
-        # small discretization margin outside it at the first frame.
-        rs = rs0 + max(2.0 * dr, 0.0) + float(precursor.D_s_sep) * dt
-        band = max(2.0 * dr, 0.002 * rs0)
-        alpha_product = np.clip((rc + 0.5 * band - centers) / band, 0.0, 1.0)
+        rc = rc0 + float(precursor.surface_release_velocity_m_s) * dt
+        # Synthetic grid only: one mixed cell gives an unambiguous midpoint.
+        # Keep both synthetic transitions resolved even on coarse test grids.
+        rs = rs0 + 8.0 * dr + float(precursor.shock_speed_m_s) * dt
+        alpha_product = (centers < rc).astype(np.float64)
+        alpha_product[np.argmin(np.abs(centers - rc))] = 0.5
         rho = np.full(centers.size, ambient[0])
         u = np.zeros(centers.size)
         p = np.full(centers.size, ambient[2])
@@ -1354,9 +1189,9 @@ def synthetic_radial_case(
         ):
             field[transition] = target + (value - target) * weight
         product = centers < rc
-        p[product] = float(precursor.p_c_t0)
-        rho[product] = float(precursor.rho_a_sep)
-        u[product] = float(precursor.u_c_sep)
+        p[product] = float(precursor.surface_pressure_pa)
+        rho[product] = float(precursor.density_kg_m3)
+        u[product] = float(precursor.surface_release_velocity_m_s)
         material = np.where(alpha_product >= 0.95, 0, np.where(alpha_product <= 0.05, 1, 2))
         valid = np.ones(centers.size, dtype=bool)
         frames.append(RadialFrame(
@@ -1387,7 +1222,7 @@ def synthetic_radial_case(
 
 
 def synthetic_case(
-    *, case_id: str, charge_radius_m: float, precursor: PrecursorResult,
+    *, case_id: str, charge_radius_m: float, precursor: AirShockEmergenceResult,
     role: str, n_frames: int = 21, n_radial: int = 2400,
     duration_s: float | None = None, tolerances: Mapping[str, Any] | None = None,
     contact_config: ContactLabelConfig | None = None,
@@ -1400,21 +1235,24 @@ def synthetic_case(
         min_pressure_jump_fraction=1.0e-2,
     )
     tol = dict(tolerances or {
-        "ambient_pressure_pa": precursor.air_pressure,
-        "ambient_density_kg_m3": precursor.air_density,
+        "ambient_pressure_pa": precursor.config.air.pressure,
+        "ambient_density_kg_m3": precursor.config.air.density,
     })
     source = synthetic_radial_case(
         case_id=case_id, charge_radius_m=charge_radius_m, precursor=precursor,
         n_frames=n_frames, n_radial=n_radial, duration_s=duration_s,
     )
-    return build_case(
-        source, precursor=precursor, role=role, tolerances=tol,
+    from .post_cj_case import build_post_cj_case
+    from dataclasses import asdict
+
+    return build_post_cj_case(
+        source, section={"precursor": asdict(precursor.config)},
+        epsilon_s=precursor.config.epsilon_s, role=role, tolerances=tol,
         contact_config=config, shock_config=shock_cfg,
         source_meta={
             "synthetic": True,
             "note": "analytic 1-D engineering fixture, not TNT data",
         },
-        notes=["synthetic engineering fixture; do not report as real TNT validation"],
     )
 
 
@@ -1425,7 +1263,6 @@ __all__ = [
     "ContactLabelConfig",
     "PredictionCaseData",
     "build_air_observations",
-    "build_case",
     "load_case",
     "load_prediction_case",
     "save_case",

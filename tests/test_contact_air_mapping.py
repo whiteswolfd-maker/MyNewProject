@@ -63,12 +63,11 @@ def test_mapped_and_physical_residuals_agree_for_a_smooth_nonuniform_shock():
 
 def test_contact_speed_uses_the_full_product_rule_with_moving_shock():
     from spherical_blast_pinn.contact_air.models import ContactNet, closure_from_precursor
-    from spherical_blast_pinn.contact_air.testing import default_precursor
+    from spherical_blast_pinn.contact_air.testing import fixture_fields
 
     torch.manual_seed(3)
     net = ContactNet(width=8, depth=1)
-    precursor = default_precursor(0.05)
-    closure = closure_from_precursor(precursor.as_dict(), like=torch.zeros(1, 1, dtype=DTYPE))
+    closure = closure_from_precursor(fixture_fields(), like=torch.zeros(1, 1, dtype=DTYPE))
     t = torch.tensor([[2.0e-5]], dtype=DTYPE)
 
     def rs_of(value):
@@ -96,11 +95,11 @@ def test_air_time_derivatives_are_taken_at_fixed_zeta_and_r0():
         air_fields_with_derivatives,
         scales_from_precursor,
     )
-    from spherical_blast_pinn.contact_air.testing import default_precursor
+    from spherical_blast_pinn.contact_air.testing import fixture_fields
 
     torch.manual_seed(5)
     net = AirNet(width=8, depth=2)
-    scales = scales_from_precursor(default_precursor(0.05).as_dict(),
+    scales = scales_from_precursor(fixture_fields(),
                                    like=torch.zeros(1, 1, dtype=DTYPE))
     zeta = torch.tensor([[0.2], [0.7]], dtype=DTYPE)
     t = torch.tensor([[2.0e-5], [3.0e-5]], dtype=DTYPE)

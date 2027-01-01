@@ -406,7 +406,7 @@ def test_prediction_refuses_checkpoint_with_different_shared_physics(tmp_path):
     payload = torch.load(trainer.save(tmp_path / "last.pt"), weights_only=False)
     prediction = case.prediction_view()
     prediction.precursor = dict(prediction.precursor)
-    prediction.precursor["u_c_sep"] *= 1.01
+    prediction.precursor["contact_velocity_m_s"] *= 1.01
     contact, air = ContactNet(width=8, depth=1), AirNet(width=8, depth=1)
     with pytest.raises(cli.CommandError, match="dimensionless|physics"):
         cli._check_prediction_compatibility(prediction, payload, contact, air)
@@ -507,10 +507,7 @@ def test_initial_pressure_difference_is_reported_by_its_actual_size():
     assert "R_s_theory_minus_data_m" in report
 
 
-def test_clock_and_material_provenance_are_marked_unverified():
-    from spherical_blast_pinn.contact_air.testing import default_precursor
+def test_fixture_material_provenance_is_marked_unverified():
+    from spherical_blast_pinn.contact_air.testing import fixture_section
 
-    result = default_precursor(0.05)
-    assert result.clock["time_formula_verified"] is False
-    assert result.clock["d3plot_clock_verified"] is False
-    assert result.provenance["material_source"]["verified"] is False
+    assert fixture_section()["precursor"]["material_source_verified"] is False

@@ -17,7 +17,7 @@ explicit time-input conventions:
     not remove the per-case origin and does not align similarity stages.
 
 ``similarity``
-    ``T_star = case.time_scale = R_sep / u_a_sep`` and
+    ``T_star = case.time_scale = R0 / u_a_sep`` and
     ``theta = (t - case.t0) / T_star``, then
     ``x_t = theta / similarity_input_divisor``.  The divisor is only a fixed
     numerical input scale (64.0 in this experiment); it is not a physical
@@ -58,7 +58,7 @@ class TimeInput:
     """Per-case origin and physical time scale for the similarity input.
 
     ``origin`` is the model time ``t0`` in seconds and ``scale`` is
-    ``R_sep/u_a_sep`` in seconds.  Both are physical quantities; the network
+    ``R0/u_a_sep`` in seconds.  Both are physical quantities; the network
     divisor is a separate numerical input scale stored on the network.
 
     ``window`` is the optional physical training window ``t_end - t0``.  When
@@ -101,25 +101,6 @@ def _validate_divisor(value: float) -> float:
     if not math.isfinite(divisor) or divisor <= 0.0:
         raise ModelError("similarity input divisor must be finite and positive")
     return divisor
-
-
-@dataclass(frozen=True)
-class JWLClosure:
-    A: torch.Tensor
-    B: torch.Tensor
-    C: torch.Tensor
-    R1: torch.Tensor
-    R2: torch.Tensor
-    omega: torch.Tensor
-    V_sep: torch.Tensor
-    R_sep: torch.Tensor
-
-    def pressure(self, V: torch.Tensor) -> torch.Tensor:
-        return (
-            self.A * torch.exp(-self.R1 * V)
-            + self.B * torch.exp(-self.R2 * V)
-            + self.C / torch.clamp(V, min=1.0e-12) ** (1.0 + self.omega)
-        )
 
 
 @dataclass(frozen=True)
@@ -269,7 +250,7 @@ class ContactNet(_TimeNetwork):
         r0: torch.Tensor,
         shock_radius: torch.Tensor,
         shock_speed: torch.Tensor,
-        closure: JWLClosure | ContactPressureClosure,
+        closure: ContactPressureClosure,
         *,
         time_input: TimeInput | None = None,
         create_graph: bool = True,
@@ -297,17 +278,12 @@ class ContactNet(_TimeNetwork):
         radius = r0_in + span * s
         # The supplied upper bound moves even when the network output is constant.
         speed = ds_in * s + span * s * (1.0 - s) * raw_t
-        if isinstance(closure, ContactPressureClosure):
-            pressure = closure.pressure(t_leaf)
-            V = None
-        else:
-            V = closure.V_sep * (radius / closure.R_sep) ** 3
-            pressure = closure.pressure(V)
+        pressure = closure.pressure(t_leaf)
         if not bool(torch.isfinite(radius).all() and torch.isfinite(speed).all()):
             raise ModelError("contact radius or speed is not finite")
         return ContactFields(
             radius=radius, speed=speed, sigmoid=s, raw=raw,
-            pressure=pressure, relative_volume=V,
+            pressure=pressure, relative_volume=None,
         )
 
     def describe(self) -> dict[str, Any]:
@@ -487,29 +463,20 @@ class AirNet(_TimeNetwork):
 
 def closure_from_precursor(
     precursor: Mapping[str, Any], *, like: torch.Tensor
-) -> JWLClosure | ContactPressureClosure:
-    if "contact_pressure_time_s" in precursor:
-        return ContactPressureClosure(
-            time_s=torch.as_tensor(
-                precursor["contact_pressure_time_s"],
-                dtype=like.dtype,
-                device=like.device,
-            ),
-            pressure_pa=torch.as_tensor(
-                precursor["contact_pressure_pa"],
-                dtype=like.dtype,
-                device=like.device,
-            ),
-        )
-    jwl = precursor["jwl"]
-
-    def scalar(value: float) -> torch.Tensor:
-        return torch.as_tensor(float(value), dtype=like.dtype, device=like.device)
-
-    return JWLClosure(
-        A=scalar(jwl["A"]), B=scalar(jwl["B"]), C=scalar(jwl["C"]),
-        R1=scalar(jwl["R1"]), R2=scalar(jwl["R2"]), omega=scalar(jwl["omega"]),
-        V_sep=scalar(precursor["V_sep"]), R_sep=scalar(precursor["R_sep"]),
+) -> ContactPressureClosure:
+    if "contact_pressure_time_s" not in precursor or "contact_pressure_pa" not in precursor:
+        raise ModelError("missing contact pressure history in post-CJ cache")
+    return ContactPressureClosure(
+        time_s=torch.as_tensor(
+            precursor["contact_pressure_time_s"],
+            dtype=like.dtype,
+            device=like.device,
+        ),
+        pressure_pa=torch.as_tensor(
+            precursor["contact_pressure_pa"],
+            dtype=like.dtype,
+            device=like.device,
+        ),
     )
 
 
@@ -567,7 +534,6 @@ __all__ = [
     "AirNet",
     "ContactFields",
     "ContactNet",
-    "JWLClosure",
     "ContactPressureClosure",
     "ModelError",
     "Scales",

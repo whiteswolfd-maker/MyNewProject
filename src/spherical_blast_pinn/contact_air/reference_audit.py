@@ -1065,16 +1065,6 @@ def constraint_compatibility(case: dict, root: Path, ambient: dict) -> dict:
         )
     frames, _ = _standard_frames(root / case["standard"])
     precursor = metadata["case"]["precursor"]
-    jwl = precursor["jwl"]
-    v_sep = float(precursor["V_sep"])
-    r_sep = float(precursor["R_sep"])
-
-    def jwl_pressure(r_m: float) -> float:
-        v = v_sep * (r_m / r_sep) ** 3
-        return (jwl["A"] * math.exp(-jwl["R1"] * v)
-                + jwl["B"] * math.exp(-jwl["R2"] * v)
-                + jwl["C"] / v ** (1.0 + jwl["omega"]))
-
     t0 = metadata["case"].get("t0", precursor.get("t0"))
     t0 = float(t0) if t0 is not None else float(contact_times[0])
     valid_indices = [int(index) for index in np.flatnonzero(valid)
@@ -1089,26 +1079,17 @@ def constraint_compatibility(case: dict, root: Path, ambient: dict) -> dict:
     samples = []
     for index in picks:
         frame = frames[index]
-        radius = np.asarray(frame["radius"], float)
         cells = _sample_air_outside(frame, float(up[index]))
         pure = [cell for cell in cells if cell["pure_air"]]
-        p_low = jwl_pressure(float(low[index]))
-        p_up = jwl_pressure(float(up[index]))
-        ratios = [p_up / cell["pressure_pa"] for cell in pure
-                  if cell["pressure_pa"] > 0.0]
         samples.append({
             "frame_index": int(index),
             "raw_time_s": float(raw_times[index]) if index < raw_times.size else None,
             "contact_model_time_s": float(contact_times[index]),
             "contact_low_m": float(low[index]),
             "contact_up_m": float(up[index]),
-            "p_jwl_low_pa": p_low,
-            "p_jwl_up_pa": p_up,
             "air_cells_outside": cells,
             "pure_air_cell_count": len(pure),
             "p_air_first_pure_pa": pure[0]["pressure_pa"] if pure else None,
-            "ratio_jwl_up_over_air_by_distance": ratios,
-            "ratio_jwl_up_over_air_first_pure": ratios[0] if ratios else None,
             "interval_edge_trajectory_derivative_m_s": {
                 "low_edge": _trajectory_slope(low, contact_times, index),
                 "up_edge": _trajectory_slope(up, contact_times, index),
@@ -1168,9 +1149,9 @@ def implementation_checks(case_data) -> dict:
         finite = (plus - minus) / (2.0 * h)
         differences.append(abs(analytic - finite) / max(abs(finite), 1.0e-30))
     alignment = case_data.event_alignment
-    offset = float(alignment["offset_s"])
+    offset = float(case_data.source["model_time_offset_s"])
     round_trip = abs(
-        offset - (float(alignment["t0_model_s"]) - float(alignment["event_time_raw_s"]))
+        offset - (case_data.t0 - float(alignment["event_raw_time_s"]))
     ) <= 1.0e-18
     return {
         "case_id": case_data.case_id,

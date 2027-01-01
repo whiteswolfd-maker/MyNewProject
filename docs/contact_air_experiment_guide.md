@@ -146,13 +146,13 @@ $config = 'configs/contact_air/experiments/controlled.yaml'
 & $PY -m spherical_blast_pinn.cli.contact_air audit-data --config $config
 & $PY -m spherical_blast_pinn.cli.contact_air build-split --config $config
 & $PY -m spherical_blast_pinn.cli.contact_air check-split `
-  --config $config --manifest outputs/controlled_yue_tnt_r5_v4/split/split_manifest.npz
+  --config $config --manifest outputs/controlled_radial_air_r50_v4/split/split_manifest.npz
 & $PY -m spherical_blast_pinn.cli.contact_air plan-experiments --config $config
 ```
 
 当前正式配置无物理缺测区间，因此计划命令按设计失败。补齐真实物理区间且数据
 审计全通过后，才允许运行 `run-matrix` 和评价。输出根为
-`outputs/controlled_yue_tnt_r5_v4/`。历史 `contact_air_zeta*` 不兼容，不会
+`outputs/controlled_radial_air_r50_v4/`。历史 `contact_air_zeta*` 不兼容，不会
 被读取为新结果，也不会被自动覆盖或删除。
 
 manifest 版本 4、identity schema 3、checkpoint 版本 7、矩阵 schema 3、

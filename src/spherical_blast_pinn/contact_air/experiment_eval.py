@@ -26,7 +26,7 @@ from .mapping import build_geometry
 from .models import (
     AirNet,
     ContactNet,
-    JWLClosure,
+    ContactPressureClosure,
     ModelError,
     Scales,
     air_fields_with_derivatives,
@@ -326,7 +326,7 @@ def _detach_contact(fields):
     )
 
 
-def _closure_for(case: CaseData, device=None) -> JWLClosure:
+def _closure_for(case: CaseData, device=None) -> ContactPressureClosure:
     from .models import closure_from_precursor
     return closure_from_precursor(
         case.precursor,

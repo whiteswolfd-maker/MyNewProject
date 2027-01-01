@@ -14,33 +14,30 @@
 contact_air:
   version: 2
 
+  post_cj_precursor:
+    epsilon_s: 2.650002917735e-8
   precursor:
-    material_source: unverified_config_defaults
-    material_source_verified: false
-    # epsilon = R_sep / [factor * (D_s_sep - u_c_sep)].  The factor is an
-    # explicit configuration value; 200 is this round's choice, not a
-    # validated constant.  A fixed epsilon_s is rejected.
-    epsilon_denominator_factor: 200.0
-    shock_model: strong          # "strong" or "exact"; exact is a documented cross-check
-    v_max: 100.0
-    integration_limit: 200
-    root_tolerance: 1.0e-12
-    jwl:
-      A: 3.7120e11
-      B: 3.7471e09
-      C: null                    # closed from p(V_CJ)=p_CJ; record this assumption
-      R1: 4.15
-      R2: 0.95
-      omega: 0.30
-      rho_tnt: 1630.0
-    detonation:
-      velocity: 6930.0
-      cj_pressure: 2.1e10
-      cj_density: 2200.0
     air:
-      density: 1.225
-      pressure: 101320.0
+      density: 1.105
       gamma: 1.4
+      pressure: 101320.0
+    detonation:
+      cj_density: 2200.0
+      cj_pressure: 2.0293395867548077e10
+      velocity: 6930.0
+    integration_limit: 200
+    jwl:
+      A: 3.7380e11
+      B: 3.7470e09
+      C: 7.34e08
+      R1: 4.15
+      R2: 0.9
+      omega: 0.35
+      rho_tnt: 1630.0
+    material_source: synthetic_fixture
+    material_source_verified: false
+    root_tolerance: 1.0e-12
+    v_max: 100.0
 
   # Contact interval = the mixing segment connected to the outer edge of the
   # central product region, bounded by ACTUAL cell boundaries.  These

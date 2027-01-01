@@ -30,7 +30,6 @@ the data split is whatever the configured ``cases`` entries explicitly say.
 from __future__ import annotations
 
 import argparse
-import copy
 import hashlib
 import json
 import math
@@ -53,7 +52,6 @@ from .data import (
     CaseDataError,
     ContactLabelConfig,
     PredictionCaseData,
-    build_case,
     load_case,
     load_prediction_case,
     save_case,
@@ -70,7 +68,7 @@ from .one_d import (
 )
 from .prelude import ShockDetectionConfig
 from .post_cj_case import build_post_cj_case
-from .precursor import PrecursorConfig, PrecursorError, compute_precursor
+from .precursor import PrecursorError
 from .sampling import SamplingError
 from .trainer import (
     AlternatingTrainer,
@@ -97,15 +95,17 @@ def _resolve(config: Config, value: Any) -> Path:
     return path if path.is_absolute() else (config.root / path)
 
 
-def _precursor_payload(section: Mapping[str, Any]) -> dict[str, Any]:
-    payload = copy.deepcopy(dict(section["precursor"]))
-    return payload
+def _epsilon(section: Mapping[str, Any]) -> float:
+    block = section.get("post_cj_precursor")
+    if not isinstance(block, Mapping) or "epsilon_s" not in block:
+        raise CommandError("post_cj_precursor.epsilon_s is required")
+    return float(block["epsilon_s"])
 
 
-def _precursor_config(section: Mapping[str, Any], radius: float) -> PrecursorConfig:
-    payload = _precursor_payload(section)
-    payload["charge_radius_m"] = float(radius)
-    return PrecursorConfig.from_mapping(payload)
+def _precursor_config(section: Mapping[str, Any], radius: float) -> AirShockEmergenceConfig:
+    return AirShockEmergenceConfig.from_precursor_section(
+        section["precursor"], charge_radius_m=float(radius), epsilon_s=_epsilon(section)
+    )
 
 
 def _contact_config(section: Mapping[str, Any]) -> ContactLabelConfig:
@@ -151,18 +151,11 @@ def _select_specs(section: Mapping[str, Any], which: str) -> list[dict[str, Any]
     return selected
 
 
-#: Physics constants that must match between training and prediction.  Radius-
-#: dependent derived values (R_sep, t0, Rc0, Rs0) intentionally differ.
+# Compare shared post-CJ cache fields only, excluding case-specific geometry.
 _SHARED_PRECURSOR_SCALARS = (
-    "epsilon_denominator_factor", "shock_model", "air_density", "air_pressure",
-    "gamma_air", "material_source_verified",
-)
-# ``material_source`` is a provenance label, not a physics value.  The JWL,
-# detonation and shared dimensionless blocks below are compared numerically, so
-# relocating the same deck must not force a cache rebuild.  The verified flag
-# is still checked.
-_SHARED_DIMENSIONLESS = (
-    "V_cj", "V_sep", "C", "p_sep", "u_c_sep", "D_s_sep",
+    "schema", "model", "air_density", "air_pressure", "gamma_air",
+    "contact_velocity_m_s", "shock_speed_m_s", "surface_pressure_pa",
+    "rho_a_sep", "u_a_sep", "p_a_sep", "e_a_sep",
 )
 
 
@@ -187,50 +180,23 @@ def _compare_shared_precursor(
             problems.append(f"{key}: missing")
         elif _value_mismatch(cached[key], expected[key]):
             problems.append(f"{key}: cache={cached[key]!r}, config={expected[key]!r}")
-    for block in ("jwl", "detonation"):
-        left = cached.get(block, {})
-        right = expected.get(block, {})
-        if not isinstance(left, Mapping) or not isinstance(right, Mapping):
-            problems.append(f"{block}: missing or malformed")
-            continue
+    left = cached.get("jwl")
+    right = expected.get("jwl")
+    if not isinstance(left, Mapping) or not isinstance(right, Mapping):
+        problems.append("jwl: missing or malformed")
+    else:
         for key in sorted(set(left) | set(right)):
             if key not in left or key not in right:
-                problems.append(f"{block}.{key}: missing")
+                problems.append(f"jwl.{key}: missing")
             elif _value_mismatch(left[key], right[key]):
                 problems.append(
-                    f"{block}.{key}: cache={left[key]!r}, config={right[key]!r}"
+                    f"jwl.{key}: cache={left[key]!r}, config={right[key]!r}"
                 )
     if problems:
         raise CommandError(
             f"{label}: cached precursor does not match the current configuration "
             f"({', '.join(problems[:8])}). Re-run build-cache for this case."
         )
-
-
-def _compare_dimensionless(cached: Mapping[str, Any], expected: Mapping[str, Any], *, label: str) -> None:
-    problems = [
-        key for key in _SHARED_DIMENSIONLESS
-        if key not in cached or key not in expected
-        or _value_mismatch(cached[key], expected[key])
-    ]
-    if problems:
-        raise CommandError(
-            f"{label}: dimensionless precursor values differ ({problems}); the "
-            "shared physics/card is not the same"
-        )
-
-
-def _compare_cached_precursor(
-    cached: Mapping[str, Any], expected: Mapping[str, Any], *, label: str,
-) -> None:
-    _compare_shared_precursor(cached, expected, label=label)
-    _compare_dimensionless(cached, expected, label=label)
-    for key in ("t0", "R_sep", "Rc0", "Rs0"):
-        if key not in cached or key not in expected or _value_mismatch(cached[key], expected[key]):
-            raise CommandError(
-                f"{label}: cached {key}={cached.get(key)!r} does not match the "
-                f"configured {expected.get(key)!r}; re-run build-cache"
-            )
 
 
 def _cache_metadata(path: Path) -> Mapping[str, Any]:
@@ -279,34 +245,24 @@ def _check_cached_case(
         raise CommandError(
             f"{label}: cache R0={case.charge_radius_m!r}, config says {radius!r}"
         )
-    post_cj = dict(section.get("post_cj_precursor", {}) or {})
-    if post_cj:
-        expected = solve_air_shock_emergence(
-            AirShockEmergenceConfig.from_precursor_section(
-                section["precursor"],
-                charge_radius_m=float(radius),
-                epsilon_s=float(post_cj["epsilon_s"]),
-            )
-        )
-        for key, value in (
-            ("t0", expected.t0_s),
-            ("Rc0", expected.contact_radius_m),
-            ("Rs0", expected.shock_radius_m),
-            ("p_a_sep", expected.pressure_pa),
-            ("rho_a_sep", expected.density_kg_m3),
-            ("u_a_sep", expected.velocity_m_s),
+
+    expected = solve_air_shock_emergence(_precursor_config(section, radius))
+    for key, value in (
+        ("t0", expected.t0_s),
+        ("Rc0", expected.contact_radius_m),
+        ("Rs0", expected.shock_radius_m),
+        ("p_a_sep", expected.pressure_pa),
+        ("rho_a_sep", expected.density_kg_m3),
+        ("u_a_sep", expected.velocity_m_s),
+    ):
+        if not math.isclose(
+            float(case.precursor[key]), float(value),
+            rel_tol=1.0e-10, abs_tol=1.0e-12,
         ):
-            if not math.isclose(
-                float(case.precursor[key]), float(value),
-                rel_tol=1.0e-10, abs_tol=1.0e-12,
-            ):
-                raise CommandError(
-                    f"{label}: cached post-CJ precursor {key}="
-                    f"{case.precursor[key]!r} differs from {value!r}; rebuild cache"
-                )
-    else:
-        expected = compute_precursor(_precursor_config(section, radius)).as_dict()
-        _compare_cached_precursor(case.precursor, expected, label=label)
+            raise CommandError(
+                f"{label}: cached precursor (post-CJ) {key}="
+                f"{case.precursor[key]!r} differs from {value!r}; rebuild cache"
+            )
 
 
 def _make_case(
@@ -338,7 +294,7 @@ def _make_case(
             f"case {case_id!r}: no cache is configured and synthetic data is not "
             "allowed. Run build-cache on a standard 1-D source first."
         )
-    precursor = compute_precursor(_precursor_config(section, radius))
+    precursor = solve_air_shock_emergence(_precursor_config(section, radius))
     return synthetic_case(
         case_id=case_id, charge_radius_m=radius, precursor=precursor, role=role,
         n_frames=int(spec.get("n_frames", 21)),
@@ -378,7 +334,7 @@ def _make_prediction_case(
         raise CommandError(
             f"case {case_id!r}: no cache is configured and synthetic data is not allowed."
         )
-    precursor = compute_precursor(_precursor_config(section, radius))
+    precursor = solve_air_shock_emergence(_precursor_config(section, radius))
     case = synthetic_case(
         case_id=case_id, charge_radius_m=radius, precursor=precursor, role=role,
         n_frames=int(spec.get("n_frames", 21)),
@@ -590,13 +546,12 @@ def command_precheck(args) -> int:
     rows = []
     for spec in selected:
         radius = float(spec["charge_radius_m"])
-        result = compute_precursor(_precursor_config(section, radius))
+        result = solve_air_shock_emergence(_precursor_config(section, radius))
         row = {
             "case_id": spec.get("case_id"),
             "role": spec.get("role", "train"),
             "charge_radius_m": radius,
             "precursor": result.as_dict(),
-            "precursor_checks": dict(result.checks),
             "initial_condition_verified": False,
             "status": "precursor_ready_ic_unverified",
             "missing": [
@@ -677,29 +632,13 @@ def command_build_cache(args) -> int:
         "source_path": str(args.source),
         "standard_data_digest": standard_source_digest(args.source),
     }
-    post_cj = dict(section.get("post_cj_precursor", {}) or {})
-    if post_cj:
-        case = build_post_cj_case(
-            source,
-            section=section,
-            role=role,
-            tolerances=dict(section.get("tolerances", {})),
-            contact_config=_contact_config(section),
-            shock_config=_shock_config(section),
-            epsilon_s=float(post_cj["epsilon_s"]),
-            source_meta=source_meta,
-        )
-    else:
-        precursor = compute_precursor(_precursor_config(section, float(radius)))
-        case = build_case(
-            source,
-            precursor=precursor,
-            role=role,
-            tolerances=dict(section.get("tolerances", {})),
-            contact_config=_contact_config(section),
-            shock_config=_shock_config(section),
-            source_meta=source_meta,
-        )
+    case = build_post_cj_case(
+        source, section=section, role=role,
+        tolerances=dict(section.get("tolerances", {})),
+        contact_config=_contact_config(section),
+        shock_config=_shock_config(section),
+        epsilon_s=_epsilon(section), source_meta=source_meta,
+    )
     save_case(case, args.out)
     print(json.dumps(case.as_dict(), indent=2, default=_jsonable))
     return 0
@@ -887,10 +826,6 @@ def _check_prediction_compatibility(
         _compare_shared_precursor(
             case.precursor, reference,
             label=f"prediction physics vs training case {case_id!r}",
-        )
-        _compare_dimensionless(
-            case.precursor, reference,
-            label=f"prediction dimensionless physics vs training case {case_id!r}",
         )
     for key, module in (("contact_net", contact), ("air_net", air)):
         if not describe_matches(payload.get(f"{key}_describe"), module.describe()):

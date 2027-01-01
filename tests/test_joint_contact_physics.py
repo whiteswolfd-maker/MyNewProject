@@ -90,7 +90,8 @@ def test_r50_contact_losses_use_charge_radius_without_moving_initial_target(tmp_
 
     r0 = case.charge_radius_m
     target = case.precursor["Rc0"]
-    assert r0 != pytest.approx(target) and r0 != pytest.approx(case.length_scale)
+    assert r0 != pytest.approx(target)
+    assert case.length_scale == pytest.approx(r0)
     initial = radius(batch.t_contact.new_full((1,), case.t0)).item()
     assert terms.parts["contact_ic"] == pytest.approx(((initial - target) / r0) ** 2)
     pred = radius(batch.t_contact)

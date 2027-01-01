@@ -185,6 +185,17 @@ def test_cache_round_trip_preserves_shock_and_physical_observation_radius(tmp_pa
     )
 
 
+def test_retired_cache_rejected_for_both_readers(tmp_path):
+    from spherical_blast_pinn.contact_air.data import CaseDataError
+
+    case = synthetic_case_for(case_id="retired", n_frames=9, n_radial=800)
+    case.precursor.pop("schema")
+    path = save_case(case, tmp_path / "retired.npz")
+    for reader in (load_case, load_prediction_case):
+        with pytest.raises(CaseDataError, match="unsupported precursor cache"):
+            reader(path)
+
+
 def test_prediction_loader_reads_only_the_shock_blocks(tmp_path):
     case = synthetic_case_for(0.05, case_id="pred", n_frames=9, n_radial=1600)
     full = save_case(case, tmp_path / "full.npz")

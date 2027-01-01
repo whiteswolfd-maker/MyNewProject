@@ -174,6 +174,8 @@ def build_post_cj_case(
     }
     source_payload = {
         "data_entry": source.source,
+        "synthetic": bool(source.source.get("synthetic", False)),
+        "pressure_convention": "absolute pressure (Pa)",
         "event_frame": event,
         "event_raw_time_s": float(raw_times[event]),
         "model_time_offset_s": float(times_model[event] - raw_times[event]),
@@ -195,6 +197,7 @@ def build_post_cj_case(
         tolerances=dict(tolerances),
         event_alignment={
             "mode": "first_resolved_post_cj_frame",
+            "offset_s": source_payload["model_time_offset_s"],
             "event_frame": event,
             "event_raw_time_s": float(raw_times[event]),
         },

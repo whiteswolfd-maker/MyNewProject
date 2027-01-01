@@ -6,31 +6,23 @@ have been validated.  Real runs must supply their own material/deck values.
 """
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Any
 
+import yaml
+
+from .air_shock_emergence import (
+    AirShockEmergenceConfig, AirShockEmergenceResult, solve_air_shock_emergence,
+)
 from .data import CaseData, ContactLabelConfig, synthetic_case
 from .prelude import ShockDetectionConfig
-from .precursor import PrecursorConfig, PrecursorResult, compute_precursor
 
-DEFAULT_PRECURSOR: dict[str, Any] = {
-    "epsilon_denominator_factor": 200.0,
-    "shock_model": "strong",
-    "jwl": {
-        "A": 3.7120e11,
-        "B": 3.7471e09,
-        "C": None,
-        "R1": 4.15,
-        "R2": 0.95,
-        "omega": 0.30,
-        "rho_tnt": 1630.0,
-    },
-    "detonation": {
-        "velocity": 6930.0,
-        "cj_pressure": 2.1e10,
-        "cj_density": 2200.0,
-    },
-    "air": {"density": 1.225, "pressure": 101320.0, "gamma": 1.4},
-}
+
+def fixture_section() -> dict[str, Any]:
+    config = Path(__file__).resolve().parents[3] / "configs/contact_air/base.yaml"
+    return yaml.safe_load(config.read_text(encoding="utf-8"))["contact_air"]
+
+
 
 DEFAULT_TOLERANCES: dict[str, Any] = {
     "ambient_pressure_pa": 101320.0,
@@ -44,10 +36,26 @@ DEFAULT_SHOCK = ShockDetectionConfig(
 )
 
 
-def default_precursor(charge_radius_m: float = 0.05) -> PrecursorResult:
-    payload = dict(DEFAULT_PRECURSOR)
-    payload["charge_radius_m"] = float(charge_radius_m)
-    return compute_precursor(PrecursorConfig.from_mapping(payload))
+def default_precursor(charge_radius_m: float = 0.05) -> AirShockEmergenceResult:
+    section = fixture_section()
+    return solve_air_shock_emergence(AirShockEmergenceConfig.from_precursor_section(
+        section["precursor"], charge_radius_m=charge_radius_m,
+        epsilon_s=section["post_cj_precursor"]["epsilon_s"],
+    ))
+
+
+def fixture_fields() -> dict[str, Any]:
+    """Inputs for isolated network tests with an artificial constant time series."""
+    result = default_precursor()
+    return {
+        "rho_a_sep": result.density_kg_m3,
+        "p_a_sep": result.pressure_pa,
+        "u_a_sep": result.velocity_m_s,
+        "e_a_sep": result.specific_energy_j_kg,
+        "gamma_air": result.config.air.gamma,
+        "contact_pressure_time_s": [-1.0, 3.0],
+        "contact_pressure_pa": [result.pressure_pa, result.pressure_pa],
+    }
 
 
 def synthetic_case_for(
@@ -65,7 +73,8 @@ def synthetic_case_for(
 
 __all__ = [
     "DEFAULT_CONTACT",
-    "DEFAULT_PRECURSOR",
+    "fixture_fields",
+    "fixture_section",
     "DEFAULT_SHOCK",
     "DEFAULT_TOLERANCES",
     "default_precursor",

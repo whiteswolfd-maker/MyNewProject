@@ -122,9 +122,9 @@ ALE1D 的 beam 数据在 LS-PrePost 中的标签与实际含义不一致；当�
 
 ```bash
 PYTHONPATH=src python -m spherical_blast_pinn.contact_air.cli build-cache \
-  --config configs/contact_air/air2d_r5_joint.yaml \
-  --case yue_tnt_r5 --source path/to/current/standard_1d.npz \
-  --out outputs/yue_tnt_r5/cache/yue_tnt_r5.npz
+  --config configs/contact_air/radial_air_r50.yaml \
+  --case radial_air_r50_ale1d --source path/to/current/standard_1d.npz \
+  --out outputs/radial_air_r50/cache/radial_air_r50_ale1d.npz
 ```
 
 ## 3. 接触区间、激波与事件对齐
@@ -171,31 +171,14 @@ p(r) = p_out + (p_in-p_out)/(1+exp((r-R_s)/w))
 
 ### 事件对齐
 
-理论前置只提供模型初始参数 `t0, Rc0, Rs0` 和初始场。事件帧采用当前 Yue
-模型的出流位置匹配 `outflow_position_match`，选择第一个同时满足以下条件的
-帧：
+生产、预检和合成检查共用 `air_shock_emergence.py`。建缓存时，
+`post_cj_case.build_post_cj_case` 选择不早于理论初始时刻且接触面、激波
+均有效的首个数据帧，记录为 `first_resolved_post_cj_frame`。模型时钟按
+`t_model = t_raw - t_event_raw + t0` 平移。原始时间、帧距和半径保持不变。
 
-```text
-contact_low <= Rc0 <= contact_up
-measured Rs >= theoretical Rs0
-同时 measured Rs > contact_up
-```
-
-它要求测量接触区间包含理论初始接触半径，并要求拟合激波包含理论初始激波。
-找到事件帧 `t_event_data` 后，用一个固定偏移映射到模型 `t0`：
-
-```text
-t_model = t0 + (t_data - t_event_data)
-```
-
-找不到同时包含理论初始接触和激波的帧时明确报错。原始帧时间不平移、不缩放；
-事件对齐只作用于模型时间。后续空气观测、接触标签和激波轨迹共用同一偏移，
-事件前帧落到 `t_model < t0`，不进入训练。保存原始时间、帧号、接触区间、
-拟合激波、事件帧和偏移。不平移半径。
-
-岳军政复现配置使用 `precursor.time_origin: post_cj_release`。此时模型原点取
-`tc=t_sep-t_cj` 再加原有 `epsilon`。R5 标准数据在第一个满足出流位置匹配的
-第 9 帧对齐到模型 `t0`。
+该规则保留事件帧与理论初态之间可能存在的几何及状态差异。初值损失
+沿用局部前置给出的单组空气状态。接触面压力使用数据时程。缺少
+`post_cj_precursor.epsilon_s` 的旧配置和缺少当前前置标识的缓存会被拒绝。
 
 ### ShockTrajectory
 
@@ -266,7 +249,7 @@ PYTHONPATH=src python -m spherical_blast_pinn.cli.contact_air evaluate \
   --output outputs/contact_air_smoke/evaluation.json
 
 # 6. 检查主配置的 AirNet 输入，可用 --checkpoint 指定检查点
-python scripts/check_r0_gate_design.py --config configs/contact_air/air2d_r5_joint.yaml
+python scripts/check_r0_gate_design.py --config configs/contact_air/radial_air_r50.yaml
 
 # 7. 测试
 python -m pytest -q
@@ -282,11 +265,14 @@ python -m pytest -q
 src/spherical_blast_pinn/
   config.py
   contact_air/
-    one_d.py       标准一维入口、接触区间、激波检测、事件对齐
-    precursor.py   CJ + JWL 等熵释放 + 空气 Hugoniot，epsilon/t0/Rc0/Rs0
+    one_d.py       标准一维入口与接触区间
+    prelude.py     数据侧激波轨迹识别
+    precursor.py   共用输入类型和校验
+    air_shock_emergence.py  局部前置
+    post_cj_case.py         事件对齐与算例构建
     geometry.py    ShockTrajectory（PCHIP）、ContactIntervalTable、初始几何
     data.py        标准源 -> CaseData/Cache（v7）
-    models.py      ContactNet / AirNet / JWL 闭合
+    models.py      ContactNet / AirNet / 接触压力时程
     mapping.py     zeta 映射与三条空气残差
     losses.py      AirNet/ContactNet 损失、有限马赫数 RH、数据坐标
     sampling.py    帧优先采样、标签时刻、右边界资格

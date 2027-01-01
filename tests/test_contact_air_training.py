@@ -174,7 +174,7 @@ def test_air_stage_pde_gradient_reaches_only_airnet(tmp_path):
         radius=c_fields.radius.detach(), speed=c_fields.speed.detach(),
         sigmoid=c_fields.sigmoid.detach(), raw=c_fields.raw.detach(),
         pressure=c_fields.pressure.detach(),
-        relative_volume=c_fields.relative_volume.detach(),
+        relative_volume=None,
     )
     geometry = build_geometry(
         c_fields.radius, c_fields.speed, rs, ds, batch.zeta_pde.reshape(-1, 1)

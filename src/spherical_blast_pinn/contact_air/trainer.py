@@ -54,7 +54,6 @@ from .models import (
     AirNet,
     ContactFields,
     ContactNet,
-    JWLClosure,
     Scales,
     air_fields_with_derivatives,
     closure_from_precursor,

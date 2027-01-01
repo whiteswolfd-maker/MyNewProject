@@ -20,7 +20,7 @@ from spherical_blast_pinn.contact_air.models import (
     scales_from_precursor,
 )
 from spherical_blast_pinn.contact_air.testing import (
-    default_precursor,
+    fixture_fields,
     synthetic_case_for,
 )
 from spherical_blast_pinn.contact_air.trainer import (
@@ -33,7 +33,7 @@ from spherical_blast_pinn.contact_air.trainer import (
 
 def _scales():
     return scales_from_precursor(
-        default_precursor(0.05).as_dict(),
+        fixture_fields(),
         like=torch.zeros(1, 1, dtype=torch.float64),
     )
 

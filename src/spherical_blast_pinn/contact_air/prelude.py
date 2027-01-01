@@ -1,12 +1,4 @@
-"""Data-side prelude for event-aligned spherical blast reconstruction.
-
-The theoretical :mod:`precursor` supplies model initial values.  This module
-fits the numerically smeared pressure profile on a pure-air radial run,
-locates the sub-cell inflection, validates the jump, and selects the first
-outflow-position-matched frame whose measured contact interval contains the
-theoretical initial contact and whose fitted shock contains the theoretical
-initial shock.  Model time is aligned with one fixed offset.
-"""
+"""Data-side profile detection. Event selection belongs to post_cj_case."""
 from __future__ import annotations
 
 import math
@@ -76,34 +68,6 @@ class ShockDetection:
             "outward_speed_m_s": self.outward_speed,
             "speed_status": self.speed_status,
             "position_method": "subcell_max_numerical_negative_pressure_gradient",
-        }
-
-
-@dataclass(frozen=True)
-class EventAlignment:
-    event_frame: int
-    event_time_raw_s: float
-    offset_s: float
-    t0_model_s: float
-    t_separation_theoretical_s: float
-    preceding_frame_confirmed: bool
-    reasons: tuple[str, ...]
-    event_rule: str = (
-        "outflow position match: contact_low <= Rc0 <= contact_up and "
-        "Rs_data >= Rs0; first eligible frame"
-    )
-
-    def as_dict(self) -> dict[str, Any]:
-        return {
-            "event_frame": self.event_frame,
-            "event_time_raw_s": self.event_time_raw_s,
-            "offset_s": self.offset_s,
-            "t0_model_s": self.t0_model_s,
-            "t_separation_theoretical_s": self.t_separation_theoretical_s,
-            "preceding_frame_confirmed": self.preceding_frame_confirmed,
-            "reasons": list(self.reasons),
-            "time_convention": "t_model = t0 + (t_raw - t_event_raw)",
-            "event_rule": self.event_rule,
         }
 
 
@@ -356,74 +320,3 @@ def detect_shock_trajectory(
         detections[index].outward_speed = delta / dt
         detections[index].speed_status = "outward"
     return radii, valid, detections
-
-
-def select_outflow_position_event(
-    *,
-    times_s: Sequence[float],
-    contact_low: Sequence[float],
-    contact_up: Sequence[float],
-    contact_valid: Sequence[bool],
-    shock_radius: Sequence[float],
-    shock_valid: Sequence[bool],
-    precursor: Any,
-    geometry_tolerance_m: float = 1.0e-9,
-) -> EventAlignment:
-    arrays = [
-        np.asarray(value)
-        for value in (
-            times_s,
-            contact_low,
-            contact_up,
-            contact_valid,
-            shock_radius,
-            shock_valid,
-        )
-    ]
-    if (
-        any(value.ndim != 1 for value in arrays)
-        or len({len(value) for value in arrays}) != 1
-    ):
-        raise ValueError("outflow-position arrays must be one-dimensional and aligned")
-    times, low, up, cv, shock, sv = arrays
-    low = low.astype(float)
-    up = up.astype(float)
-    shock = shock.astype(float)
-    cv = cv.astype(bool)
-    sv = sv.astype(bool)
-    eligible = (
-        cv
-        & sv
-        & np.isfinite(low)
-        & np.isfinite(up)
-        & np.isfinite(shock)
-        & (shock > up)
-        & (low - geometry_tolerance_m <= precursor.Rc0)
-        & (precursor.Rc0 <= up + geometry_tolerance_m)
-        & (precursor.Rs0 <= shock + geometry_tolerance_m)
-    )
-    indexes = np.flatnonzero(eligible)
-    if not len(indexes):
-        raise ValueError(
-            "no frame contains both the theoretical initial contact radius and "
-            "initial shock radius"
-        )
-    event = int(indexes[0])
-    return EventAlignment(
-        event_frame=event,
-        event_time_raw_s=float(times[event]),
-        offset_s=float(precursor.t0) - float(times[event]),
-        t0_model_s=float(precursor.t0),
-        t_separation_theoretical_s=float(precursor.t_sep),
-        preceding_frame_confirmed=bool(event > 0 and cv[event - 1]),
-        reasons=(
-            f"measured contact interval contains theoretical Rc0={precursor.Rc0!r} m",
-            f"measured fitted shock contains theoretical Rs0={precursor.Rs0!r} m",
-            "first frame satisfying both position conditions is selected",
-        ),
-        event_rule=(
-            "outflow position match: contact_low <= Rc0 <= contact_up and "
-            "Rs_data >= Rs0; first eligible frame"
-        ),
-    )
-

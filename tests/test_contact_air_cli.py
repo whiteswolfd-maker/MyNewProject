@@ -22,10 +22,18 @@ def test_precheck_reports_the_precursor_and_the_missing_one_d_source(tmp_path):
     assert code == 0
     payload = json.loads(output.read_text(encoding="utf-8"))
     row = payload["rows"][0]
-    assert row["precursor_checks"]["V_sep_above_V_cj"] is True
+    assert row["precursor"]["uses_global_uniform_product_volume"] is False
     assert row["initial_condition_verified"] is False
     assert any("standard 1-D source" in item for item in row["missing"])
-    assert row["precursor"]["epsilon_formula"].startswith("R_sep /")
+    assert row["precursor"]["model"] == "post_cj_local_jwl_rarefaction_exact_air_hugoniot"
+
+
+def test_missing_post_cj_section_cannot_select_an_old_solver():
+    config = cli.load_config(SMOKE)
+    section = cli._section(config)
+    section.pop("post_cj_precursor")
+    with pytest.raises(cli.CommandError, match="post_cj_precursor"):
+        cli._precursor_config(section, 0.05)
 
 
 def test_train_predict_and_evaluate_with_synthetic_fixtures(tmp_path):
